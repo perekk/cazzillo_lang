@@ -323,6 +323,149 @@ function maskByteIf(token: Token): Assembly {
     return [];
 }
 
+// Constant-count shift of the stack-top value in
+// place. n is the semantic byte width (1 for Byte/
+// SByte, whose stack word keeps the value in its low
+// byte; 2/4/8 otherwise). A literal count must not
+// drag in the generic SATCOUNT + WSHL/WSHR machinery:
+// compact mode calls one small shared routine per
+// (kind, width, count), speed mode inlines the same
+// body. Byte shifts by 4 are the LH5801 nibble swap
+// (AEX) plus a mask; wider counts decompose into a
+// byte move plus unrolled bit shifts. Semantics are
+// the language rule: wrap modulo 2^width, arithmetic
+// shr for signed types, count at/past the width is 0
+// (the caller emits the zero body for that case).
+function shiftStackBody(
+    kind: "shl" | "shr", n: number, count: number,
+    signed: boolean, prefix: string,
+): Assembly {
+    const lines: Assembly = [];
+    let at = 0;
+    const moveTo = (offset: number) => {
+        while (at < offset) { lines.push("INC U"); at++; }
+        while (at > offset) { lines.push("DEC U"); at--; }
+    };
+    if (n === 1) {
+        moveTo(1);
+        if (count === 4) {
+            lines.push("LDA (U)", "AEX");
+            if (kind === "shl") {
+                lines.push("AND #$F0");
+            } else if (!signed) {
+                lines.push("AND #$0F");
+            } else {
+                lines.push("AND #$0F", "CPA #$08",
+                    `BNC ${prefix}_done`, "ORA #$F0",
+                    `${prefix}_done:`);
+            }
+            lines.push("STA (U)");
+        } else {
+            for (let i = 0; i < count; i++) {
+                if (kind === "shl") {
+                    lines.push("REC", "LDA (U)", "ADC (U)", "STA (U)");
+                } else if (!signed) {
+                    lines.push("REC", "LDA (U)", "ROR", "STA (U)");
+                } else {
+                    lines.push("LDA (U)", "CPA #$80",
+                        `BC ${prefix}_neg${i}`, "REC",
+                        `BRA ${prefix}_shift${i}`,
+                        `${prefix}_neg${i}:`, "SEC",
+                        `${prefix}_shift${i}:`,
+                        "LDA (U)", "ROR", "STA (U)");
+                }
+            }
+        }
+        moveTo(0);
+        return lines;
+    }
+    // Stack offset of semantic byte i (0 = least
+    // significant): words are word-reversed on the
+    // stack, least significant word on top.
+    const offsetOf = (i: number) =>
+        Math.floor(i / 2) * 2 + (i % 2 === 0 ? 1 : 0);
+    const byteShift = Math.floor(count / 8);
+    const bitShift = count % 8;
+    if (byteShift > 0 && !(kind === "shr" && signed)) {
+        if (kind === "shl") {
+            for (let dst = n - 1; dst >= 0; dst--) {
+                const src = dst - byteShift;
+                if (src < 0) {
+                    lines.push("LDA #$00");
+                } else {
+                    moveTo(offsetOf(src));
+                    lines.push("LDA (U)");
+                }
+                moveTo(offsetOf(dst));
+                lines.push("STA (U)");
+            }
+        } else {
+            for (let dst = 0; dst < n; dst++) {
+                const src = dst + byteShift;
+                if (src >= n) {
+                    lines.push("LDA #$00");
+                } else {
+                    moveTo(offsetOf(src));
+                    lines.push("LDA (U)");
+                }
+                moveTo(offsetOf(dst));
+                lines.push("STA (U)");
+            }
+        }
+    }
+    const bits = byteShift > 0 && !(kind === "shr" && signed)
+        ? bitShift : count;
+    for (let i = 0; i < bits; i++) {
+        if (kind === "shl") {
+            lines.push("REC");
+            for (let b = 0; b < n; b++) {
+                moveTo(offsetOf(b));
+                lines.push("LDA (U)", "ADC (U)", "STA (U)");
+            }
+        } else {
+            moveTo(offsetOf(n - 1));
+            if (signed) {
+                lines.push("LDA (U)", "CPA #$80",
+                    `BC ${prefix}_neg${i}`, "REC",
+                    `BRA ${prefix}_shift${i}`,
+                    `${prefix}_neg${i}:`, "SEC",
+                    `${prefix}_shift${i}:`);
+            } else {
+                lines.push("REC");
+            }
+            for (let b = n - 1; b >= 0; b--) {
+                moveTo(offsetOf(b));
+                lines.push("LDA (U)", "ROR", "STA (U)");
+            }
+        }
+    }
+    moveTo(0);
+    return lines;
+}
+
+function zeroStackBody(n: number): Assembly {
+    const stackBytes = n === 1 ? 2 : n;
+    const lines: Assembly = ["LDA #$00"];
+    for (let i = 0; i < stackBytes; i++) {
+        lines.push("STA (U)");
+        if (i + 1 < stackBytes) lines.push("INC U");
+    }
+    for (let i = 1; i < stackBytes; i++) lines.push("DEC U");
+    return lines;
+}
+
+// A literal shift count, unwrapping a bare group:
+// negative and past-width counts are the caller's
+// zero case, exactly as the dynamic path saturates.
+function literalShiftCount(token: Token): bigint | null {
+    let inner = token;
+    while ((inner.type === "group" || inner.type === "block")
+        && inner.childs.length === 1) inner = inner.childs[0];
+    if (inner.type !== "literal") return null;
+    if (inner.out === "string" || inner.out === "bool") return null;
+    return parseLiteralBigInt(inner.txt);
+}
+
 // --- variables ----------------------------------------------
 
 function loadVar(def: VarDefinitionValue): Assembly {
@@ -535,6 +678,106 @@ function functionSlots(signature: FunctionSignature): VarDefinitionValue[] {
     return defs;
 }
 
+// Add a compile-time constant to a scalar slot in
+// memory with ADM, wrapping modulo the type width.
+// This is the inc/dec form generalised: `a: a + 1`
+// written as an assignment fuses to the same code as
+// `inc a` instead of dragging in RT_ADD16, and any
+// literal constant folds byte by byte with a carry
+// chain. SByte re-sign-extends its word afterwards.
+function addConstToSlot(
+    def: VarDefinitionValue, delta: bigint,
+): Assembly | null {
+    let type = def.out;
+    while (Array.isArray(type) && type[0] === "derived") type = type[2];
+    if (type !== "byte" && type !== "sbyte" && type !== "number"
+        && type !== "snumber" && type !== "long" && type !== "slong"
+        && type !== "2long" && type !== "s2long") return null;
+    const slot = slotLabel(def);
+    const bytes = type === "byte" || type === "sbyte"
+        ? 2 : scalarBytes(type);
+    const width = type === "byte" || type === "sbyte"
+        ? 8 : bytes * 8;
+    const value = delta & ((1n << BigInt(width)) - 1n);
+    if (value === 0n) return [];
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    if (type === "byte") {
+        return [`ADM ${slot}+1,${imm(Number(value))}`];
+    }
+    if (type === "sbyte") {
+        const neg = newLabel("addconst_neg");
+        const done = newLabel("addconst_done");
+        return [
+            `ADM ${slot}+1,${imm(Number(value))}`,
+            `LDA ${slot}+1`, "CPA #$80", `BC ${neg}`,
+            "LDA #$00", `STA ${slot}`, `BRA ${done}`,
+            `${neg}:`, "LDA #$FF", `STA ${slot}`,
+            `${done}:`,
+        ];
+    }
+    if (value === 1n || value === (1n << BigInt(width)) - 1n) {
+        const inc = value === 1n;
+        const done = newLabel("addconst_done");
+        const lines: Assembly = [];
+        for (let i = bytes - 1; i >= 0; i--) {
+            lines.push(`ADM ${slot}+${i},${inc ? "#$01" : "#$FF"}`);
+            if (i > 0) lines.push(inc ? `BNC ${done}` : `BC ${done}`);
+        }
+        lines.push(`${done}:`);
+        return lines;
+    }
+    const lines: Assembly = [];
+    for (let i = bytes - 1; i >= 0; i--) {
+        const byte = Number((value >> BigInt((bytes - 1 - i) * 8)) & 0xffn);
+        if (byte === 0) continue;
+        lines.push(`ADM ${slot}+${i},${imm(byte)}`);
+        if (i > 0) {
+            const skip = newLabel("addconst_skip");
+            const done = newLabel("addconst_done");
+            lines.push(`BNC ${skip}`);
+            for (let j = i - 1; j >= 0; j--) {
+                lines.push(`ADM ${slot}+${j},#$01`);
+                if (j > 0) lines.push(`BNC ${done}`);
+            }
+            lines.push(`${done}:`, `${skip}:`);
+        }
+    }
+    return lines;
+}
+
+// `a: a + <literal>` / `a: a - <literal>` (and the
+// commuted plus) as an in-memory ADM, or null when
+// the assignment is not that shape.
+function fusedSelfAdd(
+    def: VarDefinitionValue, rhs: Token,
+): Assembly | null {
+    let inner = rhs;
+    while ((inner.type === "group" || inner.type === "block")
+        && inner.childs.length === 1) inner = inner.childs[0];
+    if (inner.type !== "plus" && inner.type !== "minus") return null;
+    const isSelf = (token: Token) => {
+        let t = token;
+        while ((t.type === "group" || t.type === "block")
+            && t.childs.length === 1) t = t.childs[0];
+        return t.type === "word" && t.childs.length === 0
+            && getWordDefinition(t.context, t.txt) === def;
+    };
+    const [left, right] = inner.childs;
+    if (isSelf(left)) {
+        const count = literalShiftCount(right);
+        if (count === null) return null;
+        return addConstToSlot(def,
+            inner.type === "plus" ? count : -count);
+    }
+    if (inner.type === "plus" && isSelf(right)) {
+        const count = literalShiftCount(left);
+        if (count === null) return null;
+        return addConstToSlot(def, count);
+    }
+    return null;
+}
+
 // --- main dispatch ------------------------------------------
 
 function compileBlock(token: Token): Assembly {
@@ -727,6 +970,8 @@ function compileNode(token: Token): Assembly {
         }
         case "set_word": {
             const def = valueDef(token, token.txt);
+            const fused = fusedSelfAdd(def, token.childs[0]);
+            if (fused !== null) return fused;
             return [...(def.out === undefined
                 ? compileNode(token.childs[0])
                 : compileAs(token.childs[0], def.out)),
@@ -905,6 +1150,33 @@ function compileNode(token: Token): Assembly {
             const promoted = shift ? lt : promoteNumeric(lt, rt);
             const bytes = scalarBytes(promoted);
             const signed = isSignedType(promoted);
+            if (shift) {
+                const count = literalShiftCount(token.childs[1]);
+                if (count !== null) {
+                    const n = promoted === "byte"
+                        || promoted === "sbyte" ? 1 : bytes;
+                    const lines: Assembly = [
+                        ...compileAs(token.childs[0], promoted),
+                    ];
+                    if (count < 0n || count >= BigInt(n * 8)) {
+                        lines.push(...zeroStackBody(n));
+                    } else if (count > 0n) {
+                        const c = Number(count);
+                        if (compact) {
+                            lines.push(...runtimeCall(
+                                `C${token.type.toUpperCase()}${n}${
+                                    token.type === "shr" && signed
+                                        ? "S" : "U"}_${c}`));
+                        } else {
+                            lines.push(...shiftStackBody(
+                                token.type as "shl" | "shr", n, c,
+                                signed, newLabel("cshift")));
+                        }
+                    }
+                    lines.push(...maskByteIf(token));
+                    return lines;
+                }
+            }
             const lines: Assembly = [
                 ...compileAs(token.childs[0], promoted),
                 ...(shift ? compileNode(token.childs[1])
@@ -955,41 +1227,17 @@ function compileNode(token: Token): Assembly {
         case "inc": case "dec": {
             const child = token.childs[0];
             const def = valueDef(child, child.txt);
-            {
-                // In memory with ADM in both modes: Byte/
-                // Bool wraps in the low byte alone, wider
-                // types carry or borrow byte by byte from
-                // the least significant end, SByte then
-                // re-sign-extends its word.
-                const slot = slotLabel(def);
-                const delta = token.type === "inc" ? "#$01" : "#$FF";
-                const bytes = scalarBytes(def.out);
-                if (def.out === "byte" || def.out === "bool") {
-                    return [`ADM ${slot}+1,${delta}`];
-                }
-                if (def.out === "sbyte") {
-                    const neg = newLabel("incdec_neg");
-                    const done = newLabel("incdec_done");
-                    return [
-                        `ADM ${slot}+1,${delta}`,
-                        `LDA ${slot}+1`, "CPA #$80", `BC ${neg}`,
-                        "LDA #$00", `STA ${slot}`, `BRA ${done}`,
-                        `${neg}:`, "LDA #$FF", `STA ${slot}`,
-                        `${done}:`,
-                    ];
-                }
-                const lines: Assembly = [];
-                const done = newLabel("incdec_done");
-                for (let i = bytes - 1; i >= 0; i--) {
-                    lines.push(`ADM ${slot}+${i},${delta}`);
-                    if (i > 0) {
-                        lines.push(token.type === "inc"
-                            ? `BNC ${done}` : `BC ${done}`);
-                    }
-                }
-                lines.push(`${done}:`);
-                return lines;
+            if (def.out === "bool") {
+                return [`ADM ${slotLabel(def)}+1,${
+                    token.type === "inc" ? "#$01" : "#$FF"}`];
             }
+            const lines = addConstToSlot(def,
+                token.type === "inc" ? 1n : -1n);
+            if (lines === null) {
+                return refuse(token,
+                    `inc/dec of ${humanReadableType(def.out)}`);
+            }
+            return lines;
         }
         case "cast_byte": {
             const from = getReturnTypeOfAWord(token.childs[0]);
@@ -2730,7 +2978,7 @@ function wideRuntime(
         const bnot: Assembly = ["LDX U"];
         for (let i = 0; i < n; i++) {
             bnot.push("LDA (X)", "EOR #$FF", "STA (X)");
-            if (i + 1 < n) bnot.push("DEC X");
+            if (i + 1 < n) bnot.push("INC X");
         }
         def(`WBNOT${n}`, [], bnot);
     }
@@ -2996,27 +3244,31 @@ function wideRuntime(
                 }
             }
             lines.push("ADM RT_WCNT+1,#$FF", `BRA ${tag}_loop`,
-                `${tag}_zero:`);
-            if (kind === "WSAR") {
-                lines.push("LDX U",
-                    ...Array.from({ length: n - 1 }, () => "DEC X"),
-                    "LDA (X)", "CPA #$80", `BC ${tag}_fillff`,
-                    "LDA #$00", `BRA ${tag}_fill`,
-                    `${tag}_fillff:`, "LDA #$FF",
-                    `${tag}_fill:`, "STA RT_WTMP+1", "LDX U");
-                for (let i = 0; i < n; i++) {
-                    lines.push("LDA RT_WTMP+1", "STA (X)");
-                    if (i + 1 < n) lines.push("DEC X");
-                }
-            } else {
-                lines.push("LDX U");
-                for (let i = 0; i < n; i++) {
-                    lines.push("LDA #$00", "STA (X)");
-                    if (i + 1 < n) lines.push("DEC X");
-                }
+                // Count at/past the width is 0, signed
+                // shr included (the simulator rule).
+                // Value bytes sit at U..U+n-1.
+                `${tag}_zero:`, "LDX U");
+            for (let i = 0; i < n; i++) {
+                lines.push("LDA #$00", "STA (X)");
+                if (i + 1 < n) lines.push("INC X");
             }
             lines.push(`${tag}_done:`);
             def(`${kind}${n}`, [], lines);
+        }
+    }
+
+    // Constant-count shifts, one small shared routine
+    // per (kind, width, count) for compact mode; only
+    // the counts a program actually writes are emitted.
+    for (const n of [1, 2, 4, 8]) {
+        for (let count = 1; count < n * 8; count++) {
+            def(`CSHL${n}U_${count}`, [], shiftStackBody(
+                "shl", n, count, false, `RT_CSHL${n}U_${count}`));
+            for (const sign of ["U", "S"] as const) {
+                def(`CSHR${n}${sign}_${count}`, [], shiftStackBody(
+                    "shr", n, count, sign === "S",
+                    `RT_CSHR${n}${sign}_${count}`));
+            }
         }
     }
 
@@ -3665,6 +3917,16 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
 
     const prints = usedRuntime.has("EMIT")
         || usedRuntime.has("PRINT_STR") || usedRuntime.has("PRINT_CORE");
+    // Startup DCE: heap/cursor state is initialised
+    // only when the emitted code actually references
+    // it. A program that never allocates pays neither
+    // the heap init nor the RT_HEAP cell (the scratch
+    // DCE below keys off references, and the entry
+    // itself must not be the only referrer); the
+    // cursor is zeroed by LCD_CLEAR when printing.
+    const emittedCode = [...body, ...functions, ...runtime].join("\n");
+    const usesHeap = /\bRT_HEAP\b/.test(emittedCode);
+    const usesCursor = /\bRT_CURSOR\b/.test(emittedCode);
     const lines: Assembly = [
         `; Cazzillo Sharp PC-1500 (LH5801), origin $${
             origin.toString(16).toUpperCase()}, RAM budget ${
@@ -3676,12 +3938,12 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         "LDS #$40BE ; hardware stack below the origin",
         "PSH X",
         "LD UH,#$40", "LD UL,#$FE ; data stack top, below the origin",
-        "LD YH,#SHARP_HEAP>>8", "LD YL,#SHARP_HEAP&255",
-        "LDA YH", "STA RT_HEAP", "LDA YL", "STA RT_HEAP+1",
-        // RT_CURSOR is zeroed by the entry LCD_CLEAR
-        // below whenever print/emit is used; programs
-        // that never print never read it.
-        ...(prints ? [] : ["LDA #$00", "STA RT_CURSOR+1"]),
+        ...(usesHeap ? [
+            "LD YH,#SHARP_HEAP>>8", "LD YL,#SHARP_HEAP&255",
+            "LDA YH", "STA RT_HEAP", "LDA YL", "STA RT_HEAP+1",
+        ] : []),
+        ...(usesCursor && !prints
+            ? ["LDA #$00", "STA RT_CURSOR+1"] : []),
         ...(compact && prints ? [
             // ROM display state: cursor blink off, so
             // BASIC's blinking cursor cannot redraw over
