@@ -523,6 +523,33 @@ print work
 print work
 `);
 
+// Change of a pair element by an impure value
+// expression escapes the stored block (Tommaso,
+// 2026-12-31): the generic change path missed the
+// escape the direct path had, so env/args element
+// strings were freed at the allocating scope's exit
+// while the returned array still pointed at them --
+// corrupted get-env values, and on azucena a native
+// open segfault after the QueryFont reply.
+await checkAgainstSimulator("change pair element impure escape", `
+include "lib/std.cazz"
+'mkstr :['s String 't String s . t ]
+'mk :['s String
+  'out array 2 String
+  change out 0 mkstr s "-0123456789abcdef"
+  change out 1 mkstr s "-fedcba9876543210"
+  out
+]
+'a mk "alpha"
+'i 0
+while i < 50 [
+  'b mk "zzzzzzzzzzzzzzzzzzzz"
+  inc i
+]
+print a at 0
+print a at 1
+`);
+
 // Heap segments (example 198): growth past the first
 // 1 MiB segment, reuse on the second peak. Values match
 // the simulator; the operating-system requests are
@@ -1629,10 +1656,13 @@ print a at 0
 print a at 1
 print program-name # > 0
 print get-env "CAZZILLO_PROBE"
+print get-env "CAZZILLO_PROBE_LONG"
 print [get-env "CAZZILLO_PROBE_ABSENT_XYZ"] = ""
 print env # > 0
-`, "2\nuno\ndue tre\nY\nvalore\nY\nY\n",
-    { args: ["uno", "due tre"], env: { CAZZILLO_PROBE: "valore" } });
+`, "2\nuno\ndue tre\nY\nvalore\n/tmp/tommaso_Xauthority\nY\nY\n",
+    { args: ["uno", "due tre"],
+      env: { CAZZILLO_PROBE: "valore",
+             CAZZILLO_PROBE_LONG: "/tmp/tommaso_Xauthority" } });
 {
     const { asm } = await compileFreeBsd(`
 include "lib/std.cazz"

@@ -5310,6 +5310,14 @@ function changeEmitter(): X86Emitter {
                 "\tpop rax\t; array address",
                 "\tshl rcx, 4",
                 "\tadd rcx, rax",
+                // Pair elements escape like every other
+                // aggregate store (Tommaso, 2026-12-31):
+                // this generic path missed it, so a string
+                // stored by an impure value expression
+                // (env/args building their array) was freed
+                // at the allocating scope's exit while the
+                // array still pointed at it.
+                ...heapEscapeAsm(type, "r8"),
                 "\tmov QWORD PTR [rcx], r8",
                 "\tmov QWORD PTR [rcx + 8], r9",
             ];
