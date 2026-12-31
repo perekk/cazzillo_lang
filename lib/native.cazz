@@ -51,8 +51,21 @@
 ; update need not copy the whole window.
 ; native-present-rects takes the whole dirty
 ; list at once, an array Number of x y w h
-; quads, and returns how many rectangles
-; actually crossed over.
+; quads, and returns how many valid dirty
+; rectangles were presented. Consecutive
+; rectangles whose union is exactly a
+; rectangle (adjacent or overlapping in a row
+; or a column, or one contained in the run)
+; merge into one CopyArea, Jacopo 2026-12-31:
+; measured on Xvfb, 256 adjacent strips and
+; 1024 tiles cost orders of magnitude more
+; than the one rectangle of the same area,
+; degrading every round as each request
+; allocates. The merge never copies a pixel
+; outside the listed rectangles: an L shape
+; stays two copies, its corner keeps the
+; previous frame. Empty or clipped rectangles
+; are skipped without breaking a run.
 ;
 ; A pixmap surface (Carlo, 2026-12-31) is the
 ; reusable form of the same idea: a program-owned
@@ -423,23 +436,111 @@ struct NativeSurface [
 ; Present a whole dirty list in one word:
 ; rects is an array Number of x y w h quads,
 ; each clipped like native-present-rect.
-; Returns how many rectangles actually crossed
-; over; empty or fully clipped ones are
+; Returns how many valid dirty rectangles were
+; presented; empty or fully clipped ones are
 ; skipped, a trailing partial quad is ignored,
 ; and unbuffered presents none, all declared.
+; Consecutive rectangles merge into one
+; CopyArea when their union is exactly a
+; rectangle (see the head): same row or same
+; column, adjacent or overlapping, or one
+; contained in the run so far. The count is
+; rectangles represented, not CopyAreas sent.
 'native-present-rects :['n Native
     'rects array Number
-  'done 0
-  'i 0
-  while i + 3 < rects # [
-    if native-present-rect n
-        rects at i rects at [i + 1]
-        rects at [i + 2] rects at [i + 3] [
-      inc done
+  either [n -> buffered] = 1 [
+    'done 0
+    'pending 0
+    'have 0
+    'ax 0
+    'ay 0
+    'aw 0
+    'ah 0
+    'i 0
+    while i + 3 < rects # [
+      'x rects at i
+      'y rects at [i + 1]
+      'w rects at [i + 2]
+      'h rects at [i + 3]
+      if [x < [n -> w]] and [y < [n -> h]]
+          and [w > 0] and [h > 0] [
+        'cw either w > [n -> w] - x [
+          [n -> w] - x
+        ] [
+          w
+        ]
+        'ch either h > [n -> h] - y [
+          [n -> h] - y
+        ] [
+          h
+        ]
+        'merged 0
+        if have = 1 [
+          either [x >= ax] and [y >= ay]
+              and [x + cw <= ax + aw]
+              and [y + ch <= ay + ah] [
+            merged: 1
+          ] [
+            either [y = ay] and [ch = ah]
+                and [x <= ax + aw]
+                and [ax <= x + cw] [
+              'nx either x < ax [x] [ax]
+              'end either x + cw > ax + aw [
+                x + cw
+              ] [
+                ax + aw
+              ]
+              ax: nx
+              aw: end - nx
+              merged: 1
+            ] [
+              if [x = ax] and [cw = aw]
+                  and [y <= ay + ah]
+                  and [ay <= y + ch] [
+                'ny either y < ay [y] [ay]
+                'end either y + ch > ay + ah [
+                  y + ch
+                ] [
+                  ay + ah
+                ]
+                ay: ny
+                ah: end - ny
+                merged: 1
+              ]
+            ]
+          ]
+        ]
+        either merged = 1 [
+          inc pending
+        ] [
+          if have = 1 [
+            if x11-copy-area [n -> display]
+                [n -> pix] [n -> win] [n -> gc]
+                ax ay aw ah ax ay [
+              done: done + pending
+            ]
+          ]
+          ax: x
+          ay: y
+          aw: cw
+          ah: ch
+          have: 1
+          pending: 1
+        ]
+      ]
+      i: i + 4
     ]
-    i: i + 4
+    if have = 1 [
+      if x11-copy-area [n -> display]
+          [n -> pix] [n -> win] [n -> gc]
+          ax ay aw ah ax ay [
+        done: done + pending
+      ]
+    ]
+    done
+  ] [
+    0
   ]
-  done
 ]
 'native-fill-rect :['n Native 'x Number
     'y Number 'w Number 'h Number

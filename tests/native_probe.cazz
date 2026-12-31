@@ -245,6 +245,74 @@ check "native present rects second"
   [native-read-rgb n 220 340] = 0xffff00
 check "native present rects between kept"
   [native-read-rgb n 140 340] = 0x202830
+; Merging consecutive dirty rectangles copies
+; only their exact union: an L shape stays two
+; copies and its corner, yellow in the pixmap,
+; keeps the previous frame on the window. A
+; contained rectangle and an empty one inside
+; the run are represented/skipped as declared.
+drop native-color n 0xffff00
+drop native-fill-rect n 400 320 60 40
+drop native-color n 0xff00ff
+drop native-fill-rect n 400 320 60 20
+drop native-color n 0x00ffff
+drop native-fill-rect n 400 340 20 20
+'ldirty array 16 Number
+change ldirty 0 400
+change ldirty 1 320
+change ldirty 2 60
+change ldirty 3 20
+change ldirty 4 410
+change ldirty 5 325
+change ldirty 6 10
+change ldirty 7 10
+change ldirty 8 640
+change ldirty 9 0
+change ldirty 10 10
+change ldirty 11 10
+change ldirty 12 400
+change ldirty 13 340
+change ldirty 14 20
+change ldirty 15 20
+check "native present rects L count"
+  [native-present-rects n ldirty] = 3
+drop native-sync n
+check "native present rects L top"
+  [native-read-rgb n 440 330] = 0xff00ff
+check "native present rects L left"
+  [native-read-rgb n 410 350] = 0x00ffff
+check "native present rects L corner kept"
+  [native-read-rgb n 440 350] = 0x202830
+; Adjacent and overlapping in one row merge:
+; the whole 520..580 span crosses, outside
+; keeps the previous frame, count is the
+; rectangles represented, not CopyAreas.
+drop native-color n 0x00ff00
+drop native-fill-rect n 520 320 30 40
+drop native-color n 0x0000ff
+drop native-fill-rect n 550 320 30 40
+'mdirty array 12 Number
+change mdirty 0 520
+change mdirty 1 320
+change mdirty 2 30
+change mdirty 3 40
+change mdirty 4 550
+change mdirty 5 320
+change mdirty 6 30
+change mdirty 7 40
+change mdirty 8 540
+change mdirty 9 320
+change mdirty 10 30
+change mdirty 11 40
+check "native present rects merge count"
+  [native-present-rects n mdirty] = 3
+drop native-sync n
+check "native present rects merge left"
+  [native-read-rgb n 535 340] = 0x00ff00
+check "native present rects merge right"
+  [native-read-rgb n 565 340] = 0x0000ff
+check "native present rects merge outside kept"
+  [native-read-rgb n 590 340] = 0x202830
 check "native surface free"
   native-surface-free n surf
 check "native surface blit after free false"

@@ -1,0 +1,102 @@
+; Native present-rects bench (Jacopo,
+; 2026-12-31): many adjacent dirty rectangles
+; against the one rectangle with the same pixel
+; area, interleaved rounds with a sync closing
+; each timed batch. Not in check_x86: a
+; measuring instrument, run by hand against
+; Xvfb with DISPLAY set. The strips and tiles
+; are in scan order, the shape a dirty list
+; from widgets or text cells arrives in.
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+include "lib/native.cazz"
+
+'n native-open "present rects bench" 1024 768
+drop native-background n 0x202830
+drop native-double-buffer n true
+drop native-color n 0xff8040
+drop native-fill-rect n 0 0 512 400
+drop native-sync n
+
+; 256 vertical strips 2x400: area 512x400.
+'strips array 1024 Number
+'i 0
+while i < 256 [
+  change strips i * 4 i * 2
+  change strips [i * 4 + 1] 0
+  change strips [i * 4 + 2] 2
+  change strips [i * 4 + 3] 400
+  inc i
+]
+; 1024 tiles 8x8 row-major: area 256x256.
+'tiles array 4096 Number
+'j 0
+while j < 1024 [
+  change tiles j * 4 [j % 32] * 8
+  change tiles [j * 4 + 1] [j / 32] * 8
+  change tiles [j * 4 + 2] 8
+  change tiles [j * 4 + 3] 8
+  inc j
+]
+'one-strip array 4 Number
+change one-strip 0 0
+change one-strip 1 0
+change one-strip 2 512
+change one-strip 3 400
+'one-tile array 4 Number
+change one-tile 0 0
+change one-tile 1 0
+change one-tile 2 256
+change one-tile 3 256
+
+'round 0
+while round < 3 [
+  't0 now-ms
+  'k 0
+  'seen 0
+  while k < 5 [
+    seen: seen + native-present-rects n strips
+    inc k
+  ]
+  drop native-sync n
+  prin "strips256 ms " prin now-ms - t0
+  prin " count " print seen
+  't1 now-ms
+  'k1 0
+  'seen1 0
+  while k1 < 5 [
+    seen1: seen1
+      + native-present-rects n one-strip
+    inc k1
+  ]
+  drop native-sync n
+  prin "one512x400 ms " prin now-ms - t1
+  prin " count " print seen1
+  't2 now-ms
+  'k2 0
+  'seen2 0
+  while k2 < 5 [
+    seen2: seen2 + native-present-rects n tiles
+    inc k2
+  ]
+  drop native-sync n
+  prin "tiles1024 ms " prin now-ms - t2
+  prin " count " print seen2
+  't3 now-ms
+  'k3 0
+  'seen3 0
+  while k3 < 5 [
+    seen3: seen3
+      + native-present-rects n one-tile
+    inc k3
+  ]
+  drop native-sync n
+  prin "one256x256 ms " prin now-ms - t3
+  prin " count " print seen3
+  inc round
+]
+drop native-close n
+print "BENCH DONE"
