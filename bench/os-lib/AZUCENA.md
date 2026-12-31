@@ -215,3 +215,29 @@ connect, accept, send/recv both ways, close,
 delete, refused connect, overlong path) ending
 with `OS UNIX PROBE ALL OK`, exit status 0, and
 the temporary directory empty afterwards.
+
+## Group 7: X11 window
+
+Asm inspected: the Unix socket foundation of
+group 6 under lib/x11.cazz (pure protocol, zero
+libraries). Not verified on FreeBSD until this
+runs natively in the i3 session on azucena,
+where DISPLAY and ~/.Xauthority are the real
+ones. The probe opens DISPLAY, maps a 320x200
+window, fills a red rectangle, reads the pixel
+back with GetImage and waits for Expose.
+
+```fish
+cd ~/src/mio_linguaggio_cazzillo
+./cazz freebsd compile bench/os-lib/x11_probe_freebsd.cazz
+./bench/os-lib/x11_probe_freebsd
+echo $status
+./cazz freebsd compile examples/x86/219_X11_window.cazz
+./examples/x86/219_X11_window
+```
+
+Expected: the probe ends with `X11 PROBE ALL OK`,
+exit status 0. The demo opens a window with
+coloured rectangles and closes on any key,
+click or window-manager close, printing
+`finestra aperta...` then `chiusa`.

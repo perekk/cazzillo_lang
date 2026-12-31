@@ -1,0 +1,856 @@
+; targets: [linux freebsd]
+; X11 client library (Renato, 2026-12-31, Perekk:
+; "procediamo con quello che manca, faremo una
+; x11.cazz"). Pure Cazzillo over the Unix/TCP
+; sockets of lib/os.cazz, zero external libraries:
+; the protocol is a documented byte stream and this
+; file speaks it directly, so the binary stays
+; static no-libc and keeps working indefinitely.
+; Include order:
+;   include "lib/linux.cazz"   ; or lib/freebsd.cazz
+;   include "lib/os.cazz"
+;   include "lib/file.cazz"    ; for ~/.Xauthority
+;   include "lib/x11.cazz"
+; This text is portable: every OS difference lives
+; in the twin OS libraries below lib/os.cazz.
+;
+; Design, declared by Perekk: two graphics modes
+; will stand on this file and neither is closed
+; off here. A retro mode, C64 style, draws into a
+; logical framebuffer (320x200 or kin) that the
+; presentation scales to the window; a native mode
+; draws at system resolution for interfaces. So
+; this layer knows windows, presentation and pixel
+; format, and nothing about 320x200: window size
+; is a parameter, the pixel format (depth and the
+; red/green/blue masks) is read from the server
+; setup, and drawing words take coordinates and
+; sizes as given. The software framebuffer and
+; its scaling (PutImage) are the next step, above
+; this file, shared by both modes. The retro
+; framebuffer keeps the 320x200 aspect with square
+; pixels and scales fractionally to the window
+; with letterbox where needed: exact integer
+; multiples are not required, tiling window
+; managers make them impractical (Perekk). The
+; approved presentation is deterministic
+; fractional nearest-neighbour scaling written in
+; Cazzillo in the library, logical framebuffer to
+; window buffer, one PutImage, no XRender and no
+; blur by default; bilinear smoothing only as a
+; future explicit optional word. The retro pixel
+; is a Byte index into a 256-entry RGB24 palette
+; whose first 16 entries are the named C64
+; colours, any entry redefinable by the program
+; with its own RGB24; the native mode instead
+; takes direct RGB24 colour. Proposed names for
+; that step: retro-open, retro-palette-set,
+; retro-present, retro-present-smooth, and the
+; c64-black..c64-light-grey constants.
+;
+;   'd x11-open                 ; DISPLAY from env
+;   if x11-connected? d [
+;     'win x11-create-window d 320 200
+;     'gc x11-create-gc d win
+;     drop x11-map-window d win
+;     drop x11-set-foreground d gc x11-color d 255 0 0
+;     drop x11-fill-rect d win gc 10 10 100 50
+;     'ev x11-next-event d 1000
+;     drop x11-close d
+;   ]
+;
+; Errors are values, never crashes: x11-open
+; returns a display x11-connected? refuses, with
+; x11-error holding the reason (the server's own
+; refusal text when it sends one). An X error
+; packet during the session is stored in the
+; display (x11-last-error-code and friends) and
+; also delivered as an event of type 0, so no
+; error is silently swallowed.
+;
+; Step 1 scope, declared: handshake with cookie
+; authentication, one screen, window/GC creation,
+; filled rectangles, Expose/KeyPress/ButtonPress/
+; ClientMessage events, WM_DELETE_WINDOW through
+; InternAtom and WM_PROTOCOLS, GetImage single
+; pixel read-back for verification. Next steps:
+; PutImage framebuffer presentation and scaling,
+; full keymap, mouse detail, MIT-SHM, XRender,
+; fonts. Little-endian client only, declared:
+; both targets are x86-64.
+
+struct XDisplay [
+  'sock Socket
+  'reason String
+  'rid-base Number
+  'rid-mask Number
+  'rid-next Number
+  'root Number
+  'root-visual Number
+  'depth Number
+  'white Number
+  'black Number
+  'screen-w Number
+  'screen-h Number
+  'red-mask Number
+  'green-mask Number
+  'blue-mask Number
+  'min-keycode Number
+  'max-keycode Number
+  'queue String
+  'reply String
+  'last-error-code Number
+  'last-error-seq Number
+  'last-error-bad Number
+  'wm-delete Number
+]
+
+; One event, decoded from the 32-byte packet.
+; type is the X event code with the high bit
+; cleared (12 Expose, 2 KeyPress, 4 ButtonPress,
+; 33 ClientMessage, 0 error, 0 with code 0 also
+; means "no event within the timeout": tell them
+; apart by x11-last-error-code or the detail).
+; x/y are event coordinates, width/height the
+; Expose size, detail the keycode or button,
+; window the event window, atom the ClientMessage
+; type atom and data its first data word (the
+; WM_DELETE_WINDOW atom arrives there).
+struct XEvent [
+  'type Number
+  'detail Number
+  'x Number
+  'y Number
+  'width Number
+  'height Number
+  'window Number
+  'atom Number
+  'data Number
+]
+
+'x11-connected? :['d XDisplay
+  [d -> reason] = ""
+]
+'x11-error :['d XDisplay d -> reason ]
+'x11-last-error-code :['d XDisplay d -> last-error-code ]
+
+; Internal: a fresh String of n zero bytes, the
+; packed buffer requests are built in. Built by
+; doubling, like os-buffer, but zeros: request
+; padding and unused fields must be zero.
+'x11-zeros :['n Number
+  's ""
+  'chunk os-buffer 1
+  poke chunk !addr 0 !<
+  'm n
+  while m > 0 [
+    if m % 2 = 1 [ s: s . chunk ]
+    m: m / 2
+    chunk: chunk . chunk
+  ]
+  s
+]
+
+; Internal: little-endian put/get, signed reads
+; for the i16 coordinates events carry.
+'x11-put :['buf String 'off Number 'value Number 'n Number
+  os-put buf off value n
+]
+'x11-get :['buf String 'off Number 'n Number
+  os-get buf off n
+]
+'x11-get-signed :['buf String 'off Number 'n Number
+  'v os-get buf off n
+  'limit 1
+  'i 0
+  while i < n * 8 [ limit: limit * 2 inc i ]
+  either v >= limit / 2 [ v - limit ] [ v ]
+]
+
+; Internal: copy len bytes of s at off into a
+; fresh String.
+'x11-sub :['s String 'off Number 'len Number
+  os-copy-bytes s !addr + off len
+]
+
+; Internal: read exactly n bytes from the socket,
+; "" when the connection ends or fails first.
+; One socket-recv is one read; the protocol needs
+; exact lengths, so accumulate.
+'x11-read-exact :['d XDisplay 'n Number
+  'out ""
+  'failed false
+  while [out # < n] and [failed !] [
+    'chunk socket-recv [d -> sock] n - out #
+    either chunk = "" [
+      failed: true
+    ] [
+      out: out . chunk
+    ]
+  ]
+  either failed [ "" ] [ out ]
+]
+
+; Internal: send one request buffer whole.
+'x11-send :['d XDisplay 'buf String
+  socket-send [d -> sock] buf
+]
+
+; Internal: allocate a resource id from the
+; server-granted base/mask range.
+'x11-new-id :['d XDisplay
+  'id [d -> rid-base] bor [d -> rid-next]
+  d -> rid-next: [d -> rid-next] + 1
+  id
+]
+
+; ----------------------------------------------------------------
+; DISPLAY and Xauthority. DISPLAY shape is
+; [host]:display[.screen]; an empty host, "unix"
+; or "localhost" means the Unix socket
+; /tmp/.X11-unix/X<display>, any other host means
+; TCP port 6000+display. No DISPLAY at all means
+; :0, declared. The cookie comes from XAUTHORITY
+; or ~/.Xauthority: records of big-endian u16
+; lengths, matched on the name
+; MIT-MAGIC-COOKIE-1 and the display number; no
+; cookie is not an error here, the server decides
+; (a local Xvfb often wants none, a desktop
+; session usually wants the cookie).
+; ----------------------------------------------------------------
+'x11-display-host ""
+'x11-display-number 0
+'x11-display-screen 0
+
+; Internal: digits of s from i, value and count
+; through globals (one return value per word).
+'x11-num-value 0
+'x11-num-count 0
+'x11-parse-num :['s String 'i Number
+  x11-num-value: 0
+  x11-num-count: 0
+  'done false
+  while [i + x11-num-count < s #] and [done !] [
+    'c [peek [s !addr + i + x11-num-count]] !n
+    either [c >= 48] and [c <= 57] [
+      x11-num-value: x11-num-value * 10 + c - 48
+      inc x11-num-count
+    ] [
+      done: true
+    ]
+  ]
+]
+
+'x11-parse-display :['name String
+  x11-display-host: ""
+  x11-display-number: 0
+  x11-display-screen: 0
+  'colon 0 - 1
+  'i 0
+  while i < name # [
+    if [peek [name !addr + i]] !n = 58 [ colon: i ]
+    inc i
+  ]
+  either colon < 0 [
+    x11-display-host: name
+  ] [
+    x11-display-host: x11-sub name 0 colon
+    x11-parse-num name colon + 1
+    x11-display-number: x11-num-value
+    'rest colon + 1 + x11-num-count
+    if [rest < name #] and
+       [[peek [name !addr + rest]] !n = 46] [
+      x11-parse-num name rest + 1
+      x11-display-screen: x11-num-value
+    ]
+  ]
+]
+
+; Internal: big-endian u16 at off, the Xauthority
+; length shape.
+'x11-get-be16 :['s String 'off Number
+  [peek [s !addr + off]] !n * 256
+    + [peek [s !addr + off + 1]] !n
+]
+
+; Internal: the cookie for display number n, ""
+; when none is found or no authority file exists.
+'x11-cookie :['n Number
+  'path get-env "XAUTHORITY"
+  if path = "" [
+    'home get-env "HOME"
+    if home # > 0 [ path: home . "/.Xauthority" ]
+  ]
+  'cookie ""
+  if path # > 0 [
+    'data read-file path
+    'want n !str
+    'off 0
+    while off + 2 <= data # [
+      'family x11-get-be16 data off
+      'addr-len x11-get-be16 data off + 2
+      'num-off off + 4 + addr-len
+      either num-off + 2 > data # [
+        off: data #
+      ] [
+        'num-len x11-get-be16 data num-off
+        'name-off num-off + 2 + num-len
+        either name-off + 2 > data # [
+          off: data #
+        ] [
+          'name-len x11-get-be16 data name-off
+          'data-off name-off + 2 + name-len
+          either data-off + 2 > data # [
+            off: data #
+          ] [
+            'data-len x11-get-be16 data data-off
+            'end data-off + 2 + data-len
+            either end > data # [
+              off: data #
+            ] [
+              'num x11-sub data num-off + 2 num-len
+              'name x11-sub data name-off + 2 name-len
+              if [name = "MIT-MAGIC-COOKIE-1"] and
+                 [[num = want] or [num = ""]] [
+                cookie: x11-sub data data-off + 2 data-len
+              ]
+              off: end
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+  cookie
+]
+
+; ----------------------------------------------------------------
+; Handshake and setup. The client speaks first:
+; byte order 'l', protocol 11.0, the auth name and
+; data padded to four bytes. The server answers
+; success with the setup body, failure with a
+; reason string, or an authenticate demand this
+; step declares unsupported. The setup body gives
+; the resource id range, the first screen (root
+; window, white/black pixels, size) and, walking
+; its depths, the root visual's colour masks: the
+; pixel format both graphics modes will present
+; through, read from the server, never assumed.
+; ----------------------------------------------------------------
+
+; Internal: pad a string to a multiple of four.
+'x11-pad4 :['s String
+  'out s
+  while out # % 4 > 0 [
+    out: out . x11-zeros 1
+  ]
+  out
+]
+
+; Internal: walk the setup body into the display
+; fields. Screen index wanted is honoured by
+; skipping whole screens; a screen beyond the
+; server's count leaves the first, declared.
+'x11-parse-setup :['d XDisplay 'body String 'screen Number
+  d -> rid-base: x11-get body 4 4
+  d -> rid-mask: x11-get body 8 4
+  d -> rid-next: 0
+  'vendor-len x11-get body 16 2
+  'num-screens [peek [body !addr + 20]] !n
+  'num-formats [peek [body !addr + 21]] !n
+  d -> min-keycode: [peek [body !addr + 26]] !n
+  d -> max-keycode: [peek [body !addr + 27]] !n
+  'off 32
+  off: off + [vendor-len + 3] / 4 * 4
+  off: off + num-formats * 8
+  'want either screen < num-screens [ screen ] [ 0 ]
+  's 0
+  while s <= want [
+    'root x11-get body off 4
+    'white x11-get body off + 8 4
+    'black x11-get body off + 12 4
+    'w x11-get body off + 20 2
+    'h x11-get body off + 22 2
+    'visual x11-get body off + 32 4
+    'root-depth [peek [body !addr + off + 38]] !n
+    'num-depths [peek [body !addr + off + 39]] !n
+    if s = want [
+      d -> root: root
+      d -> white: white
+      d -> black: black
+      d -> screen-w: w
+      d -> screen-h: h
+      d -> root-visual: visual
+      d -> depth: root-depth
+    ]
+    off: off + 40
+    'di 0
+    while di < num-depths [
+      'dep [peek [body !addr + off]] !n
+      'num-visuals x11-get body off + 2 2
+      off: off + 8
+      'vi 0
+      while vi < num-visuals [
+        if [s = want] and [dep = root-depth] and
+           [ [x11-get body off 4] = visual] [
+          d -> red-mask: x11-get body off + 8 4
+          d -> green-mask: x11-get body off + 12 4
+          d -> blue-mask: x11-get body off + 16 4
+        ]
+        off: off + 24
+        inc vi
+      ]
+      inc di
+    ]
+    inc s
+  ]
+]
+
+'x11-open-display :['name String
+  x11-parse-display name
+  'd new XDisplay [
+    'sock socket-closed 'reason "" 'rid-base 0
+    'rid-mask 0 'rid-next 0 'root 0 'root-visual 0
+    'depth 0 'white 0 'black 0 'screen-w 0
+    'screen-h 0 'red-mask 0 'green-mask 0
+    'blue-mask 0 'min-keycode 0 'max-keycode 0
+    'queue "" 'reply "" 'last-error-code 0 'last-error-seq 0
+    'last-error-bad 0 'wm-delete 0
+  ]
+  'host x11-display-host
+  'sock either [host = ""] or [host = "unix"] or
+      [host = "localhost"] [
+    unix-connect "/tmp/.X11-unix/X" .
+      x11-display-number !str
+  ] [
+    tcp-connect host 6000 + x11-display-number
+  ]
+  either socket-open? sock [
+    d -> sock: sock
+    'cookie x11-cookie x11-display-number
+    'auth-name either cookie # > 0 [
+      "MIT-MAGIC-COOKIE-1"
+    ] [
+      ""
+    ]
+    'hello x11-zeros 12
+    poke hello !addr 108 !<
+    x11-put hello 2 11 2
+    x11-put hello 4 0 2
+    x11-put hello 6 auth-name # 2
+    x11-put hello 8 cookie # 2
+    'sent socket-send sock
+      hello . [x11-pad4 auth-name] . [x11-pad4 cookie]
+    either sent [
+      'head x11-read-exact d 8
+      either head # < 8 [
+        d -> reason: "x11: server closed the handshake"
+      ] [
+        'status [peek head !addr] !n
+        'extra x11-get head 6 2
+        'body x11-read-exact d extra * 4
+        either body # < extra * 4 [
+          d -> reason: "x11: short setup reply"
+        ] [
+          either status = 1 [
+            x11-parse-setup d body x11-display-screen
+          ] [
+            either status = 0 [
+              'reason-len [peek [head !addr + 1]] !n
+              d -> reason: "x11: " .
+                x11-sub body 0 reason-len
+            ] [
+              d -> reason:
+                "x11: authenticate demanded, unsupported"
+            ]
+          ]
+        ]
+      ]
+    ] [
+      d -> reason: "x11: handshake send failed"
+    ]
+  ] [
+    d -> reason: "x11: cannot connect to " . name
+  ]
+  if [d -> reason] # > 0 [
+    if socket-open? [d -> sock] [
+      drop socket-close [d -> sock]
+    ]
+  ]
+  d
+]
+
+; Open the display named by DISPLAY (":0" when the
+; variable is absent). The returned display says
+; x11-connected? false and x11-error the reason
+; when anything refuses: no socket, bad handshake,
+; server refusal with its own text.
+'x11-open :[
+  'name get-env "DISPLAY"
+  x11-open-display either name = "" [ ":0" ] [ name ]
+]
+
+'x11-close :['d XDisplay
+  either socket-open? [d -> sock] [
+    socket-close [d -> sock]
+  ] [
+    false
+  ]
+]
+
+; The pixel for an RGB triple in the server's
+; format: each channel scaled into its mask, so
+; the same call serves a 24-bit desktop and any
+; other TrueColor depth the setup reported. A
+; mask of zero (a palette visual) yields black,
+; declared: palette allocation is a later step.
+'x11-channel :['mask Number 'value Number
+  either mask = 0 [
+    0
+  ] [
+    'shift 0
+    'm mask
+    while m % 2 = 0 [
+      m: m / 2
+      inc shift
+    ]
+    'bits 0
+    while m > 0 [
+      if m % 2 = 1 [ inc bits ]
+      m: m / 2
+    ]
+    'max 1
+    'i 0
+    while i < bits [ max: max * 2 inc i ]
+    'scaled value * [max - 1] / 255
+    'out scaled
+    'j 0
+    while j < shift [ out: out * 2 inc j ]
+    out
+  ]
+]
+'x11-color :['d XDisplay 'r Number 'g Number 'b Number
+  [x11-channel [d -> red-mask] r]
+    bor [x11-channel [d -> green-mask] g]
+    bor [x11-channel [d -> blue-mask] b]
+]
+
+; ----------------------------------------------------------------
+; Requests. Each word builds its packet in a zeroed
+; buffer and sends it whole; the server processes
+; requests in order, so a following x11-sync (a
+; GetInputFocus round trip) proves everything
+; before it landed and surfaces any error packet
+; into the display fields. Window and GC ids are
+; plain Numbers allocated from the granted range.
+; Coordinates and sizes are parameters, never
+; constants of a mode: the retro framebuffer and
+; the native interface will both present through
+; windows made here.
+; ----------------------------------------------------------------
+
+; Create a window of w x h on the root, black
+; background, listening to Expose, KeyPress,
+; ButtonPress and StructureNotify. Returns the
+; window id, 0 when not connected.
+'x11-create-window :['d XDisplay 'w Number 'h Number
+  either x11-connected? d [
+    'win x11-new-id d
+    'req x11-zeros 40
+    poke req !addr 1 !<
+    poke [req !addr + 1] [d -> depth] !<
+    x11-put req 2 10 2
+    x11-put req 4 win 4
+    x11-put req 8 [d -> root] 4
+    x11-put req 12 0 2
+    x11-put req 14 0 2
+    x11-put req 16 w 2
+    x11-put req 18 h 2
+    x11-put req 20 0 2
+    x11-put req 22 1 2
+    x11-put req 24 [d -> root-visual] 4
+    x11-put req 28 2050 4
+    x11-put req 32 [d -> black] 4
+    x11-put req 36 163845 4
+    drop x11-send d req
+    win
+  ] [
+    0
+  ]
+]
+
+'x11-map-window :['d XDisplay 'win Number
+  'req x11-zeros 8
+  poke req !addr 8 !<
+  x11-put req 2 2 2
+  x11-put req 4 win 4
+  x11-send d req
+]
+
+'x11-create-gc :['d XDisplay 'drawable Number
+  either x11-connected? d [
+    'gc x11-new-id d
+    'req x11-zeros 16
+    poke req !addr 55 !<
+    x11-put req 2 4 2
+    x11-put req 4 gc 4
+    x11-put req 8 drawable 4
+    x11-put req 12 0 4
+    drop x11-send d req
+    gc
+  ] [
+    0
+  ]
+]
+
+'x11-set-foreground :['d XDisplay 'gc Number 'pixel Number
+  'req x11-zeros 16
+  poke req !addr 56 !<
+  x11-put req 2 4 2
+  x11-put req 4 gc 4
+  x11-put req 8 4 4
+  x11-put req 12 pixel 4
+  x11-send d req
+]
+
+; One filled rectangle in the GC foreground.
+'x11-fill-rect :['d XDisplay 'win Number 'gc Number
+    'x Number 'y Number 'w Number 'h Number
+  'req x11-zeros 20
+  poke req !addr 70 !<
+  x11-put req 2 5 2
+  x11-put req 4 win 4
+  x11-put req 8 gc 4
+  x11-put req 12 x % 65536 2
+  x11-put req 14 y % 65536 2
+  x11-put req 16 w 2
+  x11-put req 18 h 2
+  x11-send d req
+]
+
+; Internal: read one 32-byte packet, waiting up to
+; timeout milliseconds (-1 forever). "" on timeout
+; or a closed connection. A reply packet carries
+; its extra length in words at offset 4 and is
+; read whole; events and errors are 32 bytes.
+'x11-read-packet :['d XDisplay 'timeout Number
+  either socket-readable? [d -> sock] timeout [
+    'head x11-read-exact d 32
+    either head # < 32 [
+      ""
+    ] [
+      either [peek head !addr] !n = 1 [
+        'extra x11-get head 4 4
+        either extra = 0 [
+          head
+        ] [
+          head . [x11-read-exact d [extra * 4]]
+        ]
+      ] [
+        head
+      ]
+    ]
+  ] [
+    ""
+  ]
+]
+
+; Internal: record an error packet in the display
+; and queue it as an event, so it is both visible
+; in the fields and delivered in order.
+'x11-note-error :['d XDisplay 'pkt String
+  d -> last-error-code: [peek [pkt !addr + 1]] !n
+  d -> last-error-seq: x11-get pkt 2 2
+  d -> last-error-bad: x11-get pkt 4 4
+  d -> queue: [d -> queue] . pkt
+]
+
+; Internal: wait for a reply packet, queueing
+; events and errors met on the way. "" when the
+; timeout passes or the connection closes. A
+; reply stashed by x11-next-event is taken first.
+'x11-wait-reply :['d XDisplay 'timeout Number
+  either [d -> reply] # > 0 [
+    'stash d -> reply
+    d -> reply: ""
+    stash
+  ] [
+    'out ""
+    'done false
+    while done ! [
+      'pkt x11-read-packet d timeout
+      either pkt = "" [
+        done: true
+      ] [
+        'kind [peek pkt !addr] !n
+        either kind = 1 [
+          out: pkt
+          done: true
+        ] [
+          either kind = 0 [
+            x11-note-error d pkt
+          ] [
+            d -> queue: [d -> queue] . pkt
+          ]
+        ]
+      ]
+    ]
+    out
+  ]
+]
+
+; Round trip: true when the server answered, with
+; any error from earlier requests recorded and
+; queued. The proof that drawing landed.
+'x11-sync :['d XDisplay
+  'req x11-zeros 4
+  poke req !addr 43 !<
+  x11-put req 2 1 2
+  drop x11-send d req
+  'reply x11-wait-reply d 5000
+  reply # > 0
+]
+
+; Intern an atom by name, creating it when
+; only-if-exists is false. 0 when absent or on
+; failure.
+'x11-intern-atom :['d XDisplay 'name String
+    'only-if-exists Bool
+  'req x11-zeros 8
+  poke req !addr 16 !<
+  poke [req !addr + 1]
+    [either only-if-exists [1] [0]] !<
+  'padded x11-pad4 name
+  x11-put req 2 2 + padded # / 4 2
+  x11-put req 4 name # 2
+  drop x11-send d req . padded
+  'reply x11-wait-reply d 5000
+  either reply # >= 32 [
+    x11-get reply 8 4
+  ] [
+    0
+  ]
+]
+
+; Ask the window manager to send ClientMessage
+; instead of killing the connection on close:
+; WM_PROTOCOLS property holding WM_DELETE_WINDOW.
+; Returns the delete atom, 0 on failure; compare
+; an event's data against it.
+'x11-set-wm-delete :['d XDisplay 'win Number
+  'protocols x11-intern-atom d "WM_PROTOCOLS" false
+  'delete x11-intern-atom d "WM_DELETE_WINDOW" false
+  either [protocols > 0] and [delete > 0] [
+    'req x11-zeros 28
+    poke req !addr 18 !<
+    poke [req !addr + 1] 0 !<
+    x11-put req 2 7 2
+    x11-put req 4 win 4
+    x11-put req 8 protocols 4
+    x11-put req 12 4 4
+    poke [req !addr + 16] 32 !<
+    x11-put req 20 1 4
+    x11-put req 24 delete 4
+    drop x11-send d req
+    d -> wm-delete: delete
+    delete
+  ] [
+    0
+  ]
+]
+
+; Read one pixel back with GetImage ZPixmap: the
+; verification word, and the seed of the frame
+; read-back a presentation layer may want. The
+; reply data starts at offset 32; depth decides
+; how many bytes the pixel occupies.
+'x11-read-pixel :['d XDisplay 'win Number
+    'x Number 'y Number
+  'req x11-zeros 20
+  poke req !addr 73 !<
+  poke [req !addr + 1] 2 !<
+  x11-put req 2 5 2
+  x11-put req 4 win 4
+  x11-put req 8 x % 65536 2
+  x11-put req 10 y % 65536 2
+  x11-put req 12 1 2
+  x11-put req 14 1 2
+  x11-put req 16 4294967295 4
+  drop x11-send d req
+  'reply x11-wait-reply d 5000
+  either reply # > 32 [
+    x11-get reply 32 4
+  ] [
+    0
+  ]
+]
+
+; ----------------------------------------------------------------
+; Events. x11-next-event waits up to timeout
+; milliseconds (-1 forever) and decodes one
+; packet; type 0 with detail 0 means the timeout
+; passed with nothing, type 0 with a detail is an
+; X error code. Queued packets from reply waits
+; are delivered first, in order.
+; ----------------------------------------------------------------
+'x11-decode-event :['pkt String
+  'ev new XEvent [
+    'type 0 'detail 0 'x 0 'y 0 'width 0 'height 0
+    'window 0 'atom 0 'data 0
+  ]
+  if pkt # >= 32 [
+    'kind [peek pkt !addr] !n
+    ev -> type: kind band 127
+    ev -> detail: [peek [pkt !addr + 1]] !n
+    either kind = 0 [
+      ev -> data: x11-get pkt 4 4
+    ] [
+      either [ev -> type] = 12 [
+        ev -> window: x11-get pkt 4 4
+        ev -> x: x11-get-signed pkt 8 2
+        ev -> y: x11-get-signed pkt 10 2
+        ev -> width: x11-get pkt 12 2
+        ev -> height: x11-get pkt 14 2
+      ] [
+        either [ev -> type] = 33 [
+          ev -> window: x11-get pkt 4 4
+          ev -> atom: x11-get pkt 8 4
+          ev -> data: x11-get pkt 12 4
+        ] [
+          ev -> window: x11-get pkt 12 4
+          ev -> x: x11-get-signed pkt 24 2
+          ev -> y: x11-get-signed pkt 26 2
+        ]
+      ]
+    ]
+  ]
+  ev
+]
+
+'x11-next-event :['d XDisplay 'timeout Number
+  either [d -> queue] # >= 32 [
+    'pkt x11-sub [d -> queue] 0 32
+    d -> queue: x11-sub [d -> queue] 32
+      [d -> queue] # - 32
+    x11-decode-event pkt
+  ] [
+    'pkt x11-read-packet d timeout
+    either pkt = "" [
+      x11-decode-event ""
+    ] [
+      either [peek pkt !addr] !n = 1 [
+        d -> reply: pkt
+        x11-next-event d 0
+      ] [
+        either [peek pkt !addr] !n = 0 [
+          d -> last-error-code: [peek [pkt !addr + 1]] !n
+          d -> last-error-seq: x11-get pkt 2 2
+          d -> last-error-bad: x11-get pkt 4 4
+          x11-decode-event pkt
+        ] [
+          x11-decode-event pkt
+        ]
+      ]
+    ]
+  ]
+]

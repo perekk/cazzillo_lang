@@ -1,0 +1,60 @@
+; X11 probe (Renato, 2026-12-31): automated
+; end-to-end against a real server (Xvfb in
+; check_x86, the desktop session on azucena).
+; Opens DISPLAY, creates and maps a window, draws
+; a red rectangle, reads the pixel back with
+; GetImage and compares it with the colour asked
+; for, waits for Expose, interns WM_DELETE_WINDOW.
+; Linux here; for FreeBSD change the include to
+; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+include "lib/std.cazz"
+include "lib/linux.cazz"
+include "lib/os.cazz"
+include "lib/file.cazz"
+include "lib/x11.cazz"
+
+'fails 0
+'check :['name String 'ok Bool
+  either ok [
+    prin "ok " print name
+  ] [
+    prin "FAIL " print name
+    inc fails
+  ]
+]
+
+'d x11-open
+check "connect" x11-connected? d
+check "screen size" [d -> screen-w] > 0
+check "depth" [d -> depth] >= 8
+'win x11-create-window d 320 200
+check "create window" win > 0
+'gc x11-create-gc d win
+check "create gc" gc > 0
+'delete x11-set-wm-delete d win
+check "wm delete atom" delete > 0
+check "map window" x11-map-window d win
+'red x11-color d 255 0 0
+check "set foreground" x11-set-foreground d gc red
+check "fill rect" x11-fill-rect d win gc 10 10 100 50
+check "sync" x11-sync d
+check "no x error" [x11-last-error-code d] = 0
+'pixel x11-read-pixel d win 20 20
+check "pixel red" pixel = red
+'outside x11-read-pixel d win 300 190
+check "pixel background" outside = [d -> black]
+'exposed false
+'tries 0
+while [exposed !] and [tries < 20] [
+  'ev x11-next-event d 500
+  if [ev -> type] = 12 [ exposed: true ]
+  inc tries
+]
+check "expose event" exposed
+check "close" x11-close d
+
+either fails = 0 [
+  print "X11 PROBE ALL OK"
+] [
+  prin "X11 PROBE FAILS " print fails
+]

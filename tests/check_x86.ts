@@ -155,6 +155,91 @@ async function checkExpected(name: string, source: string, expected: string,
     }
 }
 
+// X11 step 1 (Renato, 2026-12-31): lib/x11.cazz
+// against a real server. Xvfb on a private display
+// when available; the probe opens DISPLAY, maps a
+// window, fills a red rectangle, reads the pixel
+// back with GetImage and waits for Expose. Without
+// Xvfb the group is a declared skip, never a pass
+// by silence. FreeBSD is compile-only, asm
+// inspected for the Unix socket foundation.
+{
+    const probe = read("tests/x11_probe.cazz");
+    const expected = probe.split("\n")
+        .filter(line => line.startsWith('check "'))
+        .map(line => `ok ${line.split('"')[1]}\n`).join("")
+        + "X11 PROBE ALL OK\n";
+    // A display number of our own, stale lock and
+    // socket removed first: a killed Xvfb leaves
+    // both behind and the next server refuses.
+    const display = 90 + (Deno.pid % 50);
+    for (const stale of [`/tmp/.X${display}-lock`,
+        `/tmp/.X11-unix/X${display}`]) {
+        try { Deno.removeSync(stale); } catch { /* absent */ }
+    }
+    let xvfb: Deno.ChildProcess | undefined;
+    try {
+        xvfb = new Deno.Command("Xvfb", {
+            args: [`:${display}`, "-screen", "0", "800x600x24"],
+            stdout: "null", stderr: "null",
+        }).spawn();
+    } catch {
+        xvfb = undefined;
+    }
+    if (xvfb === undefined) {
+        check("x11 probe against Xvfb", true,
+            "(skipped: no Xvfb on this host)");
+    } else {
+        // Wait for the server socket to appear.
+        for (let i = 0; i < 50; i++) {
+            try {
+                Deno.statSync(`/tmp/.X11-unix/X${display}`);
+                break;
+            } catch {
+                await new Promise(r => setTimeout(r, 100));
+            }
+        }
+        try {
+            // Compile through the CLI in a fresh process:
+            // the in-process compiler heap is already
+            // carrying a hundred cases by here, and the
+            // x11+os+file macro expansion on top of it
+            // OOM-killed the probe compile on this host.
+            // The CLI also uses the .caxx cache.
+            const built = await runCommand(Deno.execPath(),
+                ["run", "--allow-all", root + "cazz.ts",
+                 "linux", "compile", "tests/x11_probe.cazz"],
+                root);
+            if (!built.success) {
+                check("x11 probe against Xvfb", false,
+                    `(CLI compile failed: ${built.stderr})`);
+            } else {
+                const env = { ...Deno.env.toObject(), DISPLAY: `:${display}` };
+                delete env.XAUTHORITY;
+                const ran = await runCommand(
+                    root + "tests/x11_probe", [], undefined, { env });
+                check("x11 probe against Xvfb",
+                    ran.code === 0
+                    && decoder.decode(ran.stdout) === expected,
+                    `(exit ${ran.code}, native ${JSON.stringify(decoder.decode(ran.stdout))})`);
+                try { Deno.removeSync(root + "tests/x11_probe"); } catch { /* gone */ }
+                try { Deno.removeSync(root + "tests/x11_probe.asm"); } catch { /* gone */ }
+            }
+        } finally {
+            try { xvfb.kill(); } catch { /* already gone */ }
+            await xvfb.status;
+        }
+    }
+}
+{
+    const { asm } = await compileFreeBsd(
+        read("bench/os-lib/x11_probe_freebsd.cazz"));
+    check("freebsd x11 unix socket foundation",
+        asm.includes("# NUMBER 97") && asm.includes("cmp rax, 103")
+        && asm.includes("neg rax"),
+        "(socket 97, sun_path capacity 103)");
+}
+
 // Curated examples: straight-line (01, 05) and the
 // stage-2 set (variables, comparisons, if/either,
 // while, contexts, functions).
@@ -1277,7 +1362,7 @@ print read-key
     const { asm } = await compileFreeBsd(
         read("bench/os-lib/os_unix_probe_freebsd.cazz"));
     check("freebsd os unix socket numbers",
-        asm.includes("# NUMBER 97") && asm.includes("# NUMBER 103")
+        asm.includes("# NUMBER 97") && asm.includes("cmp rax, 103")
         && asm.includes("neg rax"),
         "(socket 97, sun_path capacity 103)");
 }

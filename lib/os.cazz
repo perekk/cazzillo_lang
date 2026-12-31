@@ -428,6 +428,10 @@ struct DateTime [
 derive Socket SNumber
 
 'socket-open? :['s Socket [s !SNumber] >= 0 !sn ]
+; A closed Socket value, for libraries above this
+; one that hold a socket field before connecting:
+; the Socket representation stays private here.
+'socket-closed :[ -1 !sn !Socket ]
 'print :[ priority 10 's array Word Socket
   '[ print [s !SNumber] !str ] ]
 'prin :[ priority 10 's array Word Socket
