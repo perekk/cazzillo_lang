@@ -3536,6 +3536,43 @@ export function zpBoolSelectAsm(
     ];
 }
 
+// Outcome tail of a three-way branch compare whose
+// sequence branches to less/greater and falls through on
+// equal. Outcomes sharing a target share one trampoline:
+// the group targeting the label the caller emits next
+// goes last with no JMP at all, the other group is one
+// JMP. Equal falling through to its own target branches
+// over the trampoline with BEQ (the zero flag is still
+// set from the deciding CMP, and the trampoline is at
+// most nine bytes, always in branch range) instead of a
+// three-byte JMP. Six to nine bytes against nine to
+// twelve for one trampoline per outcome.
+export function zpThreeWayBranchOutcomeAsm(
+    truth: { less: boolean, equal: boolean, greater: boolean },
+    negate: boolean, body: string, end: string,
+    fallthrough: "body" | "end", less: string, greater: string,
+): Assembly {
+    const target = (value: boolean) => (value !== negate) ? body : end;
+    const fallthroughLabel = fallthrough === "body" ? body : end;
+    const farLabel = fallthrough === "body" ? end : body;
+    const farOutcomes = [
+        ...(target(truth.less) === farLabel ? [`${less}:`] : []),
+        ...(target(truth.greater) === farLabel ? [`${greater}:`] : []),
+    ];
+    const nearOutcomes = [
+        ...(target(truth.less) === fallthroughLabel ? [`${less}:`] : []),
+        ...(target(truth.greater) === fallthroughLabel ? [`${greater}:`] : []),
+    ];
+    return [
+        ...(target(truth.equal) === fallthroughLabel
+            ? [`BEQ ${fallthroughLabel}`]
+            : [`JMP ${farLabel}`]),
+        ...farOutcomes,
+        ...(farOutcomes.length > 0 ? [`JMP ${farLabel}`] : []),
+        ...nearOutcomes,
+    ];
+}
+
 // Signed byte comparison with an SByte struct field on
 // one side: biasing both bytes by XOR $80 turns the
 // signed order into the unsigned one, so one CMP decides
@@ -3658,12 +3695,6 @@ export function zpSignedByteCompareBranchAsm(
     const id = S.zpLabelIndex++;
     const less = `zp_sbbr_less_${id}`;
     const greater = `zp_sbbr_greater_${id}`;
-    const target = (value: boolean) => (value !== negate) ? body : end;
-    const fallthroughLabel = fallthrough === "body" ? body : end;
-    const lessFallsThrough = target(truth.less) === fallthroughLabel;
-    const outcome = (label: string, value: boolean) => [
-        `${label}:`, `JMP ${target(value)}`,
-    ];
     return [
         `; zp: signed byte three-way compare against ${plan.rightRef}, branch on ${negate ? "not " : ""}${type}`,
         ...plan.rightStage,
@@ -3672,11 +3703,8 @@ export function zpSignedByteCompareBranchAsm(
         `CMP ${plan.rightRef}`,
         `BCC ${less}`,
         `BNE ${greater}`,
-        `JMP ${target(truth.equal)}`,
-        ...(lessFallsThrough
-            ? [...outcome(greater, truth.greater), `${less}:`]
-            : [...outcome(less, truth.less), `${greater}:`,
-                `JMP ${target(truth.greater)}`]),
+        ...zpThreeWayBranchOutcomeAsm(truth, negate, body, end,
+            fallthrough, less, greater),
     ];
 }
 
@@ -3896,8 +3924,6 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const id = S.zpLabelIndex++;
         const less = `zp_br_m256_less_${id}`;
         const greater = `zp_br_m256_greater_${id}`;
-        const target = (value: boolean) => (value !== negate) ? body : end;
-        const fallthroughLabel = fallthrough === "body" ? body : end;
         const comment = `; zp: unsigned compare ${left} against #${k * 256}, multiple of 256, high byte decides${type === "lt" || type === "gteq" ? "" : ", low byte only on equal high bytes"}, branch on ${negate ? "not " : ""}${type}`;
         if (type === "lt" || type === "gteq") {
             const skip = `zp_br_m256_skip_${id}`;
@@ -3916,11 +3942,6 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
                         `JMP ${body}`, `${skip}:`]),
             ];
         }
-        const lessFallsThrough = target(truth.less) === fallthroughLabel;
-        const outcome = (label: string, value: boolean) => [
-            `${label}:`,
-            `JMP ${target(value)}`,
-        ];
         return [
             comment,
             ...ldyLeft(true),
@@ -3931,18 +3952,15 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             ...ldyLeft(false),
             `LDA ${left}`,
             `BNE ${greater}`,
-            `JMP ${target(truth.equal)}`,
-            ...(lessFallsThrough
-                ? [...outcome(greater, truth.greater), `${less}:`]
-                : [...outcome(less, truth.less), `${greater}:`,
-                    `JMP ${target(truth.greater)}`]),
+            ...zpThreeWayBranchOutcomeAsm(truth, negate, body, end,
+                fallthrough, less, greater),
         ];
     }
     // Slot against an immediate bound, the loop-guard shape
     // i < 8191: compare high bytes first, so the common
     // less-than outcome is LDA/CMP/BCC instead of a 16-bit
-    // subtraction. Less falls through last; equal and
-    // greater take JMP trampolines to their far labels.
+    // subtraction. Outcomes group by target, the
+    // fallthrough group last with no JMP.
     if (!byteOperands && type !== "eq" && leftRef !== undefined
         && rightRef !== undefined && rightRef.startsWith("#")
         && rightHighRef !== undefined && rightHighRef.startsWith("#")) {
@@ -3950,13 +3968,6 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         const id = S.zpLabelIndex++;
         const less = `zp_br_less_${id}`;
         const greater = `zp_br_greater_${id}`;
-        const target = (value: boolean) => (value !== negate) ? body : end;
-        const fallthroughLabel = fallthrough === "body" ? body : end;
-        const lessFallsThrough = target(truth.less) === fallthroughLabel;
-        const outcome = (label: string, value: boolean) => [
-            `${label}:`,
-            `JMP ${target(value)}`,
-        ];
         return [
             `; zp: ${signed ? "signed" : "unsigned"} high-first compare ${leftRef} against ${rightRef}, branch on ${negate ? "not " : ""}${type}`,
             ...ldyLeft(true),
@@ -3970,11 +3981,8 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
             `CMP ${rightRef}`,
             `BCC ${less}`,
             `BNE ${greater}`,
-            `JMP ${target(truth.equal)}`,
-            ...(lessFallsThrough
-                ? [...outcome(greater, truth.greater), `${less}:`]
-                : [...outcome(less, truth.less), `${greater}:`,
-                    `JMP ${target(truth.greater)}`]),
+            ...zpThreeWayBranchOutcomeAsm(truth, negate, body, end,
+                fallthrough, less, greater),
         ];
     }
     if (!byteOperands && type !== "eq") {
@@ -4116,22 +4124,12 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         ];
     }
     const less = `zp_br_less_${id}`;
-    const equal = `zp_br_equal_${id}`;
     const greater = `zp_br_greater_${id}`;
-    const target = (value: boolean) => (value !== negate) ? body : end;
-    const outcome = (label: string, value: boolean) => [
-        `${label}:`,
-        `JMP ${target(value)}`,
-    ];
-    // One of less/greater always targets the label the caller
-    // emits next (relational truth tables here are byte
-    // operands; Number relational took the subtraction path
-    // above). Put that outcome last with no JMP: it falls
-    // through to its target. Equal keeps its trampoline: it
-    // is reached by falling through the second BNE, so moving
-    // it last would cost a JMP over the others.
-    const fallthroughLabel = fallthrough === "body" ? body : end;
-    const lessFallsThrough = target(truth.less) === fallthroughLabel;
+    // Outcomes grouped by target (see
+    // zpThreeWayBranchOutcomeAsm): the fallthrough group
+    // last with no JMP, equal branching over the far
+    // trampoline on the CMP zero flag when it belongs to
+    // the fallthrough group.
     return [
         comment,
         ...(byteOperands ? [] : [
@@ -4144,10 +4142,8 @@ export function zpCompareBranchAsm(reg: number, type: TokenType, negate: boolean
         `CMP ${right}`,
         `BCC ${less}`,
         `BNE ${greater}`,
-        ...outcome(equal, truth.equal),
-        ...(lessFallsThrough
-            ? [...outcome(greater, truth.greater), `${less}:`]
-            : [...outcome(less, truth.less), `${greater}:`]),
+        ...zpThreeWayBranchOutcomeAsm(truth, negate, body, end,
+            fallthrough, less, greater),
     ];
 }
 
