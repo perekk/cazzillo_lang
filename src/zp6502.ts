@@ -5141,6 +5141,12 @@ export function analyzeZpByteRanges(ast: Token) {
     // either/call assignments, and a word naming a
     // group member must not re-enter the same join.
     const aliasJoinActive = new Set<Token>();
+    // Field keys whose construction writes are being
+    // joined: a field built from a same-named field
+    // (f -> arr from e -> arr) is a self-reference in
+    // the join equation and contributes no elements
+    // beyond the other writes, the least fixpoint.
+    const fieldJoinActive = new Set<Token>();
     // Which signature and argument position each
     // parameter belongs to, so an at or length read on
     // an array parameter can join the array arguments
@@ -5282,24 +5288,33 @@ export function analyzeZpByteRanges(ast: Token) {
                     ({ expr: write.expr!,
                         enclosing: write.enclosing }));
             }
+            if (fieldJoinActive.has(field.key)) return [];
             const writes = (fieldArrayWrites.get(field.key) ?? [])
                 .filter(write => liveEvent(write));
             if (writes.length === 0) return undefined;
+            fieldJoinActive.add(field.key);
             const joined: Array<{
                 expr: Token, enclosing?: FunctionSignature }> = [];
             for (const write of writes) {
                 const part = elementExprsOf(write.expr,
                     write.enclosing, env, visiting, depth + 1);
-                if (part === undefined) return undefined;
+                if (part === undefined) {
+                    fieldJoinActive.delete(field.key);
+                    return undefined;
+                }
                 joined.push(...part);
             }
             for (const write of arrayElemWrites.get(field.key) ?? []) {
                 if (!liveEvent(write)) continue;
-                if (write.expr === undefined) return undefined;
+                if (write.expr === undefined) {
+                    fieldJoinActive.delete(field.key);
+                    return undefined;
+                }
                 joined.push({ expr: write.expr,
                     enclosing: write.enclosing });
             }
-            return joined;
+            fieldJoinActive.delete(field.key);
+            return joined.length === 0 ? undefined : joined;
         }
         // A zero-argument call is a plain word too:
         // it falls through to the call exits below.
@@ -5462,26 +5477,35 @@ export function analyzeZpByteRanges(ast: Token) {
                     ({ expr: write.expr!,
                         enclosing: write.enclosing }));
             }
+            if (fieldJoinActive.has(field.key)) return [];
             const writes = (fieldArrayWrites.get(field.key) ?? [])
                 .filter(write => liveEvent(write));
             if (writes.length === 0) return undefined;
+            fieldJoinActive.add(field.key);
             const joined: Array<{
                 expr: Token, enclosing?: FunctionSignature }> = [];
             for (const write of writes) {
                 const part = elementExprAt(write.expr, index,
                     write.enclosing, env, visiting, depth + 1);
-                if (part === undefined) return undefined;
+                if (part === undefined) {
+                    fieldJoinActive.delete(field.key);
+                    return undefined;
+                }
                 joined.push(...part);
             }
             for (const write of arrayElemWrites.get(field.key) ?? []) {
                 if (!liveEvent(write)
                     || (write.index !== undefined
                         && write.index !== index)) continue;
-                if (write.expr === undefined) return undefined;
+                if (write.expr === undefined) {
+                    fieldJoinActive.delete(field.key);
+                    return undefined;
+                }
                 joined.push({ expr: write.expr,
                     enclosing: write.enclosing });
             }
-            return joined;
+            fieldJoinActive.delete(field.key);
+            return joined.length === 0 ? undefined : joined;
         }
         // A zero-argument call is a plain word too:
         // it falls through to the call exits below.
@@ -5654,14 +5678,19 @@ export function analyzeZpByteRanges(ast: Token) {
                 aliasJoinActive.delete(field.key);
                 return joined?.writes;
             }
+            if (fieldJoinActive.has(field.key)) return [];
             const writes = (fieldArrayWrites.get(field.key) ?? [])
                 .filter(write => liveEvent(write));
             if (writes.length === 0) return undefined;
+            fieldJoinActive.add(field.key);
             const joined: ElemWrite[] = [];
             for (const write of writes) {
                 const part = iterableWritesOf(write.expr,
                     write.enclosing, env, visiting, depth + 1);
-                if (part === undefined) return undefined;
+                if (part === undefined) {
+                    fieldJoinActive.delete(field.key);
+                    return undefined;
+                }
                 joined.push(...part);
             }
             // Element writes through the field itself
@@ -5671,7 +5700,8 @@ export function analyzeZpByteRanges(ast: Token) {
             // records under that name.
             joined.push(...(arrayElemWrites.get(field.key) ?? [])
                 .filter(write => liveEvent(write)));
-            return joined;
+            fieldJoinActive.delete(field.key);
+            return joined.length === 0 ? undefined : joined;
         }
         // A zero-argument call is a plain word too:
         // it falls through to the call exits below.
