@@ -1,0 +1,76 @@
+; Div/mod by constant cycle probe. CIA totals Long at $C800+4*n.
+include "lib/c64.cazz"
+'store-long :['addr Number 'value Long
+  poke addr [value band 255] !<
+  poke addr + 1 [value shr 8 band 255] !<
+  poke addr + 2 [value shr 16 band 255] !<
+  poke addr + 3 [value shr 24 band 255] !<]
+'cia-start :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0 !<
+  poke 0xdd04 255 !< poke 0xdd05 255 !<
+  poke 0xdd06 255 !< poke 0xdd07 255 !<
+  poke 0xdd0e 0x10 !< poke 0xdd0f 0x50 !<
+  poke 0xdd0f 0x41 !< poke 0xdd0e 0x01 !<]
+'cia-elapsed :[
+  poke 0xdd0e 0 !< poke 0xdd0f 0x40 !<
+  'ta [peek 0xdd04] !l + [[peek 0xdd05] !l shl 8]
+  'tb [peek 0xdd06] !l + [[peek 0xdd07] !l shl 8]
+  [65535 !l - tb shl 16] + [65535 !l - ta]]
+'accN 0 'accB 0 !< 'accL 0 !l 'w 0 'q 0 'r 0
+'s -12345 !sn 'accS 0 !sn
+'i 0 !<
+w: [peek 0xd012] !n + 2000
+
+; 0 empty
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ i: i + 1 !< ] ]
+store-long 51200 cia-elapsed
+; 1 div10
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] / 10 i: i + 1 !< ] ]
+store-long 51204 cia-elapsed
+; 2 mod10
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] % 10 i: i + 1 !< ] ]
+store-long 51208 cia-elapsed
+; 3 pair-expr
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [[i !n + 1000] / 10] + [[i !n + 1000] % 10] i: i + 1 !< ] ]
+store-long 51212 cia-elapsed
+; 4 pair-scalar
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ w: i !n + 1000 q: w / 10 r: w % 10 accN: q + r i: i + 1 !< ] ]
+store-long 51216 cia-elapsed
+; 5 div40
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] / 40 i: i + 1 !< ] ]
+store-long 51220 cia-elapsed
+; 6 div320
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] / 320 i: i + 1 !< ] ]
+store-long 51224 cia-elapsed
+; 7 div256
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] / 256 i: i + 1 !< ] ]
+store-long 51228 cia-elapsed
+; 8 mod256
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: [i !n + 1000] % 256 i: i + 1 !< ] ]
+store-long 51232 cia-elapsed
+; 9 byte-div10
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: [i + 37 !<] / 10 !< i: i + 1 !< ] ]
+store-long 51236 cia-elapsed
+; 10 byte-mod10
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: [i + 37 !<] % 10 !< i: i + 1 !< ] ]
+store-long 51240 cia-elapsed
+; 11 signed-div10
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accS: [s + i !sn] / 10 i: i + 1 !< ] ]
+store-long 51244 cia-elapsed
+; 12 long-div7
+cia-start
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accL: [4000000000 !l + i !l] / 7 i: i + 1 !< ] ]
+store-long 51248 cia-elapsed
+print accN
