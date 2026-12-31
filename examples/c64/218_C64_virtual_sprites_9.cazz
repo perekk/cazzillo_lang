@@ -9,11 +9,12 @@
 ; through. One explicit spr-commit after setup
 ; installs virtual mode; then wait-blank
 ; auto-commits every frame, including the frame
-; where the ninth sprite appears. The orbit is
-; precomputed into tables and the moves run
-; before wait-blank, as in demo 216: trig and
-; divisions per sprite after the blank overran
-; the frame and froze the multiplexing. No
+; where the ninth sprite appears. Coordinates
+; are computed live with coord128, the declared
+; approximate shift form, and the moves run
+; before wait-blank: exact trig and divisions
+; per sprite after the blank overran the frame
+; and froze the multiplexing. No
 ; peek/poke: key-down? KEY_SPACE is the library
 ; keyboard, keyboard-irq-off keeps its IRQ out
 ; of the frame budget.
@@ -131,13 +132,6 @@ spr nine [
 ; wears digit i + 1, colour i + 1.
 'shapes array [one two three four five six seven eight nine]
 'n 8
-; Orbit tables: angle -> x, y, computed once.
-'ox array 256 Number
-'oy array 256 Number
-loop a 256 [
-  change ox a [148 + 120 * [cos a !<] !sn / 127] !n
-  change oy a [88 + 74 * [sin a !<] / 127] !n
-]
 ; Phase of each sprite on the orbit; respread
 ; whenever n changes, never inside the loop.
 'phase array 9 Number
@@ -160,7 +154,7 @@ while true [
     loop i n [change phase i i * 256 / n]]
   loop i n [
     'a [t + phase at i] band 255
-    spr-move i ox at a oy at a
+    spr-move i coord128 148 120 [a + 64] !< coord128 88 74 a !<
   ]
   inc t
   wait-blank
