@@ -2811,6 +2811,17 @@ export function analyzeZpByteRanges(ast: Token) {
         signature: FunctionSignature, argIndex: number,
         call: Token, ancestors: Token[],
     }> = [];
+    // A change whose base is not a tracked name (a
+    // call result, an at-selected inner array, a
+    // fresh literal) resolves after the scan, when
+    // the call-exit and element joins exist: the
+    // write lands under every tracked name the base
+    // can reach, a fresh base reaches none, and an
+    // unproven base still poisons every array.
+    const deferredChangeEvents: Array<{
+        target: Token, value: Token, index?: number,
+        enclosing?: FunctionSignature,
+    }> = [];
     const paramMutatedDirect = new Set<Token>();
     // Parameters reassigned in some body: a length
     // join over call-site arguments no longer bounds
@@ -3699,10 +3710,17 @@ export function analyzeZpByteRanges(ast: Token) {
             } else if (Array.isArray(target.out)
                 && target.out[0] === "array") {
                 // Change through an untracked element
-                // expression: which array it reaches
-                // is not tracked, so every array
-                // widens.
-                arrayPoisonEvents.push({ enclosing: current });
+                // expression (a call result, an
+                // at-selected inner array): deferred
+                // to the post-scan resolution below,
+                // which records the write under the
+                // tracked names the base can reach
+                // or poisons every array when the
+                // base proves nothing.
+                deferredChangeEvents.push({
+                    target, value: token.childs[2],
+                    index: zpConstantLiteral(token.childs[1]),
+                    enclosing: current });
             }
             if (def !== undefined && zpIsByteArrayDef(def)
                 && def.global) {
@@ -4330,6 +4348,17 @@ export function analyzeZpByteRanges(ast: Token) {
             if (parent.type === "lenght" && parent.childs[0] === child) {
                 return true;
             }
+            // A change through the returned alias is a
+            // tracked write, not an untracked escape:
+            // the deferred change resolution records
+            // the element write under the argument's
+            // own key, so the binder joins it (or
+            // widens on a big value) instead of the
+            // pass poisoning the array outright. An
+            // unproven base poisons every array there.
+            if (parent.type === "change" && parent.childs[0] === child) {
+                return true;
+            }
             if ((parent.type === "either" && parent.childs[0] !== child)
                 || (parent.type === "at" && parent.childs[0] === child)
                 || ((parent.type === "block" || parent.type === "group")
@@ -4477,6 +4506,7 @@ export function analyzeZpByteRanges(ast: Token) {
             }
         }
     }
+    const groupMembers = new Map<Token, Set<Token>>();
     {
         const seen = new Set<Token>();
         for (const start of groupLinks.keys()) {
@@ -4506,6 +4536,7 @@ export function analyzeZpByteRanges(ast: Token) {
             const poisoned = [...group].some(key =>
                 poisonedArrays.has(key));
             for (const key of group) {
+                groupMembers.set(key, group);
                 if (writes.length > 0) {
                     arrayElemWrites.set(key, writes);
                 }
@@ -5233,6 +5264,177 @@ export function analyzeZpByteRanges(ast: Token) {
         }
         return undefined;
     };
+    // Deferred change bases resolve here, ahead of
+    // every element-write consumer: the tracked
+    // names an array expression can reach, through
+    // either branches, call exits (a recursive frame
+    // contributes nothing, the base exits cover it)
+    // and at-selected inner arrays at a proven index
+    // inside the known length. A fresh literal,
+    // sized or rom base reaches no tracked name and
+    // resolves empty; the same shape selected out
+    // of a tracked container is stored, not fresh,
+    // and proves nothing, like any other unproven
+    // base. A resolved parameter key mutates the
+    // parameter, so caller arrays passed for it
+    // poison through the pass summary, the same
+    // widening a direct change on the parameter
+    // gets during the scan.
+    {
+        type ChangeKey = { key: Token, field: boolean };
+        const resolveChangeTargets = (expr: Token,
+            env: JoinEnv, visiting: JoinFrame[],
+            depth: number, stored: boolean):
+            ChangeKey[] | undefined => {
+            if (depth > 8) return undefined;
+            const token = zpUnwrapExpr(expr);
+            if ((token.type === "array"
+                    && (token.childs.length === 1
+                        || token.childs.length === 2))
+                || token.type === "rom_array"
+                || (token.type === "literal"
+                    && token.out === "string")) {
+                return stored ? undefined : [];
+            }
+            if (token.type === "either"
+                && token.childs.length === 3) {
+                const then = resolveChangeTargets(
+                    token.childs[1], env, visiting,
+                    depth + 1, stored);
+                const otherwise = resolveChangeTargets(
+                    token.childs[2], env, visiting,
+                    depth + 1, stored);
+                if (then === undefined
+                    || otherwise === undefined) return undefined;
+                const keys = [...then];
+                for (const key of otherwise) {
+                    if (!keys.some(other =>
+                        other.key === key.key)) keys.push(key);
+                }
+                return keys;
+            }
+            if (token.type === "word"
+                && token.childs.length === 0
+                && callSignatureOf(token) === undefined) {
+                const def = zpValueDef(token);
+                if (def === undefined
+                    || !isArrayLikeType(def.internalType)) {
+                    return undefined;
+                }
+                const substituted = env.get(def.token);
+                if (substituted !== undefined) {
+                    return resolveChangeTargets(substituted,
+                        env, visiting, depth + 1, stored);
+                }
+                return [{ key: def.token, field: false }];
+            }
+            if (token.type === "arrow") {
+                const field = zpStructField(token);
+                return field !== undefined
+                    && isArrayLikeType(field.type)
+                    ? [{ key: field.key, field: true }]
+                    : undefined;
+            }
+            if (token.type === "at"
+                && token.childs.length === 2) {
+                const index = zpConstantLiteral(token.childs[1]);
+                const length = knownLengthOfExpr(
+                    token.childs[0], env, visiting);
+                if (index === undefined || length === undefined
+                    || index < 0 || index >= length) {
+                    return undefined;
+                }
+                const inners = elementExprAt(token.childs[0],
+                    index, undefined, env, visiting, depth + 1);
+                if (inners === undefined
+                    || inners.length === 0) return undefined;
+                const keys: ChangeKey[] = [];
+                for (const inner of inners) {
+                    const part = resolveChangeTargets(
+                        inner.expr, env, visiting,
+                        depth + 1, true);
+                    if (part === undefined) return undefined;
+                    for (const key of part) {
+                        if (!keys.some(other =>
+                            other.key === key.key)) keys.push(key);
+                    }
+                }
+                return keys;
+            }
+            const entered = enterCall(token, env, visiting);
+            if (entered === "cycle") return [];
+            if (entered !== undefined) {
+                const keys: ChangeKey[] = [];
+                for (const exit of entered.exits) {
+                    const part = resolveChangeTargets(exit,
+                        entered.innerEnv,
+                        entered.innerVisiting, depth + 1, false);
+                    if (part === undefined) return undefined;
+                    for (const key of part) {
+                        if (!keys.some(other =>
+                            other.key === key.key)) keys.push(key);
+                    }
+                }
+                return keys;
+            }
+            return undefined;
+        };
+        let newMutated = false;
+        for (const event of deferredChangeEvents) {
+            if (!liveEvent(event)) continue;
+            const keys = resolveChangeTargets(event.target,
+                new Map(), [], 0, false);
+            if (keys === undefined) {
+                poisonAllArrays = true;
+                continue;
+            }
+            const write = { expr: event.value,
+                enclosing: event.enclosing,
+                index: event.index };
+            for (const { key, field } of keys) {
+                if (field) fieldKeys.add(key);
+                for (const member of
+                    groupMembers.get(key) ?? [key]) {
+                    noteArrayElemWrite(member, write);
+                }
+                if (paramDefTokens.has(key)
+                    && !paramMutated.has(key)) {
+                    paramMutated.add(key);
+                    newMutated = true;
+                }
+            }
+        }
+        if (newMutated) {
+            for (let changed = true; changed;) {
+                changed = false;
+                for (const edge of paramPassEdges) {
+                    if (paramMutated.has(edge.from)) continue;
+                    const calleeParam =
+                        (paramDefsOf.get(edge.signature) ?? [])
+                            [edge.argIndex];
+                    if (calleeParam === undefined
+                        || paramMutated.has(calleeParam.token)) {
+                        paramMutated.add(edge.from);
+                        changed = true;
+                    }
+                }
+            }
+            for (const pass of arrayPassEvents) {
+                if (!liveEvent(pass)) continue;
+                const calleeParam =
+                    (paramDefsOf.get(pass.signature) ?? [])
+                        [pass.argIndex];
+                if (calleeParam !== undefined
+                    && paramMutated.has(calleeParam.token)) {
+                    for (const member of
+                        groupMembers.get(pass.key)
+                            ?? [pass.key]) {
+                        poisonedArrays.add(member);
+                    }
+                }
+            }
+        }
+    }
     // Element intervals for at reads: the same element
     // writes join under the array definition token, so
     // zpIntervalOf can prove an at read whose index
