@@ -77,7 +77,13 @@ struct Stack [
 'streq :['a String 'b String
   'ok a # = b #
   'i 0 'ca 0 !< 'cb 0 !<
-  while i < a # [
+  ; ok is already false when the lengths differ, so
+  ; the loop never reads past the shorter string
+  ; (Umberto, 2026-12-31: a long reply compared with
+  ; "" read past the static empty string and
+  ; segfaulted under the FreeBSD/LLD layout, where
+  ; the next page is unmapped; GNU ld masked it).
+  while [i < a #] and ok [
     ca: peek [a !addr + i]
     cb: peek [b !addr + i]
     either ca = cb [] [ok: false]

@@ -550,6 +550,28 @@ print a at 0
 print a at 1
 `);
 
+// String equality must not read past the shorter
+// string (Umberto, 2026-12-31): streq looped over
+// a # regardless of b #, so a long X11 reply compared
+// with "" read past the static empty string and
+// segfaulted on azucena under the FreeBSD/LLD layout
+// (next page unmapped); GNU ld's layout masked it.
+await checkAgainstSimulator("streq shorter second string", `
+include "lib/std.cazz"
+'long ""
+'i 0
+while i < 200 [
+  long: long . "0123456789abcdef"
+  inc i
+]
+print long = ""
+print "" = long
+print long = "0123"
+print long = long
+print "abc" = "abcd"
+print "abcd" = "abc"
+`);
+
 // Sole-owner array elements + interprocedural summaries
 // (Nadia heap2): an element slot of a sole container
 // releases its old block on change; an element copied
