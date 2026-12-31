@@ -1315,10 +1315,16 @@ export function createVocabulary(): Vocabulary {
 
                 // A foreach body: the context is reserved, now the
                 // binders get the current index and element copy.
-                if (token.parent?.type === "foreach") {
+                // Only the body child: a grouped iterable block
+                // is also a direct child of the foreach, and
+                // writing the binders there corrupts its frame
+                // (the element copy lands on the static link).
+                if (token.parent?.type === "foreach"
+                    && token.parent.childs[3] === token) {
                     foreachSimWriteBinders(simEnv, token.parent);
                 }
-                if (token.parent?.type === "foreach_field") {
+                if (token.parent?.type === "foreach_field"
+                    && token.parent.childs[4] === token) {
                     foreachFieldSimWriteBinders(simEnv, token.parent);
                 }
             },
