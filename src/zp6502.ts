@@ -4183,67 +4183,81 @@ export function analyzeZpByteRanges(ast: Token) {
         if (stampTightened === 0) break;
         runFixpoint();
     }
-    for (const [key, expr] of exactCandidates) {
-        if (writeCounts.get(key) !== 1 || S.zpRangeUnknownDefs.has(key)) continue;
-        const value = zpConstantLiteral(expr);
-        if (value !== undefined && value <= 65535) {
-            S.zpExactConstants.set(key, value);
-        }
-        // The same single-write scalar at 64-bit width: a
-        // 2Long declared with a literal past 2^32 is exact
-        // for wide consumers, and one declared with a
-        // small literal (7 !2l) is exact for narrow
-        // consumers too, which the narrow literal reader
-        // above cannot see through the cast. Bits extend
-        // from the declared type the way a cast of the
-        // stored value would.
-        const constant = zpIntegerConstantBits(expr);
-        if (constant !== undefined) {
-            let bits = constant.bits;
-            if (constant.signed && constant.width < 64
-                && (bits >> BigInt(constant.width - 1)) !== 0n) {
-                bits |= ((1n << 64n) - 1n)
-                    ^ ((1n << BigInt(constant.width)) - 1n);
-            }
-            S.zpExact64Constants.set(key, bits);
-            if (bits <= 65535n && !S.zpExactConstants.has(key)) {
-                S.zpExactConstants.set(key, Number(bits));
-            }
-        }
-    }
+    // Exact scalars and exact fields feed each other:
+    // a field initialised from an exact scalar (through
+    // an either or arithmetic, folded in
+    // zpIntegerConstantBits), a scalar declared from an
+    // exact field, a field initialised from another
+    // struct's exact field. Iterate both joins until
+    // no new exact value appears; a field initialised
+    // from its own field never seeds itself, because
+    // every construction must agree before the key is
+    // set and the self-read is unknown until then.
     const mutatedFields = new Set(fieldMutations
         .filter(mutation => liveEvent(mutation))
         .map(mutation => mutation.key));
-    for (const [key, constructions] of fieldConstructions) {
-        if (mutatedFields.has(key)
-            || S.zpRangeUnknownDefs.has(key)) continue;
-        const live = constructions.filter(c => liveEvent(c));
-        if (live.length === 0) continue;
-        let exact: { bits: bigint, width: number, signed: boolean }
-            | undefined;
-        let agree = true;
-        for (const construction of live) {
-            const constant = zpIntegerConstantBits(construction.expr);
-            if (constant === undefined) { agree = false; break; }
-            let bits = constant.bits;
-            if (constant.signed && constant.width < 64
-                && (bits >> BigInt(constant.width - 1)) !== 0n) {
-                bits |= ((1n << 64n) - 1n)
-                    ^ ((1n << BigInt(constant.width)) - 1n);
+    for (let round = 0; round < 8; round++) {
+        const before = S.zpExact64Constants.size;
+        for (const [key, expr] of exactCandidates) {
+            if (writeCounts.get(key) !== 1 || S.zpRangeUnknownDefs.has(key)) continue;
+            const value = zpConstantLiteral(expr);
+            if (value !== undefined && value <= 65535) {
+                S.zpExactConstants.set(key, value);
             }
-            if (exact === undefined) {
-                exact = { bits, width: constant.width,
-                    signed: constant.signed };
-            } else if (exact.bits !== bits) {
-                agree = false;
-                break;
+            // The same single-write scalar at 64-bit width: a
+            // 2Long declared with a literal past 2^32 is exact
+            // for wide consumers, and one declared with a
+            // small literal (7 !2l) is exact for narrow
+            // consumers too, which the narrow literal reader
+            // above cannot see through the cast. Bits extend
+            // from the declared type the way a cast of the
+            // stored value would.
+            const constant = zpIntegerConstantBits(expr);
+            if (constant !== undefined) {
+                let bits = constant.bits;
+                if (constant.signed && constant.width < 64
+                    && (bits >> BigInt(constant.width - 1)) !== 0n) {
+                    bits |= ((1n << 64n) - 1n)
+                        ^ ((1n << BigInt(constant.width)) - 1n);
+                }
+                S.zpExact64Constants.set(key, bits);
+                if (bits <= 65535n && !S.zpExactConstants.has(key)) {
+                    S.zpExactConstants.set(key, Number(bits));
+                }
             }
         }
-        if (!agree || exact === undefined) continue;
-        S.zpExact64Constants.set(key, exact.bits);
-        if (exact.bits <= 65535n && !S.zpExactConstants.has(key)) {
-            S.zpExactConstants.set(key, Number(exact.bits));
+        for (const [key, constructions] of fieldConstructions) {
+            if (mutatedFields.has(key)
+                || S.zpRangeUnknownDefs.has(key)) continue;
+            const live = constructions.filter(c => liveEvent(c));
+            if (live.length === 0) continue;
+            let exact: { bits: bigint, width: number, signed: boolean }
+                | undefined;
+            let agree = true;
+            for (const construction of live) {
+                const constant = zpIntegerConstantBits(construction.expr);
+                if (constant === undefined) { agree = false; break; }
+                let bits = constant.bits;
+                if (constant.signed && constant.width < 64
+                    && (bits >> BigInt(constant.width - 1)) !== 0n) {
+                    bits |= ((1n << 64n) - 1n)
+                        ^ ((1n << BigInt(constant.width)) - 1n);
+                }
+                if (exact === undefined) {
+                    exact = { bits, width: constant.width,
+                        signed: constant.signed };
+                } else if (exact.bits !== bits) {
+                    agree = false;
+                    break;
+                }
+            }
+            if (!agree || exact === undefined) continue;
+            S.zpExact64Constants.set(key, exact.bits);
+            if (exact.bits <= 65535n && !S.zpExactConstants.has(key)) {
+                S.zpExactConstants.set(key, Number(exact.bits));
+            }
         }
+        if (S.zpExact64Constants.size === before) break;
     }
 }
 
@@ -15184,6 +15198,79 @@ export function zpIntegerConstantBits(ast: Token):
             }
         }
         return undefined;
+    }
+    if (token.type === "either" && token.childs.length === 3) {
+        // An either whose branches are the same exact
+        // constant is that constant, whichever way the
+        // condition goes: a field initialised from an
+        // exact scalar through an either, or a scalar
+        // declared with one, stays exact.
+        const width = widthOf(token.out);
+        if (width === undefined) return undefined;
+        const branchBits = (branch: Token): bigint | undefined => {
+            const constant = zpIntegerConstantBits(branch);
+            if (constant === undefined) return undefined;
+            let bits = constant.bits;
+            if (constant.signed && width > constant.width
+                && (bits >> BigInt(constant.width - 1)) !== 0n) {
+                bits |= ((1n << BigInt(width)) - 1n)
+                    ^ ((1n << BigInt(constant.width)) - 1n);
+            }
+            return bits & ((1n << BigInt(width)) - 1n);
+        };
+        const then = branchBits(token.childs[1]);
+        const otherwise = branchBits(token.childs[2]);
+        return then !== undefined && then === otherwise
+            ? { bits: then, width, signed: signedOf(token.out) }
+            : undefined;
+    }
+    if (token.childs.length === 2
+        && ["plus", "minus", "mult", "div", "mod", "band", "bor",
+            "bxor", "shl", "shr"].includes(token.type)) {
+        // Exact operands fold at the result width, with
+        // the language wrap: signed division truncates
+        // toward zero, mod keeps the dividend sign, shr
+        // is arithmetic on signed types, a shift at or
+        // past the width is zero. Division by zero is
+        // not folded; its defined result stays with the
+        // general form.
+        const width = widthOf(token.out);
+        if (width === undefined) return undefined;
+        const left = zpIntegerConstantBits(token.childs[0]);
+        const right = zpIntegerConstantBits(token.childs[1]);
+        if (left === undefined || right === undefined) return undefined;
+        const valueOf = (constant: { bits: bigint, width: number,
+            signed: boolean }): bigint =>
+            constant.signed
+                && (constant.bits >> BigInt(constant.width - 1)) !== 0n
+                ? constant.bits - (1n << BigInt(constant.width))
+                : constant.bits;
+        const a = valueOf(left), b = valueOf(right);
+        const mask = (1n << BigInt(width)) - 1n;
+        let result: bigint;
+        switch (token.type) {
+            case "plus": result = a + b; break;
+            case "minus": result = a - b; break;
+            case "mult": result = a * b; break;
+            case "div":
+                if (b === 0n) return undefined;
+                result = a / b; break;
+            case "mod":
+                if (b === 0n) return undefined;
+                result = a % b; break;
+            case "band": result = (a & mask) & (b & mask); break;
+            case "bor": result = (a & mask) | (b & mask); break;
+            case "bxor": result = (a & mask) ^ (b & mask); break;
+            case "shl":
+                result = b < 0n || b >= BigInt(width)
+                    ? 0n : (a & mask) << b; break;
+            default:
+                result = b < 0n || b >= BigInt(width)
+                    ? (signedOf(token.out) && a < 0n ? -1n : 0n)
+                    : signedOf(token.out) ? a >> b : (a & mask) >> b;
+        }
+        return { bits: result & mask, width,
+            signed: signedOf(token.out) };
     }
     const castOut: Record<string, ValueType> = {
         cast_byte: "byte", cast_sbyte: "sbyte",
