@@ -227,6 +227,17 @@ check "spr 255 pixel"
     x11-color d 255 255 255
 spr-virtual-off
 check "spr virtual off present" retro-present r
+spr-virtual-off
+background BLACK clear-graphics
+color WHITE plot 160 100
+check "smooth present" retro-present-smooth r
+check "smooth sync" x11-sync d
+'smooth-pix x11-read-pixel d [r -> win]
+  [r -> dest-x] + [r -> dest-w] / 2
+  [r -> dest-y] + [r -> dest-h] / 2
+check "smooth blends" [smooth-pix = 0] ! and
+  [[smooth-pix = x11-color d 255 255 255] !]
+check "nearest after smooth" retro-present r
 
 
 'a args

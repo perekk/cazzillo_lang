@@ -510,7 +510,80 @@ struct Retro [
 ]
 'retro-present-shm 0
 'retro-present-shm-prev 2
+'retro-smooth-next 0
+; Internal: one bilinear row for the explicit
+; smoothing present. Weights from the fractional
+; position inside the source pixel, edges clamp.
+'retro-smooth-row :['r Retro 'buf-addr Number
+    'out-row Number 'dy Number 'bpp Number
+  'd r -> display
+  'fb-base either retro-spr-committed > 0 [
+    retro-compose !addr
+  ] [
+    [r -> fb] !addr
+  ]
+  'sy0 dy * [r -> logical-h] / [r -> dest-h]
+  'fy [dy * [r -> logical-h] % [r -> dest-h]]
+    * 256 / [r -> dest-h]
+  'sy1 either sy0 + 1 < [r -> logical-h] [
+    sy0 + 1
+  ] [
+    sy0
+  ]
+  'dx 0
+  while dx < [r -> dest-w] [
+    'sx0 dx * [r -> logical-w] / [r -> dest-w]
+    'fx [dx * [r -> logical-w] % [r -> dest-w]]
+      * 256 / [r -> dest-w]
+    'sx1 either sx0 + 1 < [r -> logical-w] [
+      sx0 + 1
+    ] [
+      sx0
+    ]
+    'i00 [peek [fb-base + sy0 * [r -> logical-w]
+      + sx0]] !n
+    'i10 [peek [fb-base + sy0 * [r -> logical-w]
+      + sx1]] !n
+    'i01 [peek [fb-base + sy1 * [r -> logical-w]
+      + sx0]] !n
+    'i11 [peek [fb-base + sy1 * [r -> logical-w]
+      + sx1]] !n
+    'w00 [256 - fx] * [256 - fy]
+    'w10 fx * [256 - fy]
+    'w01 [256 - fx] * fy
+    'w11 fx * fy
+    'red [[peek [[r -> pal-rgb] !addr + i00 * 3]] !n
+        * w00
+      + [peek [[r -> pal-rgb] !addr + i10 * 3]] !n
+        * w10
+      + [peek [[r -> pal-rgb] !addr + i01 * 3]] !n
+        * w01
+      + [peek [[r -> pal-rgb] !addr + i11 * 3]] !n
+        * w11] / 65536
+    'green [[peek [[r -> pal-rgb] !addr + i00 * 3 + 1]] !n
+        * w00
+      + [peek [[r -> pal-rgb] !addr + i10 * 3 + 1]] !n
+        * w10
+      + [peek [[r -> pal-rgb] !addr + i01 * 3 + 1]] !n
+        * w01
+      + [peek [[r -> pal-rgb] !addr + i11 * 3 + 1]] !n
+        * w11] / 65536
+    'blue [[peek [[r -> pal-rgb] !addr + i00 * 3 + 2]] !n
+        * w00
+      + [peek [[r -> pal-rgb] !addr + i10 * 3 + 2]] !n
+        * w10
+      + [peek [[r -> pal-rgb] !addr + i01 * 3 + 2]] !n
+        * w01
+      + [peek [[r -> pal-rgb] !addr + i11 * 3 + 2]] !n
+        * w11] / 65536
+    os-put-addr buf-addr out-row + dx * bpp
+      [x11-color d red green blue] bpp
+    inc dx
+  ]
+]
 'retro-present :['r Retro
+  'smooth retro-smooth-next
+  retro-smooth-next: 0
   either retro-connected? r [
     retro-layout r
     'd r -> display
@@ -561,6 +634,9 @@ struct Retro [
         'sy dy * [r -> logical-h] / [r -> dest-h]
         'out-row [[r -> dest-y] + dy] * row
           + [r -> dest-x] * bpp
+        either smooth > 0 [
+          retro-smooth-row r buf-addr out-row dy bpp
+        ] [
         either sy = prev-sy [
           'bytes [r -> dest-w] * bpp
           'off 0
@@ -592,6 +668,7 @@ struct Retro [
           prev-sy: sy
           prev-row: out-row
         ]
+        ]
         inc dy
       ]
       either use-shm [
@@ -605,6 +682,16 @@ struct Retro [
   ] [
     false
   ]
+]
+
+; Explicit optional bilinear smoothing present
+; (Perekk: never the default; the nearest
+; present above stays the honest pixel). One
+; frame only: wait-blank keeps presenting
+; nearest unless the program asks every frame.
+'retro-present-smooth :['r Retro
+  retro-smooth-next: 1
+  retro-present r
 ]
 
 ; ----------------------------------------------------------------
