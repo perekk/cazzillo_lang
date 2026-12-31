@@ -2044,6 +2044,14 @@ export function zpIntervalOf(ast: Token): ZpInterval {
         return inner.lo >= 0 && inner.hi <= 65535 ? inner : full;
     }
     if (token.type === "either" && token.childs.length === 3) {
+        // An exact condition selects its branch's
+        // interval instead of joining both.
+        const condition = zpIntegerConstantBits(token.childs[0]);
+        if (condition !== undefined
+            && token.childs[0].out === "bool") {
+            return zpIntervalOf(
+                token.childs[condition.bits !== 0n ? 1 : 2]);
+        }
         const then = zpIntervalOf(token.childs[1]);
         const otherwise = zpIntervalOf(token.childs[2]);
         return {
@@ -6890,6 +6898,17 @@ export function zpConstantLiteral(ast: Token): number | undefined {
         if (field !== undefined && !S.zpRangeUnknownDefs.has(field.key)) {
             return S.zpExactConstants.get(field.key);
         }
+    }
+    // An exact expression at narrow width is a narrow
+    // constant for every consumer: arithmetic and
+    // comparisons of exact operands, and an either
+    // whose exact condition selects a branch (either
+    // e -> b [7] [9] with the field proven true).
+    // Wider exact values past 16 bits refuse, like a
+    // redirected Long literal above.
+    const exact = zpIntegerConstantBits(ast);
+    if (exact !== undefined) {
+        return exact.bits <= 65535n ? Number(exact.bits) : undefined;
     }
     if (ast.type !== "literal" || (ast.out !== "number" && ast.out !== "byte"
         && ast.out !== "sbyte" && ast.out !== "snumber")) return undefined;
@@ -15791,9 +15810,29 @@ export function zpIntegerConstantBits(ast: Token):
         // constant is that constant, whichever way the
         // condition goes: a field initialised from an
         // exact scalar through an either, or a scalar
-        // declared with one, stays exact.
+        // declared with one, stays exact. An exact
+        // condition selects its branch even when the
+        // branches disagree: either e -> b [7] [9] with
+        // the field proven true is the exact 7, which
+        // only this analysis knows, the earlier folds
+        // see no literal comparison.
         const width = widthOf(token.out);
         if (width === undefined) return undefined;
+        const condition = zpIntegerConstantBits(token.childs[0]);
+        if (condition !== undefined
+            && token.childs[0].out === "bool") {
+            const selected = zpIntegerConstantBits(
+                token.childs[condition.bits !== 0n ? 1 : 2]);
+            if (selected === undefined) return undefined;
+            let bits = selected.bits;
+            if (selected.signed && width > selected.width
+                && (bits >> BigInt(selected.width - 1)) !== 0n) {
+                bits |= ((1n << BigInt(width)) - 1n)
+                    ^ ((1n << BigInt(selected.width)) - 1n);
+            }
+            return { bits: bits & ((1n << BigInt(width)) - 1n),
+                width, signed: signedOf(token.out) };
+        }
         const branchBits = (branch: Token): bigint | undefined => {
             const constant = zpIntegerConstantBits(branch);
             if (constant === undefined) return undefined;
