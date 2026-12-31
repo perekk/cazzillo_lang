@@ -11288,8 +11288,9 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
                 `BEQ zp64_bool_zero_${id}`,
                 "LDA #1",
                 `zp64_bool_zero_${id}:`,
-                `STA R${reg}`,
-                ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : [])];
+                `STA ${boolDest ?? `R${reg}`}`,
+                ...(needHigh && boolDest === undefined
+                    ? ["LDA #0", `STA R${reg}+1`] : [])];
         }
         if (ast.type === "cast_byte" || ast.type === "cast_sbyte") {
             return [...head,
@@ -11307,7 +11308,7 @@ export function compileExprToZpRegister(ast: Token, reg: number, needHigh = true
     if (zpComparisonTruth(ast.type) !== undefined && ast.childs.length === 2
         && (zpIsWide64Type(ast.childs[0].out)
             || zpIsWide64Type(ast.childs[1].out))) {
-        return compile64CompareToBool(ast, reg, needHigh);
+        return compile64CompareToBool(ast, reg, needHigh, boolDest);
     }
     if (normalizeSByte && needHigh && ast.out === "sbyte"
         && ast.type !== "literal" && ast.type !== "word"
@@ -14660,16 +14661,20 @@ function zp64CompareAsm(ast: Token, reg: number,
     return [...core, ...trampolines];
 }
 export function compile64CompareToBool(ast: Token, reg: number,
-    needHigh = true): Assembly {
+    needHigh = true, boolDest?: string): Assembly {
     const truth = zpComparisonTruth(ast.type)!;
     const id = S.zpLabelIndex++;
     const done = `zp64_cmp_done_${id}`;
+    // boolDest: the compact select stores straight into
+    // the bool slot, no STA R0 / LDA R0 / STA slot tail
+    // and no high byte owed, like the narrower compares.
     return [
         ...zp64CompareAsm(ast, reg,
             { less: [], equal: [], greater: [] },
             undefined, { truth, done }),
-        `${done}:`, `STA R${reg}`,
-        ...(needHigh ? ["LDA #0", `STA R${reg}+1`] : []),
+        `${done}:`, `STA ${boolDest ?? `R${reg}`}`,
+        ...(needHigh && boolDest === undefined
+            ? ["LDA #0", `STA R${reg}+1`] : []),
     ];
 }
 export function compile64CompareBranch(ast: Token, reg: number,
@@ -16474,7 +16479,10 @@ export function compileSetWordZpRegister(ast: Token): Assembly | undefined {
         // select is the last store, after both operands
         // are read, so the slot may itself be an operand.
         const compareExpr = zpUnwrapExpr(ast.childs[0]);
-        if (zpComparisonTruth(compareExpr.type) !== undefined) {
+        if (zpComparisonTruth(compareExpr.type) !== undefined
+            || (compareExpr.type === "cast_bool"
+                && compareExpr.childs.length === 1
+                && zpIsWide64Type(compareExpr.childs[0].out))) {
             return [
                 `; zp-registers: assignment to ${ast.txt} from a comparison select straight into its slot at ${variable.address}, no R0 round trip, no 16-bit stack`,
                 ...compileExprToZpRegister(compareExpr, 0, false,
