@@ -1807,7 +1807,13 @@ export function zpIntervalOf(ast: Token): ZpInterval {
     if (token.type === "literal") {
         let value = zpConstantLiteral(token);
         if (value !== undefined && token.out === "snumber" && value > 32767) value -= 65536;
-        if (value !== undefined && token.out === "sbyte" && value > 127) value -= 256;
+        // zpConstantLiteral sign-extends an SByte literal
+        // to 16 bits (-120 is 65416): take the byte bits
+        // before applying the sign, not value - 256.
+        if (value !== undefined && token.out === "sbyte") {
+            value &= 255;
+            if (value > 127) value -= 256;
+        }
         return value === undefined ? full : { lo: value, hi: value };
     }
     if (token.type === "word" && token.childs.length === 0) {
