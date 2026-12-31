@@ -13179,7 +13179,14 @@ export function checkForUnusedCode(ast: Token) {
                         // Rom-array declarations are roots
                         // (see removeUnusedWord).
                         if (def.token.childs[0]?.type === "rom_array" && romArrayAsmUsed(def.token.txt)) return true;
-                        return (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
+                        // A parameter declaration stays
+                        // registered even when unused: its
+                        // lit_word still emits the parameter
+                        // store, and a struct-typed parameter
+                        // is a type token without grabFromStack,
+                        // unlike the scalar type words.
+                        return isParameter(def.token)
+                            || (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
                     }
                 })
         );
