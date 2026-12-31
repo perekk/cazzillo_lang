@@ -369,6 +369,18 @@ include "lib/core.cazz"
     "mov QWORD PTR [rdi], rsi"
     "mov rax, rsi"
   ]]]
+; os-compare-block (Valentina, 2026-12-31):
+; 1 when the n bytes at both addresses match,
+; 0 otherwise; repe cmpsb is the block compare
+; itself, same declared naked exception.
+'os-compare-block :['src Number 'other Number
+    'n Number
+  '[ asm Number [
+    "mov rcx, rdx"
+    "repe cmpsb"
+    "sete al"
+    "movzx rax, al"
+  ]]]
 
 ; TIME and PROFILE (stage 4, twin of lib/linux.cazz):
 ; clock_gettime with CLOCK_MONOTONIC, which is 4 on

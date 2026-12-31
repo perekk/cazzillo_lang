@@ -511,6 +511,50 @@ struct Retro [
 'retro-present-shm 0
 'retro-present-shm-prev 2
 'retro-smooth-next 0
+; Expanded-row template cache (Valentina,
+; 2026-12-31): a source row identical to one
+; already expanded in this present shape is
+; copied from its template instead of being
+; run-length expanded again; busy scenes repeat
+; rows (sky, text, tiles) far more often than
+; they repeat consecutively, which the prev-row
+; copy above already covers. 32 direct-mapped
+; slots by source hash; a hit still compares
+; the stored source bytes exactly, so a hash
+; collision only evicts, never corrupts. The
+; key carries dest width, logical width,
+; palette generation and palette address, so a
+; resize, mode switch or palette redefinition
+; misses cleanly. Slot layout: expanded row
+; (dest-w up to 4096, 4 bytes each) then the
+; stored source row. Wider dest rows skip the
+; cache and expand in place, declared.
+'retro-row-cache x11-zeros 540672
+'retro-row-key-hash array 32 Number
+'retro-row-key-dest array 32 Number
+'retro-row-key-logical array 32 Number
+'retro-row-key-gen array 32 Number
+'retro-row-key-pal array 32 Number
+; The hash only picks the slot, so it samples
+; 16 wide chunks spread over the row; the exact
+; stored-bytes compare below is what makes a
+; hit correct, and rows differing only between
+; samples merely evict each other, declared.
+'retro-row-hash :['src Number 'nbytes Number
+  'hash 1469598103934665603
+  'step nbytes / 16
+  'off 0
+  while off < nbytes [
+    hash: [hash bxor [os-peek64 src + off]]
+      * 1099511628211
+    off: off + step
+  ]
+  hash
+]
+'retro-row-same? :['src Number 'stored Number
+    'nbytes Number
+  [os-compare-block src stored nbytes] = 1
+]
 ; Internal: one bilinear row for the explicit
 ; smoothing present. Weights from the fractional
 ; position inside the source pixel, edges clamp.
@@ -670,9 +714,51 @@ struct Retro [
             ; the doubled 32-bit pixel value.
             'pal [r -> pal-pix] !addr
             'dst buf-addr + out-row
+            'cache-slot 4294967295
+            'cache-hit false
+            'row-hash 0
+            'slot-addr 0
+            if [r -> dest-w] <= 4096 [
+              row-hash: retro-row-hash fb-row
+                [r -> logical-w]
+              ; High hash bits pick the slot: the
+              ; low bits of a multiply-xor hash mix
+              ; poorly and patterned rows (the busy
+              ; bench) would thrash one slot.
+              cache-slot: [row-hash shr 59] band 31
+              slot-addr: [retro-row-cache !addr]
+                + cache-slot * 16896
+              if [[retro-row-key-hash at cache-slot]
+                    = row-hash]
+                  and [[retro-row-key-dest
+                    at cache-slot] = [r -> dest-w]]
+                  and [[retro-row-key-logical
+                    at cache-slot]
+                    = [r -> logical-w]]
+                  and [[retro-row-key-gen
+                    at cache-slot]
+                    = retro-palette-gen]
+                  and [[retro-row-key-pal
+                    at cache-slot] = pal]
+                  and [retro-row-same? fb-row
+                    slot-addr + 16384
+                    [r -> logical-w]] [
+                cache-hit: true
+              ]
+              either cache-hit [
+                drop os-copy-block dst slot-addr
+                  [r -> dest-w] * 4
+              ] [
+                dst: slot-addr
+              ]
+            ]
             'acc 0
             'sx 0
-            'dx 0
+            'dx either cache-hit [
+              r -> dest-w
+            ] [
+              0
+            ]
             while dx < [r -> dest-w] [
               'index [peek [fb-row + sx]] !n
               'run 0
@@ -705,6 +791,25 @@ struct Retro [
                 dst: dst + run * 4
                 dx: dx + run
               ]
+            ]
+            if [cache-hit !] and
+                [cache-slot < 32] [
+              drop os-copy-block
+                buf-addr + out-row slot-addr
+                [r -> dest-w] * 4
+              drop os-copy-block
+                slot-addr + 16384 fb-row
+                [r -> logical-w]
+              change retro-row-key-hash
+                cache-slot row-hash
+              change retro-row-key-dest
+                cache-slot [r -> dest-w]
+              change retro-row-key-logical
+                cache-slot [r -> logical-w]
+              change retro-row-key-gen
+                cache-slot retro-palette-gen
+              change retro-row-key-pal
+                cache-slot pal
             ]
           ] [
             'acc2 0
