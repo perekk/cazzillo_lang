@@ -2,7 +2,7 @@
 //
 // Pipeline on Run:
 //   editor source
-//     -> fresh Web Worker running the Cazzillo compiler (cazz.ts)
+//     -> reused Web Worker running the Cazzillo compiler (cazz.ts)
 //        over a virtual filesystem (project file + lib/*.cazz),
 //        for the selected target ("c64", "vcs", "vic20" or
 //        "amiga"; the Amiga worker also assembles the m68k
@@ -147,7 +147,7 @@ let currentEntry = null; // catalog entry currently loaded, if any
 // Prebuilt .caxx library snapshots shipped by the build
 // (dist/caxx/, listed per catalog entry in examples.json):
 // fetched once per file, cached as text, and seeded into
-// each fresh compiler worker so the first Run of a demo
+// the compiler worker so the first Run of a demo
 // hits the parsed-library snapshot instead of re-parsing
 // the libraries. A failed fetch seeds nothing and the
 // compilation parses as before; the compiler validates
@@ -425,11 +425,30 @@ function showDiagnostics(diagnostics) {
     editor.setDiagnostics(own);
 }
 
+// The compiler worker is reused across Runs: its
+// in-process .caxx store is the library cache for
+// programs the prebuilt seeds do not cover (an edited
+// include chain, e.g. lib/sharp-real.cazz, which no
+// catalog entry seeds), and terminating the worker
+// after every Run rebuilt those links from scratch
+// every time. compileCazzillo resets compiler state
+// per compilation; the cache store is byte-capped.
+// A timeout or worker error still terminates it --
+// a hung or crashed worker is never trusted again --
+// and the next Run spawns a fresh one.
+let compilerWorker = null;
 function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = null, caxxSeed = []) {
     return new Promise((resolve, reject) => {
-        const worker = new Worker("compiler-worker.js", { type: "module" });
-        const timer = setTimeout(() => {
+        if (!compilerWorker) {
+            compilerWorker = new Worker("compiler-worker.js", { type: "module" });
+        }
+        const worker = compilerWorker;
+        const dropWorker = () => {
             worker.terminate();
+            if (compilerWorker === worker) compilerWorker = null;
+        };
+        const timer = setTimeout(() => {
+            dropWorker();
             reject(new Error(`compilation timed out after ${COMPILE_TIMEOUT_MS} ms (worker terminated)`));
         }, COMPILE_TIMEOUT_MS);
         worker.onmessage = (event) => {
@@ -438,12 +457,11 @@ function compileInWorker(files, allowSelfmod, compileTarget, onProgress, dos = n
                 return;
             }
             clearTimeout(timer);
-            worker.terminate();
             resolve(event.data);
         };
         worker.onerror = (event) => {
             clearTimeout(timer);
-            worker.terminate();
+            dropWorker();
             reject(new Error("compiler worker error: " + (event.message || "unknown")));
         };
         worker.postMessage({

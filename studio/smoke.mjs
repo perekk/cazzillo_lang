@@ -99,7 +99,7 @@ function fail(message) {
 }
 
 // Compile one catalog entry in a fresh vm context running the shipped
-// compiler-worker bundle (mirroring the page's fresh worker per Run),
+// compiler-worker bundle (a fresh context per entry, for isolation),
 // then assemble with browser dasm. Returns a plain result object.
 async function compileCatalogEntry(entry, extraData = {}, returnAsm = false) {
     const started = Date.now();
@@ -473,9 +473,14 @@ class FakeBlob {
 }
 
 // A Worker stand-in that runs the real compiler-worker bundle in its
-// own vm context, mirroring the page's fresh-worker-per-Run wiring.
+// own vm context. The page reuses one compiler worker across Runs
+// (its in-process .caxx cache must survive: an include chain no
+// prebuilt seed covers builds once, then hits), so instances are
+// counted and the second Run below asserts no respawn happened.
+let fakeWorkerCount = 0;
 class FakeWorker {
     constructor(url) {
+        fakeWorkerCount++;
         if (url !== "compiler-worker.js") throw new Error("unexpected worker url " + url);
         const workerSelf = {
             postMessage: (message) => { if (this.onmessage) this.onmessage({ data: message }); },
@@ -733,6 +738,10 @@ els.emulator.contentWindow.__cazzillo = {
     loadProgram: async () => ({ verified: false, ms: 4000 }),
 };
 await els.run.listeners.click();
+if (fakeWorkerCount !== 1) {
+    fail(`compiler worker respawned across Runs (${fakeWorkerCount} instances); `
+        + "its in-process .caxx cache would rebuild unseeded library chains every Run");
+}
 if (!els.console.textContent.includes("fast program load not verified; reloading the emulator")) {
     fail(`unverified fast load not reported; console:\n${els.console.textContent}`);
 }

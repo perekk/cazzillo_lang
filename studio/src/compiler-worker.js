@@ -1,11 +1,15 @@
-// Compiler worker: one fresh worker per compilation.
+// Compiler worker: reused across compilations.
 //
-// The Cazzillo compiler keeps mutable global state and executes macros
-// at compile time, so the studio spawns a new worker for every Run and
-// terminates it afterwards. That gives isolation between compilations,
-// a hard timeout (the main thread terminates a hung worker), and no
-// need to trust the compiler's state reset alone -- though
-// compileCazzillo() resets state too.
+// The page keeps one worker alive between Runs so its
+// in-process .caxx library cache survives: a program
+// whose include chain no prebuilt seed covers (an
+// edited source including lib/sharp-real.cazz) builds
+// its chain links once and hits them on the next Run
+// instead of re-expanding the library every time.
+// compileCazzillo() resets compiler state per
+// compilation; a timeout or worker error terminates
+// the worker and the next Run spawns a fresh one, so
+// a hung or crashed worker is never reused.
 //
 // Message in:  { files: {"/main.cazz": "...", "/lib/core.cazz": "..."},
 //                entry: "/main.cazz", allowSelfmod: boolean,
@@ -18,7 +22,7 @@
 //                caxxSeed: prebuilt .caxx snapshot texts the
 //                page fetched from the build's caxx/ files
 //                (see build.mjs), seeding the compiler's
-//                library cache so this fresh worker's first
+//                library cache so a fresh worker's first
 //                compilation hits instead of re-parsing the
 //                libraries; exportCaxx: build-time only,
 //                return the snapshot texts this compilation
