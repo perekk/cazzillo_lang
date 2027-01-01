@@ -5247,7 +5247,7 @@ function assertNoSyntaxMarker(token: Token) {
 // enclosing macro stays a clear error.
 function buildSyntaxTemplate(
     vocabulary: Vocabulary, sequence: AST, expansionId: number,
-    definitionContext?: Context,
+    definitionContext?: Context, astProgram?: Token,
 ): (simEnv: SimEnvironment, castToken: Token) => number {
     return (simEnv, castToken) => {
         const wordBlock = castToken.childs[0];
@@ -5329,7 +5329,71 @@ function buildSyntaxTemplate(
                 token.loc);
         };
 
-        const templateContext = createNewContext(context);
+        // The template groups under a child of the macro
+        // body's context, and plain word lookup walks that
+        // chain. A macro definition shared from an ancestor
+        // expansion template (macro step 6) carries the
+        // ancestor's contexts, whose tables do not hold the
+        // definitions appended since -- a helper defined
+        // after the macro, the caller's data array defined
+        // after an earlier expansion -- so grouping reported
+        // them unknown even though this scope's occurrence
+        // tables register them. Rebuild the chain with each
+        // materialised occurrence context substituted for
+        // its ancestor, cloning the shells in between over
+        // shared tables (the macro's parameters stay
+        // visible, registrations copy on write). A chain
+        // with no materialised occurrence context -- root
+        // template, .caxx restore, a definition appended in
+        // this scope -- already resolves where it should
+        // and is used as it stands.
+        const occurrenceChain = (chain: Context): Context => {
+            const occurrence = astProgram === undefined
+                ? undefined : expansionOccurrences.get(astProgram);
+            if (occurrence === undefined) return chain;
+            const materialisedOf = (ctx: Context) => {
+                const id = ctx.dceContextEpoch === occurrence.dceEpoch
+                    && occurrence.dceEpoch !== undefined
+                    ? ctx.dceContextId
+                    : occurrence.plan.contextIds.get(ctx);
+                return id !== undefined
+                    ? occurrence.contexts[id] : undefined;
+            };
+            let touchesOccurrence = false;
+            for (let ctx: Context | undefined = chain;
+                ctx !== undefined; ctx = ctx.parent) {
+                if (materialisedOf(ctx) !== undefined) {
+                    touchesOccurrence = true;
+                    break;
+                }
+            }
+            if (!touchesOccurrence) return chain;
+            const mapped = new Map<Context, Context>();
+            const mapContext = (ctx: Context): Context => {
+                const already = mapped.get(ctx);
+                if (already !== undefined) return already;
+                const materialised = materialisedOf(ctx);
+                if (materialised !== undefined) {
+                    mapped.set(ctx, materialised);
+                    return materialised;
+                }
+                const clone: Context = {
+                    parent: ctx.parent === undefined
+                        ? undefined : mapContext(ctx.parent),
+                    element: ctx.element,
+                    varsDefinition: shareVarsDefinition(ctx.varsDefinition),
+                    level: ctx.level,
+                };
+                mapped.set(ctx, clone);
+                const aliases = S.contextAliasNames.get(ctx);
+                if (aliases !== undefined) {
+                    S.contextAliasNames.set(clone, new Set(aliases));
+                }
+                return clone;
+            };
+            return mapContext(chain);
+        };
+        const templateContext = createNewContext(occurrenceChain(context));
         const flat: AST = [];
         const bracketStack: string[] = [];
         // Flat array Word splices in this template, by
@@ -5566,6 +5630,20 @@ function buildSyntaxTemplate(
                 // print {nm}), like its binder form.
                 if (value.metadata?.origin === "gensym") {
                     value.context = templateContext;
+                } else if (value.type === "word"
+                    && value.metadata?.origin === "source") {
+                    // A captured Word name resolves where it
+                    // was written, like a Syntax splice node
+                    // and each token of a flat array Word
+                    // splice: the caller's parameter or local
+                    // it names is not in the template chain,
+                    // and grouping it there reported it
+                    // unknown. flatSplice keeps that context
+                    // through the template grouping instead
+                    // of taking the template context.
+                    value.context = value.metadata.scope
+                        ?? callerContext ?? value.context;
+                    value.flatSplice = true;
                 }
                 flat.push(value);
             } else if (token.type === "lit_word" || token.type === "set_word") {
@@ -6517,7 +6595,8 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             buildSyntaxTemplate(vocabulary, sequence, expansionId,
                 macroCall.functionSignature?.token.context
                 ?? (macroDef?.type === "function"
-                    ? macroDef.signatures[0]?.token.context : undefined)));
+                    ? macroDef.signatures[0]?.token.context : undefined),
+                astProgram));
     } catch (e) {
         if (e instanceof MacroCompileError) {
             // The macro rejected its input: report at the

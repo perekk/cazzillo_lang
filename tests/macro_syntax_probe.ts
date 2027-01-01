@@ -292,6 +292,42 @@ m [ x = 1 [print 10] ]`,
 m [ x = 1 [print 10] ]`,
         error: "parola",
     },
+    // A definition appended after an earlier expansion
+    // lives only in that scope's occurrence tables: a
+    // !syntax template grouping under the shared ancestor
+    // contexts must still see it, whether it arrives as
+    // the captured Word (spr-bytes 'box' raw in the retro
+    // probe) or as a helper the template names, defined
+    // after the macro. A captured caller parameter
+    // resolves where it was written.
+    {
+        name: "captured word defined after earlier expansion",
+        source: `${HEAD}'alloc :['d array Byte 7]
+'by :['w Word any 'data Word any '[ '{w} alloc {data} ] !syntax]
+'pre array [1 !< 2 !<]
+by 'block' pre
+'raw array [255 !< 0 !<]
+by 'box' raw
+print box`,
+    },
+    {
+        name: "template helper defined after macro",
+        source: `${HEAD}'id :['w Word any '[ '{w} 1 ] !syntax]
+'by :['w Word any 'data Word any '[ '{w} helper {data} ] !syntax]
+id 'z'
+'helper :['d array Byte 7]
+'raw array [255 !< 0 !<]
+by 'box' raw
+print box`,
+    },
+    {
+        name: "captured word is caller parameter",
+        source: `${HEAD}'alloc :['d array Byte 7]
+'by :['w Word any 'data Word any '[ '{w} alloc {data} ] !syntax]
+'f :['rows array Byte by 'box' rows print box]
+'raw array [255 !< 0 !<]
+f raw`,
+    },
     {
         name: "syntax at runtime",
         source: `${HEAD}'s '[1] !syntax\nprint s`,
