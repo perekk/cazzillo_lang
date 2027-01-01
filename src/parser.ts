@@ -287,15 +287,21 @@ function newExpansionScopeNode(parent: ExpansionScopeNode | undefined, definitio
     return node;
 }
 
+function expansionScopeChildNode(
+    node: ExpansionScopeNode, definition: Token,
+): ExpansionScopeNode {
+    let child = node.children.get(definition);
+    if (child === undefined) {
+        child = newExpansionScopeNode(node, definition);
+        node.children.set(definition, child);
+    }
+    return child;
+}
+
 function expansionScopeNodeFor(completeCode: AST): ExpansionScopeNode {
     let node = S.expansionScopeRoot;
     for (const definition of completeCode) {
-        let child = node.children.get(definition);
-        if (child === undefined) {
-            child = newExpansionScopeNode(node, definition);
-            node.children.set(definition, child);
-        }
-        node = child;
+        node = expansionScopeChildNode(node, definition);
     }
     return node;
 }
@@ -6446,10 +6452,7 @@ function flattenSyntaxTree(token: Token): AST {
 // expansion-scope trie path is the one a user macro
 // expansion would walk.
 function expansionCompleteCode(sequence: AST): Token[] {
-    return sequence.filter(token =>
-        (token.type === "lit_word" || token.type === "struct" || token.type === "derive")
-        && (!token.txt.startsWith("__g")
-            || token.childs[0]?.type === "ref_block"));
+    return sequence.filter(isExpansionDefinition);
 }
 
 // Per-definition scope facts (macro step 2), cached by
@@ -6487,6 +6490,212 @@ function assignmentKeysIn(token: Token): string[] {
         assignmentKeysCache.set(token, keys);
     }
     return keys;
+}
+
+// Sequence partition by identity (macro lever 2): what
+// one expansion needs from its sequence -- the scope-trie
+// node of the definition prefix and the assignment keys
+// of the statement tokens after it -- computed once per
+// sequence array instead of rescanning the whole visible
+// sequence at every expansion. Definitions arrays are
+// snapshots (nothing mutates one in place; the length is
+// recorded and checked, so an appended array rescans),
+// and groupByExpectedArityOutZero registers each concat
+// snapshot as an extension of the previous one, so
+// resolving a snapshot classifies only the tokens
+// appended since the previous snapshot: statements
+// accumulating between expansions cost their delta, not
+// the accumulated sequence. An extension is resolved
+// lazily at the first expansion against it, so token
+// classification happens at expansion time as before; a
+// long unresolved chain resolves eagerly instead of
+// retaining every intermediate concat array. The root
+// is recorded: a partition from another compilation
+// (resetCompilerState replaces the root) rescans.
+type SequencePartition = {
+    root: ExpansionScopeNode,
+    node: ExpansionScopeNode,
+    length: number,
+    extraAssignmentKeys: string[],
+    extraAssignmentKeySet: Set<string>,
+};
+type PendingSequencePartition = {
+    base: AST | SequencePartition,
+    delta: Token[],
+    length: number,
+    depth: number,
+};
+const sequencePartitions = new WeakMap<
+    AST, SequencePartition | PendingSequencePartition>();
+
+function isExpansionDefinition(token: Token): boolean {
+    return (token.type === "lit_word" || token.type === "struct"
+        || token.type === "derive")
+        && (!token.txt.startsWith("__g")
+            || token.childs[0]?.type === "ref_block");
+}
+
+function extendSequencePartition(
+    base: SequencePartition, delta: Token[],
+): SequencePartition {
+    let node = base.node;
+    let extraAssignmentKeys = base.extraAssignmentKeys;
+    let extraAssignmentKeySet = base.extraAssignmentKeySet;
+    for (const token of delta) {
+        if (isExpansionDefinition(token)) {
+            node = expansionScopeChildNode(node, token);
+        } else {
+            for (const key of assignmentKeysIn(token)) {
+                if (!extraAssignmentKeySet.has(key)) {
+                    if (extraAssignmentKeys === base.extraAssignmentKeys) {
+                        extraAssignmentKeys = [...extraAssignmentKeys];
+                        extraAssignmentKeySet = new Set(extraAssignmentKeySet);
+                    }
+                    extraAssignmentKeySet.add(key);
+                    extraAssignmentKeys.push(key);
+                }
+            }
+        }
+    }
+    return {
+        root: base.root, node,
+        length: base.length + delta.length,
+        extraAssignmentKeys, extraAssignmentKeySet,
+    };
+}
+
+function scanSequencePartition(sequence: AST): SequencePartition {
+    const completeCode: Token[] = [];
+    const extraAssignmentKeys: string[] = [];
+    const extraAssignmentKeySet = new Set<string>();
+    for (const token of sequence) {
+        if (isExpansionDefinition(token)) {
+            completeCode.push(token);
+        } else {
+            for (const key of assignmentKeysIn(token)) {
+                if (!extraAssignmentKeySet.has(key)) {
+                    extraAssignmentKeySet.add(key);
+                    extraAssignmentKeys.push(key);
+                }
+            }
+        }
+    }
+    return {
+        root: S.expansionScopeRoot,
+        node: expansionScopeNodeFor(completeCode),
+        length: sequence.length,
+        extraAssignmentKeys, extraAssignmentKeySet,
+    };
+}
+
+function sequencePartitionFor(sequence: AST): SequencePartition {
+    const entry = sequencePartitions.get(sequence);
+    if (entry !== undefined && "node" in entry
+        && entry.root === S.expansionScopeRoot
+        && entry.length === sequence.length) {
+        return entry;
+    }
+    if (entry === undefined || "node" in entry
+        || entry.length !== sequence.length) {
+        const partition = scanSequencePartition(sequence);
+        sequencePartitions.set(sequence, partition);
+        return partition;
+    }
+    // Resolve the pending chain iteratively, oldest
+    // first; each link memoises its partition.
+    const links: Array<[AST, PendingSequencePartition]> = [];
+    let cursor: AST | SequencePartition = sequence;
+    let base: SequencePartition | undefined;
+    while (true) {
+        if (!Array.isArray(cursor)) { base = cursor; break; }
+        const link = sequencePartitions.get(cursor);
+        if (link !== undefined && "node" in link) { base = link; break; }
+        if (link === undefined) {
+            base = scanSequencePartition(cursor);
+            sequencePartitions.set(cursor, base);
+            break;
+        }
+        links.push([cursor, link]);
+        cursor = link.base;
+    }
+    if (base.root !== S.expansionScopeRoot) {
+        const partition = scanSequencePartition(sequence);
+        sequencePartitions.set(sequence, partition);
+        return partition;
+    }
+    let partition = base;
+    for (let i = links.length - 1; i >= 0; i--) {
+        partition = extendSequencePartition(partition, links[i][1].delta);
+        sequencePartitions.set(links[i][0], partition);
+    }
+    return partition;
+}
+
+// Register a concat snapshot as base + appended delta
+// (groupByExpectedArityOutZero's scopeDefinitions).
+function registerSequenceExtension(
+    combined: AST, base: AST, delta: Token[],
+) {
+    const baseEntry = sequencePartitions.get(base);
+    let baseRef: AST | SequencePartition = base;
+    let depth = 0;
+    if (baseEntry !== undefined && "node" in baseEntry) {
+        baseRef = baseEntry;
+    } else if (baseEntry !== undefined) {
+        depth = baseEntry.depth + 1;
+        if (depth > 64) {
+            baseRef = sequencePartitionFor(base);
+            depth = 0;
+        }
+    }
+    sequencePartitions.set(combined, {
+        base: baseRef, delta, length: combined.length, depth,
+    });
+}
+
+// The definition prefix of a scope node, in order:
+// reconstructed from the trie path only when a scope
+// cache is built for the node, once per prefix.
+function completeCodeForNode(node: ExpansionScopeNode): Token[] {
+    const completeCode: Token[] = [];
+    for (let cursor: ExpansionScopeNode | undefined = node;
+        cursor !== undefined && cursor.definition !== undefined;
+        cursor = cursor.parent) {
+        completeCode.push(cursor.definition);
+    }
+    return completeCode.reverse();
+}
+
+// Definition context of a macro name in a scope prefix:
+// the last lit_word ref_block definition of that name,
+// which the uncached form found by filtering the whole
+// sequence at every expansion with free references.
+// Walking the trie path upward finds the same token;
+// cached per node and name.
+const macroCandidateContexts = new WeakMap<
+    ExpansionScopeNode, Map<string, Token | undefined>>();
+function macroDefinitionContext(
+    node: ExpansionScopeNode, name: string,
+): Token | undefined {
+    let byName = macroCandidateContexts.get(node);
+    if (byName === undefined) {
+        byName = new Map();
+        macroCandidateContexts.set(node, byName);
+    }
+    if (byName.has(name)) return byName.get(name);
+    let found: Token | undefined;
+    for (let cursor: ExpansionScopeNode | undefined = node;
+        cursor !== undefined && cursor.definition !== undefined;
+        cursor = cursor.parent) {
+        const token = cursor.definition;
+        if (token.type === "lit_word" && token.txt === name
+            && token.childs[0]?.type === "ref_block") {
+            found = token;
+            break;
+        }
+    }
+    byName.set(name, found);
+    return found;
 }
 
 // Initializer classification for substituteExpansionDefaults:
@@ -6639,9 +6848,10 @@ function analyzeInitializerToken(
 // the definitions (the sequence grouping hands down
 // grows with every expansion result) keep hitting the
 // same entry. Assignments in those extra statement
-// tokens are not part of the cached entry: the caller
-// scans only the non-definition tokens of its sequence
-// per expansion. What can still change
+// tokens are not part of the cached entry: the sequence
+// partition carries their keys, extended by delta as
+// statements accumulate (see sequencePartitionFor).
+// What can still change
 // under an unchanged snapshot is an overload appended to
 // a function spec the cached facts read (a union
 // combination instantiated, a macro inside an appended
@@ -6661,6 +6871,7 @@ function analyzeInitializerToken(
 // substituteExpansionDefaults at every expansion) is
 // classified once here, in the substitute plan.
 type ExpansionScopeCache = {
+    node: ExpansionScopeNode,
     completeCode: Token[],
     transportedKeys: Set<string>,
     scopeFacts: NonNullable<ExpansionScopeNode["scopeFacts"]>,
@@ -6695,12 +6906,11 @@ type ExpansionScopeCache = {
 
 const expansionScopeCaches = new WeakMap<ExpansionScopeNode, ExpansionScopeCache>();
 
-// Last completeCode seen, for the common run of
+// Last scope node seen, for the common run of
 // expansions against one definition prefix while
-// statements accumulate after it: identity comparison
-// of the definition tokens is cheaper than the
-// scope-trie walk (a WeakMap probe per definition).
-let lastScopeCompleteCode: Token[] | undefined;
+// statements accumulate after it: node identity is the
+// prefix identity, no token comparison at all.
+let lastScopeNode: ExpansionScopeNode | undefined;
 let lastScopeCache: ExpansionScopeCache | undefined;
 // The scope-trie root of the compilation the last entry
 // belongs to: resetCompilerState replaces it per
@@ -6709,36 +6919,25 @@ let lastScopeCache: ExpansionScopeCache | undefined;
 let lastScopeRoot: ExpansionScopeNode | undefined;
 
 function expansionScopeCacheFor(sequence: AST): {
-    cache: ExpansionScopeCache, extraTokens: Token[],
+    cache: ExpansionScopeCache, extraAssignmentKeys: string[],
 } {
-    const completeCode: Token[] = [];
-    const extraTokens: Token[] = [];
-    for (const token of sequence) {
-        if ((token.type === "lit_word" || token.type === "struct"
-            || token.type === "derive")
-            && (!token.txt.startsWith("__g")
-                || token.childs[0]?.type === "ref_block")) {
-            completeCode.push(token);
-        } else {
-            extraTokens.push(token);
-        }
-    }
+    const partition = sequencePartitionFor(sequence);
+    const node = partition.node;
+    const extraAssignmentKeys = partition.extraAssignmentKeys;
     if (lastScopeCache !== undefined
         && lastScopeRoot === S.expansionScopeRoot
-        && lastScopeCompleteCode !== undefined
-        && lastScopeCompleteCode.length === completeCode.length
-        && lastScopeCompleteCode.every((token, i) => token === completeCode[i])
+        && lastScopeNode === node
         && specCountsCurrent(lastScopeCache.specCounts)) {
-        return { cache: lastScopeCache, extraTokens };
+        return { cache: lastScopeCache, extraAssignmentKeys };
     }
-    const node = expansionScopeNodeFor(completeCode);
     const cached = expansionScopeCaches.get(node);
     if (cached !== undefined && specCountsCurrent(cached.specCounts)) {
-        lastScopeCompleteCode = completeCode;
+        lastScopeNode = node;
         lastScopeCache = cached;
         lastScopeRoot = S.expansionScopeRoot;
-        return { cache: cached, extraTokens };
+        return { cache: cached, extraAssignmentKeys };
     }
+    const completeCode = completeCodeForNode(node);
 
     const scopeFacts = expansionScopeFacts(node);
     const transported = new Map(scopeFacts.transportedEntries);
@@ -6838,6 +7037,7 @@ function expansionScopeCacheFor(sequence: AST): {
     }
 
     const cache: ExpansionScopeCache = {
+        node,
         completeCode,
         transportedKeys: new Set(transported.keys()),
         scopeFacts,
@@ -6851,10 +7051,10 @@ function expansionScopeCacheFor(sequence: AST): {
         variants: new Map(),
     };
     expansionScopeCaches.set(node, cache);
-    lastScopeCompleteCode = completeCode;
+    lastScopeNode = node;
     lastScopeCache = cache;
     lastScopeRoot = S.expansionScopeRoot;
-    return { cache, extraTokens };
+    return { cache, extraAssignmentKeys };
 }
 
 // The default declaration replacing a definition in the
@@ -7002,7 +7202,7 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // key: invalidation is exact by appended name, and
     // overload appends under an unchanged prefix are
     // caught by signature counts.
-    const { cache: scopeCache, extraTokens } =
+    const { cache: scopeCache, extraAssignmentKeys } =
         expansionScopeCacheFor(sequence);
 
     // Names captured by a Word parameter: their
@@ -7032,15 +7232,16 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     }
     // Assignments in statement tokens after the
     // definition prefix (acc: ... between expansions):
-    // not cached, they accumulate as grouping proceeds.
-    for (const token of extraTokens) {
-        for (const key of assignmentKeysIn(token)) {
-            if (scopeCache.transportedKeys.has(key) && !unknown.has(key)) {
-                unknown.set(key, {
-                    name: transported.get(key)!.name,
-                    reason: "is assigned at runtime, so its compile-time value is only its initializer",
-                });
-            }
+    // the partition carries their keys deduplicated in
+    // first-occurrence order, extended by delta as
+    // statements accumulate, so this loop is over
+    // distinct assigned names, not accumulated tokens.
+    for (const key of extraAssignmentKeys) {
+        if (scopeCache.transportedKeys.has(key) && !unknown.has(key)) {
+            unknown.set(key, {
+                name: transported.get(key)!.name,
+                reason: "is assigned at runtime, so its compile-time value is only its initializer",
+            });
         }
     }
 
@@ -7514,10 +7715,9 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
         if (macroAlias !== undefined) {
             definitionContext = macroAlias.ownerContext;
         } else {
-            const candidates = sequence.filter(token =>
-                token.type === "lit_word" && token.txt === macroCall.txt
-                && token.childs[0]?.type === "ref_block");
-            definitionContext = candidates.at(-1)?.context ?? macroCall.context;
+            definitionContext = macroDefinitionContext(
+                scopeCache.node, macroCall.txt)?.context
+                ?? macroCall.context;
         }
         for (const token of freeReferences) {
             const name = token.txt;
@@ -12086,8 +12286,18 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     const scopeDefinitions = (): AST => {
         if (currentDefinitions.length === 0) return definitions;
         if (scopeCacheLength !== currentDefinitions.length) {
+            const previous = scopeCache;
+            const previousLength = scopeCacheLength;
             scopeCache = definitions.concat(currentDefinitions);
             scopeCacheLength = currentDefinitions.length;
+            // Register the snapshot as the previous one
+            // plus the appended delta, so an expansion
+            // against it partitions only the delta
+            // (see sequencePartitionFor).
+            registerSequenceExtension(scopeCache,
+                previous ?? definitions,
+                currentDefinitions.slice(
+                    previousLength < 0 ? 0 : previousLength));
         }
         return scopeCache!;
     };
