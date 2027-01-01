@@ -297,6 +297,27 @@ await runCheck("down-count zero trip keeps counter", `include "lib/std.cazz"
 while i < 76 [change a i 1 !< change b i 2 !< i: i + 1]
 prin i prin " " prin a at 0
 `);
+await runCheck("down-count start at limit", `include "lib/std.cazz"
+'a array 10 Byte
+'b array 10 Byte
+'i 76
+while i < 76 [change a i 1 !< change b i 2 !< i: i + 1]
+prin i prin " " prin a at 0
+`);
+await runCheck("down-count start past 255", `include "lib/std.cazz"
+'a array 10 Byte
+'b array 10 Byte
+'i 300
+while i < 76 [change a i 1 !< change b i 2 !< i: i + 1]
+prin i prin " " prin a at 0
+`);
+await runCheck("down-count byte counter", `include "lib/std.cazz"
+'a array 50 Byte
+'b array 50 Byte
+'i 40 !<
+while i < 50 [change a i i change b i [i + 1] !< i: [i + 1] !<]
+prin i prin " " prin a at 49 prin " " prin b at 40
+`);
 await runCheck("down-count start nonzero", `include "lib/std.cazz"
 'a array 50 Byte
 'b array 50 Byte

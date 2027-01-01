@@ -174,5 +174,47 @@ prin x
             /STA slot_\d+\+1/.test(built.asm));
     }
 }
+// Consecutive literal-peek slot inits coalesce the
+// high-byte zeroing to one LDA #$00, and a following
+// literal zero store reuses A (compact: the threaded
+// push/pop helpers DCE away when nothing else uses
+// them).
+await runCheck("peek slot inits coalesced", `include "lib/sharp.cazz"
+poke 24576 65
+poke 24577 66
+'a peek 24576
+'b peek 24577
+'c 0
+prin a + b + c
+`);
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : " speed";
+    const built = await compileSharp(`include "lib/sharp.cazz"
+'a peek 28748
+'b peek 28749
+'c peek 29004
+'d peek 29005
+'i 0
+while i < 76 [
+  poke 28749 - i peek 28748 - i
+  poke 29005 - i peek 29004 - i
+  i: i + 1
+]
+poke 28672 a
+poke 28673 b
+poke 28928 c
+poke 28929 d
+`, compact);
+    const userCode = built.asm.split("; --- runtime")[0];
+    check(`peek inits coalesced zero load${tag}`,
+        (userCode.match(/LDA #\$00/g) ?? []).length === 2,
+        `(${(userCode.match(/LDA #\$00/g) ?? []).length})`);
+    if (compact) {
+        check("threaded literal store A-known DCEs helpers",
+            !built.asm.includes("RT_PUSHIMM8I:")
+            && !built.asm.includes("RT_POPTOI:"));
+    }
+}
+
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);
 if (failures > 0) Deno.exit(1);

@@ -186,6 +186,71 @@ ${divExprs.map((e) => `acc: acc + ${e}`).join("\n")}
 prin acc
 `);
 
+// Constant div/mod, signed and wide: truncation
+// toward zero, remainder takes the dividend's sign,
+// minima divided by -1 wrap, division by zero is
+// RISC-V style, powers of two included. Divisors
+// cover the unrolled form (few quotient bits) and
+// the constant restoring loop (small divisors).
+const signedDivExprs: string[] = [];
+for (const divisor of [0, 1, -1, 2, -2, 7, -7, 100, -100,
+    10007, -10007, 32767]) {
+    signedDivExprs.push(`[-12345 !sn / ${divisor} !sn] !n`);
+    signedDivExprs.push(`[-12345 !sn % ${divisor} !sn] !n`);
+    signedDivExprs.push(`[12345 !sn / ${divisor} !sn] !n`);
+    signedDivExprs.push(`[12345 !sn % ${divisor} !sn] !n`);
+}
+signedDivExprs.push(`[-32768 !sn / -1 !sn] !n`);
+signedDivExprs.push(`[-32768 !sn % -1 !sn] !n`);
+for (const divisor of [0, 1, -1, 2, -7, 100, 127, -128]) {
+    signedDivExprs.push(`[-100 !sb / ${divisor} !sb] !n`);
+    signedDivExprs.push(`[-100 !sb % ${divisor} !sb] !n`);
+    signedDivExprs.push(`[100 !sb / ${divisor} !sb] !n`);
+    signedDivExprs.push(`[100 !sb % ${divisor} !sb] !n`);
+}
+signedDivExprs.push(`[-128 !sb / -1 !sb] !n`);
+await runCheck("signed constant div/mod checksum",
+    `include "lib/std.cazz"
+'acc 0
+${signedDivExprs.map((e) => `acc: acc + ${e}`).join("\n")}
+prin acc
+`);
+
+const wideDivExprs: string[] = [];
+for (const divisor of [0, 1, 2, 7, 256, 10007, 1000000,
+    2147483647]) {
+    wideDivExprs.push(`[123456789 !l / ${divisor} !l] !n`);
+    wideDivExprs.push(`[123456789 !l % ${divisor} !l] !n`);
+    wideDivExprs.push(`[4294967295 !l / ${divisor} !l] !n`);
+    wideDivExprs.push(`[4294967295 !l % ${divisor} !l] !n`);
+}
+for (const divisor of [0, 1, -1, 2, -7, 256, -10007,
+    1000000]) {
+    wideDivExprs.push(`[-123456789 !sl / ${divisor} !sl] !n`);
+    wideDivExprs.push(`[-123456789 !sl % ${divisor} !sl] !n`);
+    wideDivExprs.push(`[123456789 !sl / ${divisor} !sl] !n`);
+    wideDivExprs.push(`[123456789 !sl % ${divisor} !sl] !n`);
+}
+wideDivExprs.push(`[-2147483648 !sl / -1 !sl] !n`);
+wideDivExprs.push(`[-2147483648 !sl % -1 !sl] !n`);
+await runCheck("wide constant div/mod checksum",
+    `include "lib/std.cazz"
+'acc 0
+${wideDivExprs.map((e) => `acc: acc + ${e}`).join("\n")}
+prin acc
+`);
+
+// Wide constant division inside a counted loop: the
+// inline speed body walks the stack through Y and
+// must preserve the X counter.
+await runCheck("long constant div in counted loop",
+    `include "lib/std.cazz"
+'x 123456789 !l
+'s 0 !l
+loop i 200 [s: s + x / 10007 !l + x % 10007 !l]
+prin s
+`);
+
 // Wide multiply inside a counted loop: the inline
 // speed body walks the stack through X, which is
 // the loop counter there; it must be preserved.

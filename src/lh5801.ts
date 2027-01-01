@@ -486,6 +486,33 @@ function zeroStackBody(n: number): Assembly {
     return lines;
 }
 
+// Mask the stack-top n-byte value down to its low
+// k bits (unsigned modulo by 2^k), in place through
+// Y so U and the stack layout stay put. Stack byte
+// offsets match stackScratchMove's word reversal.
+function maskStackLowBits(n: number, k: number): Assembly {
+    const lines: Assembly = [
+        "LDA UH", "STA YH", "LDA UL", "STA YL"];
+    let at = 0;
+    for (let b = 0; b < n; b++) {
+        const keep = Math.max(0, Math.min(8, k - b * 8));
+        if (keep === 8) continue;
+        const offset = Math.floor(b / 2) * 2
+            + (b % 2 === 0 ? 1 : 0);
+        while (at < offset) { lines.push("INC Y"); at++; }
+        while (at > offset) { lines.push("DEC Y"); at--; }
+        if (keep === 0) {
+            lines.push("LDA #$00", "STA (Y)");
+        } else {
+            const mask = (1 << keep) - 1;
+            lines.push("LDA (Y)",
+                `AND #$${mask.toString(16).toUpperCase()
+                    .padStart(2, "0")}`, "STA (Y)");
+        }
+    }
+    return lines;
+}
+
 // A literal shift count, unwrapping a bare group:
 // negative and past-width counts are the caller's
 // zero case, exactly as the dynamic path saturates.
@@ -507,25 +534,35 @@ function literalShiftCount(token: Token): bigint | null {
 // non-adjacent form of the constant (shift/add/sub),
 // wrap modulo the type width, signed types included:
 // the bit pattern is the same. Divide/modulo by a
-// constant (unsigned Byte/Number) is unrolled
-// restoring over only the quotient bits that can be
-// set: for each k, if the remainder reaches d<<k,
-// subtract it and set quotient bit k. That is the
-// reciprocal family's cheap end on this machine: a
-// divisor like 10007 has a 3-bit quotient, so three
+// constant is unrolled restoring over only the
+// quotient bits that can be set: for each k, if the
+// remainder reaches d<<k, subtract it and set
+// quotient bit k. That is the reciprocal family's
+// cheap end on this machine: a divisor like 10007
+// has a 3-bit quotient, so three
 // compare/subtract-constant steps replace sixteen
 // loop iterations, with no magic-number multiply to
 // pay for. Small divisors have many quotient bits and
 // the unrolled body grows past the generic routine:
 // compact mode (size first) takes it only up to 8
 // quotient bits, speed mode up to 15, both subject
-// to the body-size thresholds in constOp. Past that
-// the generic routine is smaller and not much
-// slower. Compact mode calls
-// one shared routine per (width, constant), speed
-// inlines the same body, exactly like constant
-// shifts. When the generic routine loses its last
-// caller it leaves the image through DCE.
+// to the body-size thresholds in constOp. Signed
+// types (truncation toward zero, remainder takes the
+// dividend's sign) divide the absolute value and
+// negate the result when the signs demand it; the
+// sign flag rides RT_RGT+1 (word) or RT_WSIGN+1
+// (wide). Past the unrolled threshold a signed or
+// wide constant divisor takes a restoring loop with
+// immediate compare/subtract instead: one small
+// shared body (~150-250 bytes) replaces the generic
+// wide/signed division runtime (+478 bytes compact
+// for Long, +511 for SNumber, measured), while
+// unsigned Byte/Number keeps the already-small
+// generic DIVMOD. Compact mode calls one shared
+// routine per (width, constant), speed inlines the
+// same body, exactly like constant shifts. When the
+// generic routine loses its last caller it leaves
+// the image through DCE.
 let usedConstOps = new Set<string>();
 
 function nafDigits(value: bigint): number[] {
@@ -697,25 +734,152 @@ function constMulBody(
     return lines;
 }
 
+function negWord(label: string, n: number): Assembly {
+    const lines: Assembly = [
+        `LDA ${label}+1`, "EOR #$FF", `STA ${label}+1`];
+    if (n === 2) {
+        lines.push(`LDA ${label}`, "EOR #$FF", `STA ${label}`);
+    }
+    lines.push("SEC", `LDA ${label}+1`, "ADC #$00",
+        `STA ${label}+1`);
+    if (n === 2) {
+        lines.push(`LDA ${label}`, "ADC #$00", `STA ${label}`);
+    }
+    return lines;
+}
+
+// Signed constant division, word form: record in
+// RT_RGT+1 whether the result must be negated
+// (quotient: signs differ; remainder: dividend
+// negative), then absolute-value the dividend in
+// RT_LFT. The high byte is the sign extension for
+// SByte, the sign byte for SNumber.
+function signAbsWord(
+    n: number, mod: boolean, divisorNegative: boolean,
+    prefix: string,
+): Assembly {
+    return [
+        "LDA RT_LFT", "AND #$80",
+        ...(!mod && divisorNegative ? ["EOR #$80"] : []),
+        "STA RT_RGT+1",
+        "LDA RT_LFT", "CPA #$80", `BNC ${prefix}_pos`,
+        ...negWord("RT_LFT", n),
+        `${prefix}_pos:`,
+    ];
+}
+
+function negateResultWord(
+    label: string, n: number, prefix: string,
+): Assembly {
+    return [
+        "LDA RT_RGT+1", `BZ ${prefix}_done`,
+        ...negWord(label, n),
+        `${prefix}_done:`,
+    ];
+}
+
+// Wide form of the same: flag in RT_WSIGN+1,
+// absolute value in the named scratch array.
+function signAbsScratch(
+    label: string, n: number, mod: boolean,
+    divisorNegative: boolean, prefix: string,
+): Assembly {
+    const signByte = scratchByte(label, n - 1);
+    return [
+        `LDA ${signByte}`, "AND #$80",
+        ...(!mod && divisorNegative ? ["EOR #$80"] : []),
+        "STA RT_WSIGN+1",
+        `LDA ${signByte}`, "CPA #$80", `BNC ${prefix}_pos`,
+        ...negScratch(label, n),
+        `${prefix}_pos:`,
+    ];
+}
+
+function negateResultScratch(
+    label: string, n: number, prefix: string,
+): Assembly {
+    return [
+        "LDA RT_WSIGN+1", `BZ ${prefix}_done`,
+        ...negScratch(label, n),
+        `${prefix}_done:`,
+    ];
+}
+
 function constDivBody(
-    n: number, divisor: number, mod: boolean, prefix: string,
+    n: number, divisor: bigint, mod: boolean,
+    prefix: string, signed = false,
+    divisorNegative = false,
 ): Assembly {
     const imm = (b: number) =>
         `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
-    const maxDividend = n === 1 ? 255 : 65535;
+    const width = BigInt(n * 8);
+    const maxDividend = signed
+        ? (1n << (width - 1n)) : (1n << width) - 1n;
     let quotientBits = 0;
-    while ((1 << quotientBits) <= Math.floor(maxDividend / divisor)) {
+    while ((1n << BigInt(quotientBits))
+        <= maxDividend / divisor) {
         quotientBits++;
     }
-    const lines: Assembly = [...popTo("RT_LFT"),
+    if (n >= 4) {
+        // Remainder in RT_WL, quotient in RT_WRES.
+        const lines: Assembly = [
+            ...stackScratchMove("RT_WL", n, true),
+            "LDA #$00",
+            ...Array.from({ length: n }, (_, b) =>
+                `STA ${scratchByte("RT_WRES", b)}`),
+        ];
+        if (signed) {
+            lines.push(...signAbsScratch(
+                "RT_WL", n, mod, divisorNegative, prefix));
+        }
+        for (let k = quotientBits - 1; k >= 0; k--) {
+            const scaled = divisor << BigInt(k);
+            const skip = `${prefix}_skip${k}`;
+            const sub = `${prefix}_sub${k}`;
+            for (let b = n - 1; b >= 0; b--) {
+                const byte = Number(
+                    (scaled >> BigInt(b * 8)) & 0xffn);
+                lines.push(
+                    `LDA ${scratchByte("RT_WL", b)}`,
+                    `CPA ${imm(byte)}`, `BNC ${skip}`);
+                if (b > 0) lines.push(`BNZ ${sub}`);
+            }
+            lines.push(`${sub}:`, "SEC");
+            for (let b = 0; b < n; b++) {
+                const byte = Number(
+                    (scaled >> BigInt(b * 8)) & 0xffn);
+                lines.push(
+                    `LDA ${scratchByte("RT_WL", b)}`,
+                    `SBC ${imm(byte)}`,
+                    `STA ${scratchByte("RT_WL", b)}`);
+            }
+            const qByte = scratchByte("RT_WRES", k >> 3);
+            lines.push(`LDA ${qByte}`,
+                `ORA ${imm(1 << (k & 7))}`, `STA ${qByte}`,
+                `${skip}:`);
+        }
+        const result = mod ? "RT_WL" : "RT_WRES";
+        if (signed) {
+            lines.push(...negateResultScratch(
+                result, n, prefix));
+        }
+        lines.push(...stackScratchMove(result, n, false));
+        return lines;
+    }
+    const lines: Assembly = [...popTo("RT_LFT")];
+    if (signed) {
+        lines.push(...signAbsWord(
+            n, mod, divisorNegative, prefix));
+    }
+    lines.push(
         "LDA RT_LFT+1", "STA RT_TMP+1",
-        "LDA #$00", "STA RT_RES+1"];
+        "LDA #$00", "STA RT_RES+1");
     if (n === 2) {
         lines.push("LDA RT_LFT", "STA RT_TMP",
             "LDA #$00", "STA RT_RES");
     }
     for (let k = quotientBits - 1; k >= 0; k--) {
-        const scaled = divisor << k;
+        const scaled = Number(divisor << BigInt(k));
         const skip = `${prefix}_skip${k}`;
         if (n === 1) {
             lines.push("LDA RT_TMP+1", `CPA ${imm(scaled)}`,
@@ -742,7 +906,112 @@ function constDivBody(
                 `${skip}:`);
         }
     }
-    lines.push(...pushFrom(mod ? "RT_TMP" : "RT_RES"));
+    const result = mod ? "RT_TMP" : "RT_RES";
+    if (signed) {
+        lines.push(...negateResultWord(result, n, prefix));
+    }
+    lines.push(...pushFrom(result));
+    return lines;
+}
+
+// Restoring-loop constant division for the signed
+// and wide forms past the unrolled threshold: the
+// combined {remainder, quotient} shifts left one
+// bit per iteration, the constant divisor is
+// compared and subtracted as immediates, and the
+// quotient bit lands in bit 0. Width iterations
+// exactly, the generic algorithm with the divisor
+// folded in.
+function constDivLoopBody(
+    n: number, divisor: bigint, mod: boolean,
+    prefix: string, signed = false,
+    divisorNegative = false,
+): Assembly {
+    const imm = (b: number) =>
+        `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    const byteOf = (b: number) =>
+        Number((divisor >> BigInt(b * 8)) & 0xffn);
+    if (n >= 4) {
+        const lines: Assembly = [
+            ...stackScratchMove("RT_WRES", n, true),
+            "LDA #$00",
+            ...Array.from({ length: n }, (_, b) =>
+                `STA ${scratchByte("RT_WL", b)}`),
+        ];
+        if (signed) {
+            lines.push(...signAbsScratch(
+                "RT_WRES", n, mod, divisorNegative, prefix));
+        }
+        lines.push(`LDA ${imm(n * 8)}`, "STA RT_WCNT+1",
+            `${prefix}_loop:`, "REC");
+        for (const label of ["RT_WRES", "RT_WL"]) {
+            for (let b = 0; b < n; b++) {
+                const at = scratchByte(label, b);
+                lines.push(`LDA ${at}`, `ADC ${at}`,
+                    `STA ${at}`);
+            }
+        }
+        for (let b = n - 1; b >= 0; b--) {
+            lines.push(`LDA ${scratchByte("RT_WL", b)}`,
+                `CPA ${imm(byteOf(b))}`,
+                `BNC ${prefix}_skip`);
+            if (b > 0) lines.push(`BNZ ${prefix}_sub`);
+        }
+        lines.push(`${prefix}_sub:`, "SEC");
+        for (let b = 0; b < n; b++) {
+            const at = scratchByte("RT_WL", b);
+            lines.push(`LDA ${at}`, `SBC ${imm(byteOf(b))}`,
+                `STA ${at}`);
+        }
+        lines.push(`LDA ${scratchByte("RT_WRES", 0)}`,
+            "ORA #$01", `STA ${scratchByte("RT_WRES", 0)}`,
+            `${prefix}_skip:`,
+            "ADM RT_WCNT+1,#$FF", `BNZ ${prefix}_loop`);
+        const result = mod ? "RT_WL" : "RT_WRES";
+        if (signed) {
+            lines.push(...negateResultScratch(
+                result, n, prefix));
+        }
+        lines.push(...stackScratchMove(result, n, false));
+        return lines;
+    }
+    const lines: Assembly = [...popTo("RT_LFT")];
+    if (signed) {
+        lines.push(...signAbsWord(
+            n, mod, divisorNegative, prefix));
+    }
+    lines.push(
+        "LDA RT_LFT+1", "STA RT_RES+1",
+        "LDA #$00", "STA RT_TMP+1");
+    if (n === 2) {
+        lines.push("LDA RT_LFT", "STA RT_RES",
+            "LDA #$00", "STA RT_TMP");
+    } else {
+        lines.push("LDA #$00", "STA RT_RES", "STA RT_TMP");
+    }
+    lines.push(`LDA ${imm(n * 8)}`, "STA RT_COUNT+1",
+        `${prefix}_loop:`, "REC",
+        "LDA RT_RES+1", "ADC RT_RES+1", "STA RT_RES+1",
+        "LDA RT_RES", "ADC RT_RES", "STA RT_RES",
+        "LDA RT_TMP+1", "ADC RT_TMP+1", "STA RT_TMP+1",
+        "LDA RT_TMP", "ADC RT_TMP", "STA RT_TMP",
+        "LDA RT_TMP", `CPA ${imm(byteOf(1))}`,
+        `BNC ${prefix}_skip`, `BNZ ${prefix}_sub`,
+        "LDA RT_TMP+1", `CPA ${imm(byteOf(0))}`,
+        `BNC ${prefix}_skip`,
+        `${prefix}_sub:`, "SEC",
+        "LDA RT_TMP+1", `SBC ${imm(byteOf(0))}`,
+        "STA RT_TMP+1",
+        "LDA RT_TMP", `SBC ${imm(byteOf(1))}`,
+        "STA RT_TMP",
+        "LDA RT_RES+1", "ORA #$01", "STA RT_RES+1",
+        `${prefix}_skip:`,
+        "ADM RT_COUNT+1,#$FF", `BNZ ${prefix}_loop`);
+    const result = mod ? "RT_TMP" : "RT_RES";
+    if (signed) {
+        lines.push(...negateResultWord(result, n, prefix));
+    }
+    lines.push(...pushFrom(result));
     return lines;
 }
 
@@ -752,10 +1021,14 @@ function constOpBody(name: string): Assembly {
         return constMulBody(Number(mul[1]),
             BigInt("0x" + mul[2]), `RT_${name}`);
     }
-    const div = name.match(/^C(DIV|MOD)([12])_(\d+)$/);
+    const div = name.match(
+        /^C(DIV|MOD)([1248])_(\d+)([SU])(N?)(L?)$/);
     if (div) {
-        return constDivBody(Number(div[2]), Number(div[3]),
-            div[1] === "MOD", `RT_${name}`);
+        const body = div[6] === "L"
+            ? constDivLoopBody : constDivBody;
+        return body(Number(div[2]), BigInt(div[3]),
+            div[1] === "MOD", `RT_${name}`,
+            div[4] === "S", div[5] === "N");
     }
     return [];
 }
@@ -771,15 +1044,18 @@ function constOpBody(name: string): Assembly {
 // quotient bit, so 96 lines is about 4 quotient
 // bits (divisor above ~4096) before the shared
 // routine outgrows DIVMOD by more than the cycles
-// are worth in size mode. Speed mode inlines up to
-// 320 lines: div3 at 15 quotient bits is ~270 lines
-// and still several times faster than the generic
-// loop.
+// are worth in size mode. The loop form (name ends
+// L) is one shared body replacing the signed/wide
+// generic runtime, so compact admits it up to 192
+// lines. Speed mode inlines up to 320 lines: div3
+// at 15 quotient bits is ~270 lines and still
+// several times faster than the generic loop.
 function constOp(
     name: string, bodyLines: number,
 ): Assembly | null {
     const limit = compact
-        ? (name.startsWith("CMUL") ? 80 : 96) : 320;
+        ? (name.startsWith("CMUL") ? 80
+            : name.endsWith("L") ? 192 : 96) : 320;
     if (bodyLines > limit) return null;
     if (compact) {
         usedConstOps.add(name);
@@ -2212,16 +2488,23 @@ function compileCountedWhile(token: Token): Assembly | null {
     // body never reads the counter, stepping by one
     // to a byte limit, counts trips down in X instead
     // of testing up every iteration -- DEC XL / BNZ (DEC X itself sets no flags;
-    // DEC XL does, and XH is zero by the entry guard)
-    // body replaces the five-instruction test, the
-    // INC X and the JMP back, the way the hand scroll
-    // loops on its counter register. X starts at
-    // limit - start; a non-positive trip count (XH
-    // nonzero, or XL zero) skips to the exit with the
-    // slot untouched, exactly the plain zero-trip
-    // value. Completion stores the limit itself: the
-    // first value failing the plain test. The body
-    // must stay short enough for the backward branch
+    // DEC XL does) replaces the five-instruction
+    // test, the INC X and the JMP back, the way the
+    // hand scroll loops on its counter register.
+    // XL starts at limit - start; XH is don't-care
+    // (nothing reads it: the body never reads the
+    // counter, completion stores the limit itself,
+    // a nested outer counter is reloaded from its
+    // slot), so the entry guard is just the start
+    // value against the byte limit: a nonzero high
+    // byte (start >= 256 > limit; a Byte counter's
+    // high byte is invariantly zero), a borrow
+    // (start > limit) or a zero difference (start =
+    // limit) skips to the exit with the slot
+    // untouched, exactly the plain zero-trip value.
+    // Completion stores the limit itself: the first
+    // value failing the plain test. The body must
+    // stay short enough for the backward branch
     // range; anything else keeps the up-count form.
     const downCount = resident !== null && stepImm === 1
         && limitImm !== null && limitImm >= 1
@@ -2246,11 +2529,11 @@ function compileCountedWhile(token: Token): Assembly | null {
         ...cursorInit,
         ...(resident?.init ?? []),
         ...(downCount
-            ? ["SEC", `LDA ${imm(limitImm!)}`,
-                `SBC ${slot}+1`, "STA XL",
-                "LDA #$00", `SBC ${slot}`, "STA XH",
-                "LDA XH", `BNZ ${end}`,
-                "LDA XL", `BZ ${end}`]
+            ? [...(def.out === "byte" ? []
+                : [`LDA ${slot}`, `BNZ ${end}`]),
+                "SEC", `LDA ${imm(limitImm!)}`,
+                `SBC ${slot}+1`, `BNC ${end}`,
+                `BZ ${end}`, "STA XL"]
             : [`LDA ${slot}`, "STA XH",
                 `LDA ${slot}+1`, "STA XL"]),
         `${start}:`,
@@ -2861,17 +3144,24 @@ function compileNode(token: Token): Assembly {
                         lines.push(...maskByteIf(token));
                         return lines;
                     }
-                } else if (!signed && n <= 2) {
+                } else {
                     const constant = literalShiftCount(
                         token.childs[1]);
                     if (constant !== null) {
-                        const divisor = Number(constant & mask);
+                        const raw = constant & mask;
+                        const signedValue = signed
+                            && raw >= (1n << (width - 1n))
+                            ? raw - (1n << width) : raw;
+                        const divisor = signedValue < 0n
+                            ? -signedValue : signedValue;
+                        const divisorNegative = signedValue < 0n;
+                        const mod = token.type === "mod";
                         const lines: Assembly = [
                             ...compileAs(token.childs[0], promoted)];
-                        if (divisor === 0) {
+                        if (raw === 0n) {
                             // RISC-V rule: quotient all
                             // ones, remainder the dividend.
-                            if (token.type === "div") {
+                            if (!mod) {
                                 lines.push(...zeroStackBody(n)
                                     .map(line => line === "LDA #$00"
                                         ? "LDA #$FF" : line));
@@ -2879,28 +3169,44 @@ function compileNode(token: Token): Assembly {
                             lines.push(...maskByteIf(token));
                             return lines;
                         }
-                        if (divisor === 1) {
-                            if (token.type === "mod") {
+                        if (divisor === 1n) {
+                            if (mod) {
                                 lines.push(...zeroStackBody(n));
+                            } else if (divisorNegative) {
+                                // x / -1 is -x, wrapping at
+                                // the signed minimum.
+                                if (n <= 2) {
+                                    lines.push(...popTo("RT_RES"),
+                                        ...negWord("RT_RES", n),
+                                        ...pushFrom("RT_RES"));
+                                } else {
+                                    lines.push(
+                                        ...stackScratchMove(
+                                            "RT_WRES", n, true),
+                                        ...negScratch("RT_WRES", n),
+                                        ...stackScratchMove(
+                                            "RT_WRES", n, false));
+                                }
                             }
                             lines.push(...maskByteIf(token));
                             return lines;
                         }
-                        if ((divisor & (divisor - 1)) === 0) {
-                            const k = Math.log2(divisor);
-                            if (token.type === "div") {
+                        if (!signed
+                            && (divisor & (divisor - 1n)) === 0n) {
+                            const k = divisor.toString(2).length - 1;
+                            if (!mod) {
                                 lines.push(...(compact
                                     ? runtimeCall(`CSHR${n}U_${k}`)
                                     : shiftStackBody("shr", n, k,
                                         false, newLabel("cdiv"))));
                             } else if (n === 1) {
                                 lines.push("INC U", "LDA (U)",
-                                    `AND #$${(divisor - 1)
+                                    `AND #$${(Number(divisor) - 1)
                                         .toString(16).toUpperCase()
                                         .padStart(2, "0")}`,
                                     "STA (U)", "DEC U");
-                            } else {
-                                const m = divisor - 1;
+                            } else if (n === 2) {
+                                const m = Number(divisor) - 1;
                                 lines.push("LDA (U)",
                                     `AND #$${(m >> 8).toString(16)
                                         .toUpperCase().padStart(2, "0")}`,
@@ -2908,38 +3214,59 @@ function compileNode(token: Token): Assembly {
                                     `AND #$${(m & 0xff).toString(16)
                                         .toUpperCase().padStart(2, "0")}`,
                                     "STA (U)", "DEC U");
+                            } else {
+                                lines.push(
+                                    ...maskStackLowBits(n, k));
                             }
                             lines.push(...maskByteIf(token));
                             return lines;
                         }
-                        const maxDividend = n === 1 ? 255 : 65535;
+                        const maxDividend = signed
+                            ? (1n << (width - 1n))
+                            : (1n << width) - 1n;
                         let quotientBits = 0;
-                        while ((1 << quotientBits)
-                            <= Math.floor(maxDividend / divisor)) {
+                        while ((1n << BigInt(quotientBits))
+                            <= maxDividend / divisor) {
                             quotientBits++;
                         }
+                        const name = `C${mod ? "MOD" : "DIV"}${n}_${
+                            divisor}${signed ? "S" : "U"}${
+                            divisorNegative ? "N" : ""}`;
                         if (compact ? quotientBits <= 8
                             : quotientBits <= 15) {
-                            const name = `C${
-                                token.type === "div" ? "DIV" : "MOD"
-                            }${n}_${divisor}`;
                             const body = constOp(name,
-                                constDivBody(n, divisor,
-                                    token.type === "mod", "x").length);
+                                constDivBody(n, divisor, mod,
+                                    "x", signed,
+                                    divisorNegative).length);
                             if (body !== null) {
                                 lines.push(...body,
                                     ...maskByteIf(token));
                                 return lines;
                             }
                         }
-                        // Past the threshold: generic path
-                        // below, operand already compiled.
+                        // Past the unrolled threshold the
+                        // signed/wide forms take the
+                        // constant restoring loop instead
+                        // of the generic runtime.
+                        if (signed || n >= 4) {
+                            const body = constOp(name + "L",
+                                constDivLoopBody(n, divisor, mod,
+                                    "x", signed,
+                                    divisorNegative).length);
+                            if (body !== null) {
+                                lines.push(...body,
+                                    ...maskByteIf(token));
+                                return lines;
+                            }
+                        }
+                        // Generic path, operand already
+                        // compiled.
                         lines.push(...compileAs(token.childs[1],
                             promoted),
                             ...runtimeCall(bytes === 2 && !signed
                                 ? BINOPS[token.type]
-                                : `${token.type === "div"
-                                    ? "WDIV" : "WMOD"}${bytes}U`),
+                                : `${mod ? "WMOD" : "WDIV"}${bytes}${
+                                    signed ? "S" : "U"}`),
                             ...maskByteIf(token));
                         return lines;
                     }
@@ -5886,8 +6213,9 @@ function outlineEligible(line: string): boolean {
     return true;
 }
 
-function outlineCompact(parts: Assembly[]): {
-    parts: Assembly[], routines: Assembly,
+function outlineCompact(parts: Assembly[],
+    labelStart = 0, minSaving = 4): {
+    parts: Assembly[], routines: Assembly, count: number,
 } {
     const routines: Assembly = [];
     let current = parts.map(p => [...p]);
@@ -5923,14 +6251,14 @@ function outlineCompact(parts: Assembly[]): {
                     (sum, line) => sum + outlineSize(line), 0);
                 const saving = (sites.length - 1) * bytes
                     - sites.length * 3 - 1;
-                if (saving >= 4
+                if (saving >= minSaving
                     && (best === null || saving > best.saving)) {
                     best = { seq, bytes, saving, sites };
                 }
             }
         }
         if (best === null) break;
-        const label = `RT_OUTLINE_${round}`;
+        const label = `RT_OUTLINE_${labelStart + round}`;
         routines.push(`${label}:`, ...best.seq, "RTN");
         const byPart = new Map<number, Set<number>>();
         for (const site of best.sites) {
@@ -5950,7 +6278,9 @@ function outlineCompact(parts: Assembly[]): {
             return out;
         });
     }
-    return { parts: current, routines };
+    return { parts: current, routines,
+        count: routines.filter(
+            (line) => /^RT_OUTLINE_\d+:$/.test(line)).length };
 }
 
 // Peephole over the emitted lines, semantics exact:
@@ -5979,6 +6309,73 @@ function peepholeAsm(input: Assembly): Assembly {
             const next2 = lines[i + 2] ?? "";
             const next3 = lines[i + 3] ?? "";
             const next4 = lines[i + 4] ?? "";
+            // Consecutive literal-peek slot inits
+            // (the scroll edge bytes): each zeroes its
+            // slot's high byte with its own LDA #$00.
+            // Coalesce to one zero load after the low
+            // stores. Sound only when no peek can read
+            // a high byte an earlier block zeroed: the
+            // peek address must sit outside the program
+            // area where slots live (display/ROM/stack
+            // addresses qualify), and slots are
+            // distinct. A and flags end as before.
+            {
+                const blocks: { at: string, slot: string }[] = [];
+                let j = i;
+                while (j + 3 < lines.length) {
+                    const load = lines[j].match(
+                        /^LDA \$([0-9A-F]{4})$/);
+                    const store = lines[j + 1].match(
+                        /^STA (slot_\d+)\+1$/);
+                    if (load === null || store === null
+                        || lines[j + 2] !== "LDA #$00"
+                        || lines[j + 3] !== `STA ${store[1]}`) break;
+                    const addr = parseInt(load[1], 16);
+                    if (addr >= origin && addr < heapLimit) break;
+                    if (blocks.some((b) => b.slot === store[1])) break;
+                    blocks.push({ at: lines[j], slot: store[1] });
+                    j += 4;
+                }
+                if (blocks.length >= 2) {
+                    for (const b of blocks) {
+                        out.push(b.at, `STA ${b.slot}+1`);
+                    }
+                    out.push("LDA #$00");
+                    for (const b of blocks) out.push(`STA ${b.slot}`);
+                    i = j - 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            // A already holds the literal a compact
+            // threaded slot store is about to push
+            // (only stores since the load, STA leaves A
+            // and flags alone): store direct instead,
+            // 6 bytes against the threaded 9, and the
+            // threaded helpers may DCE away entirely.
+            {
+                const loadImm = line.match(/^LDA #\$([0-9A-F]{2})$/);
+                let j = i + 1;
+                while (loadImm !== null && j < lines.length
+                    && /^STA \S+$/.test(lines[j])) j++;
+                if (loadImm !== null && j > i + 1
+                    && lines[j] === "SJP RT_PUSHIMM8I"
+                    && lines[j + 1] === `DB $${loadImm[1]}`
+                    && lines[j + 2] === "SJP RT_POPTOI") {
+                    const dw = (lines[j + 3] ?? "").match(
+                        /^DW (slot_\d+)$/);
+                    if (dw !== null) {
+                        out.push(...lines.slice(i, j),
+                            `STA ${dw[1]}+1`,
+                            ...(loadImm[1] === "00"
+                                ? [`STA ${dw[1]}`]
+                                : ["LDA #$00", `STA ${dw[1]}`]));
+                        i = j + 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             // Literal byte -> word slot, speed form.
             const imm = line.match(/^LDA #\$([0-9A-F]{2})$/);
             const slot = next2.match(/^LD YH,#(slot_\d+)>>8$/);
@@ -6017,16 +6414,22 @@ function peepholeAsm(input: Assembly): Assembly {
                 changed = true;
                 continue;
             }
-            // Same immediate loaded again after a
-            // store: STA leaves A and flags alone.
-            if (/^LDA #\$[0-9A-F]{2}$/.test(line)
-                && /^STA \S+$/.test(next)
-                && next2 === line
-                && /^STA \S+$/.test(next3)) {
-                out.push(line, next, next3);
-                i += 3;
-                changed = true;
-                continue;
+            // Same immediate loaded again after stores:
+            // STA leaves A and flags alone, however
+            // many stores intervene (coalesced slot
+            // zeroing ends in a run of them).
+            if (/^LDA #\$[0-9A-F]{2}$/.test(line)) {
+                let j = i + 1;
+                while (j < lines.length
+                    && /^STA \S+$/.test(lines[j])) j++;
+                if (j > i + 1 && lines[j] === line
+                    && /^STA \S+$/.test(lines[j + 1] ?? "")) {
+                    out.push(...lines.slice(i, j),
+                        lines[j + 1]);
+                    i = j + 1;
+                    changed = true;
+                    continue;
+                }
             }
             const psh = line.match(/^PSH ([XYUA])$/);
             if (psh && next === `POP ${psh[1]}`) {
@@ -6070,10 +6473,12 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     }
     functions = peepholeAsm(functions);
     let outlined: Assembly = [];
+    let outlineCount = 0;
     if (compact) {
         const result = outlineCompact([body, functions]);
         [body, functions] = result.parts;
         outlined = peepholeAsm(result.routines);
+        outlineCount = result.count;
     }
     // Library naked asm may call generic runtime
     // routines by their RT_ label (RT_ALLOC, RT_TRAP),
@@ -6093,7 +6498,33 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         }
     }
     // Runtime after functions: usedRuntime is complete now.
-    const runtime = peepholeAsm(runtimeAsm());
+    let runtime = peepholeAsm(runtimeAsm());
+    if (compact) {
+        // Second outlining pass over body, functions
+        // and the runtime itself: the runtime repeats
+        // its own straight-line shapes (scratch moves,
+        // stack push/pop word forms) across routines,
+        // and compact is size-first. Eligible lines
+        // are fallthrough-only with no label, branch
+        // or hardware-stack traffic, so a sequence
+        // inside a runtime routine -- threaded
+        // helpers included, their inline operand is
+        // read through X, which SJP preserves --
+        // behaves identically outlined. The first
+        // pass ran before the runtime existed so a
+        // routine whose last caller outlining removed
+        // still DCEs through the rescan above. The
+        // runtime pass demands a larger saving (16
+        // bytes): a runtime sequence can be hot (the
+        // calls bench paid +2.6% cycles for 12 bytes
+        // at the body threshold), while the measured
+        // runtime wins are 80-120 bytes.
+        const result = outlineCompact(
+            [body, functions, runtime], outlineCount, 16);
+        [body, functions, runtime] = result.parts;
+        outlined = [...outlined,
+            ...peepholeAsm(result.routines)];
+    }
 
     const prints = usedRuntime.has("EMIT")
         || usedRuntime.has("EMIT_OWN")
