@@ -189,6 +189,10 @@ let extraSlots: { label: string, size: number }[] = [];
 let sigLabels = new Map<FunctionSignature, string>();
 let reachable = new Set<FunctionSignature>();
 let usedRuntime = new Set<string>();
+// Routine heads runtimeAsm actually emitted, so the
+// single-site inliner can tell a routine head from
+// an internal RT_ label inside a body.
+let runtimeHeads = new Set<string>();
 let functionStack: { signature: FunctionSignature, endLabel: string }[] = [];
 let origin = SHARP_DEFAULT_ORIGIN;
 let heapLimit = SHARP_DEFAULT_ORIGIN + SHARP_DEFAULT_RAM;
@@ -1149,6 +1153,17 @@ function valueDef(token: Token, name: string): VarDefinitionValue {
 
 // --- literals ------------------------------------------------
 
+// One emitted copy per string literal occurrence:
+// literal storage is mutable (poke through !addr
+// writes it, and the simulator gives each literal
+// its own bytes), so identical or suffix literals
+// must not share a copy.
+function stringLabel(text: string): string {
+    const label = `str_${stringIndex++}`;
+    strings.push({ label, text });
+    return label;
+}
+
 function compileLiteral(token: Token): Assembly {
     checkType(token, token.out);
     switch (token.out) {
@@ -1175,15 +1190,13 @@ function compileLiteral(token: Token): Assembly {
             return lines;
         }
         case "string": {
-            const label = `str_${stringIndex++}`;
-            strings.push({ label, text: token.txt });
-            return [...pushLabel(label), ...pushImm(token.txt.length)];
+            return [...pushLabel(stringLabel(token.txt)),
+                ...pushImm(token.txt.length)];
         }
         default:
             if (Array.isArray(token.out) && token.out[0] === "word") {
-                const label = `str_${stringIndex++}`;
-                strings.push({ label, text: token.txt });
-                return [...pushLabel(label), ...pushImm(token.txt.length)];
+                return [...pushLabel(stringLabel(token.txt)),
+                    ...pushImm(token.txt.length)];
             }
             return refuse(token,
                 `a literal of type ${humanReadableType(token.out)}`);
@@ -4375,8 +4388,7 @@ function compilePrintValue(token: Token, type: ValueType,
         def.elements.forEach((element, i) => {
             if (i > 0) lines.push(...pushImm(32), ...runtimeCall("EMIT"));
             if (mode === 0 || mode === 2) {
-                const label = `str_${stringIndex++}`;
-                strings.push({ label, text: element.name + ":" });
+                const label = stringLabel(element.name + ":");
                 lines.push(...pushLabel(label),
                     ...pushImm(element.name.length + 1),
                     ...runtimeCall("PRINT_STR"));
@@ -5431,12 +5443,19 @@ function runtimeAsm(): Assembly {
         }
     }
     const lines: Assembly = ["; --- runtime (only used routines) ---"];
+    runtimeHeads = new Set();
     for (const name of Object.keys(R)) {
-        if (usedRuntime.has(name)) lines.push(...R[name].lines);
+        if (usedRuntime.has(name)) {
+            runtimeHeads.add(`RT_${name}`);
+            lines.push(...R[name].lines);
+        }
     }
     if (usedRuntime.has("EMIT_OWN")) {
         // Only the opt-in 3x5 library word pays the font
         // table and bit masks; base print is ROM.
+        runtimeHeads.add("RT_FONT");
+        runtimeHeads.add("RT_BITMASK");
+        runtimeHeads.add("RT_ROWMASK");
         lines.push(...dbLines("RT_FONT", fontBytes()));
         lines.push("RT_BITMASK:", "DB 2,4,8,1,2,32,64,128,16,32");
         lines.push("RT_ROWMASK:", "DB 1,2,4,8,16");
@@ -6216,7 +6235,15 @@ function lcdRuntime(
         // Home both cursors: the ROM pixel column and
         // our character count, so printing after a
         // wrap/newline clear starts at cell zero.
+        // Cursor blink off too ($787C): the entry
+        // clear runs before any printing, and a wrap
+        // clear re-asserts it, so BASIC's blinking
+        // cursor cannot redraw over our text after
+        // return. Folding it here (the zero load is
+        // already paid) drops the entry's own
+        // LDA/STA pair: 3 bytes here against 5 there.
         "LDA #$00", "STA RT_CURSOR+1", "STA $7875",
+        "STA $787C",
     ]);
     {
         // ROM CHAR_OUT ($ED4D) with the ROM 5x7 font,
@@ -6958,6 +6985,222 @@ function deThreadCompact(parts: Assembly[]): Assembly[] {
     return current;
 }
 
+// Compact single-site inlining: a runtime routine,
+// outlined routine or function reached from exactly one SJP/JMP site pays
+// the call (3 bytes) plus its RTN for nothing --
+// the body at the site is the same code, 3-4 bytes
+// smaller and faster. This is the general form of
+// the const-op residue (a CMUL/CSHL shared routine
+// for a constant written once made compact larger
+// than speed: prin-num +3, shift +8, measured
+// 2027-01-01), and it applies to every generated
+// routine, PRINT_NUM and POPY included. Iterate:
+// inlining one routine can leave its callee with a
+// single site too.
+//
+// Exactness guards, each measured against the
+// emitted shape: no fallthrough entry (the previous
+// line is a label alias or a body that does not end
+// in RTN/JMP/HLT) and no fallthrough exit; no other
+// reference to the routine label or to a label
+// inside it; no branch out of the body (its range
+// would move); no inline operand after the site
+// (threaded helpers and RT_TRAP read the return
+// address, which inlining removes); no POP/PSH X,
+// LDX S or LDS in the body (return-address and
+// hardware-stack traffic, RT_STACK_GUARD included);
+// no data DB/DS except an inline operand right
+// after VEJ/SJP. An internal RTN at an SJP site
+// becomes a BRA to the continuation (expandBranches
+// widens it if the body is long); at a JMP tail
+// site RTNs stay RTNs. Only a strict byte win
+// inlines. The entry's own SJP RT_LCD_CLEAR is not
+// in these parts, so the caller counts it in
+// extraSites.
+function inlineSingleSiteCompact(
+    parts: Assembly[], extraSites: Map<string, number>,
+): Assembly[] {
+    const labelRe = /^[A-Za-z_][A-Za-z0-9_]*:$/;
+    // Candidate heads per part: user/library
+    // functions, outlined routines, runtime routines.
+    const headOf = (pi: number, line: string): string | null => {
+        if (pi === 1) {
+            return line.match(/^(fn_\d+):/)?.[1] ?? null;
+        }
+        if (pi === 2) {
+            return line.match(/^(RT_OUTLINE_\d+):$/)?.[1] ?? null;
+        }
+        const m = line.match(/^(RT_[A-Z0-9_]+):$/);
+        return m !== null && runtimeHeads.has(m[1]) ? m[1] : null;
+    };
+    let current = parts.map(p => [...p]);
+    for (let round = 0; round < 256; round++) {
+        let done = false;
+        for (const candPart of [3, 1, 2]) {
+            const partLines = current[candPart];
+            for (let at = 0; at < partLines.length && !done; at++) {
+                const label = headOf(candPart, partLines[at]);
+                if (label === null || label === "RT_STACK_GUARD") {
+                    continue;
+                }
+                let end = at + 1;
+                while (end < partLines.length
+                    && headOf(candPart, partLines[end]) === null) {
+                    end++;
+                }
+                const body = partLines.slice(at + 1, end);
+                if (body.length === 0) continue;
+                const last = body[body.length - 1];
+                if (last !== "RTN" && last !== "HLT"
+                    && !last.startsWith("JMP ")) continue;
+                // Fallthrough/alias entry? The first
+                // routine after the body is protected by
+                // the entry's SIE/RTN between them.
+                let prev: string | undefined;
+                let prevIsBody = false;
+                if (at > 0) prev = partLines[at - 1];
+                else {
+                    for (let pi = candPart - 1; pi >= 0; pi--) {
+                        if (current[pi].length > 0) {
+                            prev = current[pi][current[pi].length - 1];
+                            prevIsBody = pi === 0;
+                            break;
+                        }
+                    }
+                }
+                if (prev !== undefined && !prevIsBody
+                    && (labelRe.test(prev)
+                        || (prev !== "RTN" && prev !== "HLT"
+                            && !prev.startsWith("JMP ")))) {
+                    continue;
+                }
+                // Sites and stray references. A recursive
+                // function's self-call is a second site,
+                // so recursion never inlines.
+                const sites: { part: number, at: number,
+                    jmp: boolean }[] = [];
+                let stray = false;
+                const innerLabels = body
+                    .filter(l => labelRe.test(l))
+                    .map(l => l.slice(0, -1));
+                current.forEach((part, pi) => {
+                    part.forEach((line, li) => {
+                        if (pi === candPart && li >= at && li < end) {
+                            return;
+                        }
+                        const siteMatch = line.match(
+                            new RegExp(
+                                `^(SJP|JMP) ${label}(?: ;.*)?$`));
+                        if (siteMatch !== null) {
+                            sites.push({ part: pi, at: li,
+                                jmp: siteMatch[1] === "JMP" });
+                            return;
+                        }
+                        const code = line.split(";")[0];
+                        if (new RegExp(`\\b${label}\\b`).test(code)) {
+                            stray = true;
+                        }
+                        for (const inner of innerLabels) {
+                            if (new RegExp(`\\b${inner}\\b`)
+                                .test(code)) stray = true;
+                        }
+                    });
+                });
+                if (stray || sites.length !== 1
+                    || (extraSites.get(label) ?? 0) !== 0) continue;
+                const site = sites[0];
+                const after = current[site.part][site.at + 1] ?? "";
+                if (/^(DB|DW) /.test(after)) continue;
+                // Body guards.
+                let bad = false;
+                body.forEach((line, li) => {
+                    // A self-call inside the span is a
+                    // second site the scan above cannot
+                    // see: recursion never inlines.
+                    if (new RegExp(
+                        `^(?:SJP|JMP) ${label}(?: ;.*)?$`)
+                        .test(line)) bad = true;
+                    if (/^(POP|PSH) X$/.test(line)
+                        || line === "LDX S" || line === "LDS X"
+                        || line.startsWith("LDS ")) bad = true;
+                    if (/^(DB|DW|DS) /.test(line)
+                        && !/^(VEJ|SJP) /.test(body[li - 1] ?? "")) {
+                        bad = true;
+                    }
+                    const branch = line.match(
+                        /^(?:BZ|BNZ|BC|BNC|BH|BNH|BV|BNV|BRA) (\S+)$/);
+                    if (branch !== null
+                        && !innerLabels.includes(branch[1])) {
+                        bad = true;
+                    }
+                    // A JMP out of the body is a tail
+                    // call: inlinable only in tail
+                    // position (nothing but RTN/labels
+                    // after it), where the transform
+                    // below turns it into a plain call.
+                    // Anywhere else its target's RTN
+                    // would land on the wrong
+                    // continuation.
+                    const jmpOut = line.match(/^JMP (\S+)$/);
+                    if (jmpOut !== null
+                        && !innerLabels.includes(jmpOut[1])
+                        && !body.slice(li + 1).every(
+                            rest => rest === "RTN"
+                                || labelRe.test(rest))) {
+                        bad = true;
+                    }
+                });
+                if (bad) continue;
+                const internalRtn = body.slice(0, -1)
+                    .filter(l => l === "RTN").length;
+                const saving = site.jmp ? 3
+                    : 3 + (last === "RTN" ? 1 : 0) - internalRtn;
+                if (saving <= 0) continue;
+                const endLabel = `inline_end_${round}`;
+                // A tail-position JMP (final, or before
+                // the closing RTN) is the routine's
+                // tail call:
+                // at an SJP site it becomes a plain call,
+                // so the target's RTN lands on the
+                // continuation instead of past it.
+                const inlined = site.jmp ? body
+                    : body.map((line, li) =>
+                        line === "RTN" && li < body.length - 1
+                            ? `BRA ${endLabel}`
+                            : line.startsWith("JMP ")
+                                && !innerLabels.includes(
+                                    line.slice(4))
+                                && body.slice(li + 1).every(
+                                    rest => rest === "RTN"
+                                        || labelRe.test(rest))
+                                ? `SJP ${line.slice(4)}` : line)
+                        .filter((line, li) =>
+                            !(li === body.length - 1
+                                && line === "RTN"));
+                if (!site.jmp && internalRtn > 0) {
+                    inlined.push(`${endLabel}:`);
+                }
+                current = current.map((part, pi) => {
+                    const out: Assembly = [];
+                    part.forEach((line, li) => {
+                        if (pi === site.part && li === site.at) {
+                            out.push(...inlined);
+                        } else if (pi === candPart
+                            && li >= at && li < end) {
+                            // body leaves its part
+                        } else out.push(line);
+                    });
+                    return out;
+                });
+                done = true;
+            }
+            if (done) break;
+        }
+        if (!done) break;
+    }
+    return current;
+}
+
 export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     labelIndex = 0;
     stringIndex = 0;
@@ -7037,6 +7280,22 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
                 ];
             }
         }
+        // Inline single-site runtime routines (see
+        // inlineSingleSiteCompact), then outline: a
+        // sequence the inlining repeats can still be
+        // shared by the outlining pass below. The
+        // entry's SJP RT_LCD_CLEAR is generated after
+        // this pipeline, so count it as a site.
+        const entrySites = new Map<string, number>();
+        if (["EMIT", "EMIT_OWN", "PRINT_NUM",
+            "PRINT_STR", "PRINT_CORE"]
+            .some(n => usedRuntime.has(n))) {
+            entrySites.set("RT_LCD_CLEAR", 1);
+        }
+        [body, functions, outlined, runtime] =
+            inlineSingleSiteCompact(
+                [body, functions, outlined, runtime],
+                entrySites).map(part => peepholeAsm(part));
         // Second outlining pass over body, functions
         // and the runtime itself: the runtime repeats
         // its own straight-line shapes (scratch moves,
@@ -7061,6 +7320,13 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         [body, functions, runtime] = result.parts;
         outlined = [...outlined,
             ...peepholeAsm(result.routines)];
+        // Outlining can leave a runtime routine with
+        // one site (its other site rode an outline):
+        // inline those too.
+        [body, functions, outlined, runtime] =
+            inlineSingleSiteCompact(
+                [body, functions, outlined, runtime],
+                entrySites).map(part => peepholeAsm(part));
     }
 
     // A resident second cursor saves U only because
@@ -7149,14 +7415,9 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         ] : []),
         ...(usesCursor && !prints
             ? ["LDA #$00", "STA RT_CURSOR+1"] : []),
-        ...(prints ? [
-            // ROM display state: cursor blink off, so
-            // BASIC's blinking cursor cannot redraw over
-            // our text after return. KATAFLAGS needs no
-            // init: EMIT clamps codes to < $80,
-            // and LCD_CLEAR homes CURSOR_PTR.
-            "LDA #$00", "STA $787C",
-        ] : []),
+        // KATAFLAGS needs no init: EMIT clamps codes
+        // to < $80, and LCD_CLEAR homes CURSOR_PTR
+        // and switches the cursor blink off.
         ...(prints ? ["SJP RT_LCD_CLEAR"] : []),
         ...body,
         "SIE",
@@ -7181,8 +7442,15 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         lines.push("RT_TRUE:", 'DB "TRUE"', "RT_FALSE:", 'DB "FALSE"');
     }
     lines.push("; --- slots and scratch (counted in the budget) ---");
+    // Slot DCE, like extra slots and scratch below:
+    // a variable the emitted code never references
+    // (a resident counter, a dead store the peephole
+    // dropped) pays no DS bytes.
+    const codeForSlots = lines.join("\n");
     for (const [label, size] of slotSizes) {
-        lines.push(`${label}: DS ${size}`);
+        if (new RegExp(`\\b${label}\\b`).test(codeForSlots)) {
+            lines.push(`${label}: DS ${size}`);
+        }
     }
     // Extra-slot DCE: a cursor cell a resident loop
     // initialises straight into its register is

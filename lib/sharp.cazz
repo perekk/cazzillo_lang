@@ -153,7 +153,9 @@ def ANN_RUN 64
 ; revision is always declared on this target. The
 ; data stack pointer U is preserved around every ROM
 ; call, and interrupts are disabled again after the
-; wait, which returns with them enabled.
+; wait, which returns with them enabled. PSH/POP U
+; leave A alone, so a result byte in A rides across
+; the restore instead of staging through XL/YL.
 
 ; Wait for a key, decoded by the ROM: letters, digits,
 ; ENTER is 13, SPACE is 32, SHIFT/SML give lowercase,
@@ -166,10 +168,8 @@ def ANN_RUN 64
     "PSH U"
     "SJP $E243"
     "RIE"
-    "STA XL"
     "POP U"
     "DEC U"
-    "LDA XL"
     "STA (U)"
     "DEC U"
     "LDA #$00"
@@ -184,10 +184,8 @@ def ANN_RUN 64
   asm Byte [
     "PSH U"
     "SJP $E42C"
-    "STA XL"
     "POP U"
     "DEC U"
-    "LDA XL"
     "STA (U)"
     "DEC U"
     "LDA #$00"
@@ -209,10 +207,14 @@ def ANN_RUN 64
 ; Tone with pitch and duration through ROM BEEP
 ; ($E66F): period is 164+22*pitch cycles, duration
 ; is periods of that tone. ON/BREAK interrupts.
+; Stack top is the periods word, high byte at U.
+; The ROM count is periods+256 (XH=1, XL=0 is zero
+; periods; emulator-probed 2027-01-01), so the high
+; byte increments on the way into XH.
 'beep_tone :[ naked 'pitch Byte 'periods Number
   asm [
-    "INC U"
     "LDA (U)"
+    "INA"
     "STA XH"
     "INC U"
     "LDA (U)"
@@ -221,9 +223,7 @@ def ANN_RUN 64
     "INC U"
     "LDA (U)"
     "INC U"
-    "STA YL"
     "PSH U"
-    "LDA YL"
     "STA UL"
     "SJP $E66F"
     "POP U"
@@ -235,22 +235,18 @@ def ANN_RUN 64
 ; ($E88C, U+1 periods). ON/BREAK interrupts the wait.
 'wait_ticks :[ naked 'n Number
   asm [
-    "INC U"
-    "LDA (U)"
-    "STA YH"
-    "INC U"
-    "LDA (U)"
-    "STA YL"
-    "INC U"
     "PSH U"
-    "LDA YH"
+    "LDX U"
+    "LDA (X)+"
     "STA UH"
-    "LDA YL"
+    "LDA (X)"
     "DEA"
     "STA UL"
     "SJP $E88C"
     "RIE"
     "POP U"
+    "INC U"
+    "INC U"
     "RTN"
   ]
   sim '[ ] ]

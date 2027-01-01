@@ -39,8 +39,12 @@ async function compileSharp(source: string, compact: boolean) {
     const src = `include "lib/std.cazz"\n's "ab"\n't "cd"\nprin s . t\n`;
     const c = await compileSharp(src, true);
     const s = await compileSharp(src, false);
+    // Slice 3 inlines the single-site bump routine
+    // at its call site, so no RT_ALLOC_BUMP label
+    // remains; the bump core's heap store is the
+    // shape that stays.
     check("strjoin compact bump, no DELU",
-        c.asm.includes("SJP RT_ALLOC_BUMP")
+        c.asm.includes("STA RT_HEAP")
         && !c.asm.includes("$D3C4")
         && !/^RT_ALLOC:/m.test(c.asm));
     check("strjoin compact SYSMSG_3 copy",

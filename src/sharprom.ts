@@ -208,11 +208,11 @@ export const SHARP_ROM_REVISIONS: Record<string, SharpRomRevision> = {
             },
             BEEP: {
                 address: 0xe66f,
-                expects: "X=periods, UL=pitch (tone period 164+22*pitch cycles)",
+                expects: "X=periods+256 (XH=1, XL=0 is zero periods), UL=pitch (tone period about 164+22*pitch cycles)",
                 destroys: "A, U; ON/BREAK interrupts",
                 workArea: "buzzer via LH5811 OPC",
                 needs: "preserve U around the call",
-                source: "Calc-U-SDK A03 disassembly; emulator probe (2026-12-26)",
+                source: "Calc-U-SDK A03 disassembly; emulator probe (2026-12-26), count encoding re-probed 2027-01-01: XH/XL grid, 381 cycles per period at UL=10",
             },
             TIME_DELAY: {
                 address: 0xe88c,

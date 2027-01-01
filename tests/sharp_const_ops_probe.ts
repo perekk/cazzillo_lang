@@ -284,8 +284,12 @@ prin x
 'x 4660
 prin x * 21845 + x / 10
 `, compact);
+        // Slice 3 inlines each single-site generic
+        // routine at its site: the bodies stay, the
+        // head labels leave.
         check("past-threshold compact keeps generic routines",
-            /RT_MUL16/.test(dense.asm) && /RT_DIVMOD/.test(dense.asm));
+            /RT_MUL16_loop:/.test(dense.asm)
+            && /RT_DIV_loop:/.test(dense.asm));
     }
 }
 
