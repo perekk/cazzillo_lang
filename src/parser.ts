@@ -4563,9 +4563,33 @@ function buildExpansionScopeTemplate(
     // Materialise the midpoint scope first -- recursively,
     // so checkpoints land at dyadic depths and sibling
     // branches reuse the deepest shared one -- then append
-    // only the second half here. The extra clones are
-    // cheaper than re-grouping definitions per branch.
-    if (completeCode.length - ancestorDepth > 48) {
+    // only the second half here. The checkpoint node is
+    // the exact scope-prefix identity, so reuse needs no
+    // invalidation key: a branch that diverges before the
+    // midpoint simply never reaches this template, and one
+    // that shares the prefix shares the grouped definitions
+    // exactly as an ancestor template already shares them.
+    //
+    // The threshold is measured, not guessed (x11 probe,
+    // --no-caxx, 858 macro expansions): at 48 the compile
+    // built 405 templates and grouped 5770 appended
+    // definitions for 1179 distinct ones, a factor of
+    // 4.89 groupings per definition, because most batches
+    // were 25-36 long and never checkpointed. At 16 it
+    // builds 430 templates and groups 2643, factor 2.24,
+    // with identical asm; interleaved A/B medians under
+    // host contention were 12758 ms against 10986 ms.
+    // Lower still (12, factor 1.90) the per-template
+    // overhead -- clone plan and union spec copies, both
+    // proportional to ancestor size -- eats the grouping
+    // saved, and grouping a definition once at a
+    // checkpoint instead of once per branch also stops
+    // consuming the nested-expansion counter per branch,
+    // which shifts hygiene rename ids in asm comments on
+    // some programs (executable code unchanged; the same
+    // already held for batches over the old threshold).
+    // 16 is the measured plateau, not a semantic constant.
+    if (completeCode.length - ancestorDepth > 16) {
         const midDepth = ancestorDepth
             + ((completeCode.length - ancestorDepth) >> 1);
         let midNode = node;
