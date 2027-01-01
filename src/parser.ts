@@ -454,7 +454,51 @@ function endProgressStage(file: string) {
     finishProgressFile(file);
 }
 
+// Identification is a pure function of the vocabulary
+// and the token text, and the vocabulary is a static
+// table built once per compile and never mutated, so
+// the answer is cached per vocabulary by text. The
+// uncached form allocated Object.entries(vocabulary)
+// and scanned its 89 entries, then ran five regexes,
+// for every token the tokenizer produced -- macro
+// expansion re-tokenizes its output pieces, so the x11
+// compile identified the same few thousand texts
+// hundreds of thousands of times (identifyToken 4.7%
+// self in the quiet profile, plus its share of GC).
+// The cached result is copied out: a literalType array
+// becomes the token's internalValueType and must not
+// be shared between tokens.
+const identifyTokenCaches = new WeakMap<
+    Vocabulary,
+    Map<string, { type: TokenType, literalType: ValueType | undefined }>
+>();
+
 function identifyToken(vocabulary: Vocabulary, txt: string): { type: TokenType, literalType: ValueType | undefined } | undefined {
+    let cache = identifyTokenCaches.get(vocabulary);
+    if (cache === undefined) {
+        cache = new Map();
+        identifyTokenCaches.set(vocabulary, cache);
+    }
+    const cached = cache.get(txt);
+    if (cached !== undefined) {
+        return {
+            type: cached.type,
+            literalType: cached.literalType instanceof Array
+                ? [...cached.literalType] as ValueType
+                : cached.literalType,
+        };
+    }
+    const identified = identifyTokenUncached(vocabulary, txt);
+    if (identified !== undefined) cache.set(txt, identified);
+    return identified === undefined ? undefined : {
+        type: identified.type,
+        literalType: identified.literalType instanceof Array
+            ? [...identified.literalType] as ValueType
+            : identified.literalType,
+    };
+}
+
+function identifyTokenUncached(vocabulary: Vocabulary, txt: string): { type: TokenType, literalType: ValueType | undefined } | undefined {
     for (const [tokenType, instr] of Object.entries(vocabulary)) {
         if (txt === instr.txt) return { type: tokenType as TokenType, literalType: undefined };
     }
@@ -11413,6 +11457,43 @@ function multiPostfixClaimsAcrossCut(
     return false;
 }
 
+// Pure grouping predicates and the contextual-marker
+// rewrite, at module level: groupByExpectedArityOutZero
+// runs tens of thousands of times per compile and
+// allocated these closures on every call.
+const isWordAnyType = (t: ValueType) =>
+    t instanceof Array && t[0] === "word" && t[1] === "any";
+const isArrayWordAnyType = (t: ValueType) =>
+    t instanceof Array && t[0] === "array" && t[1] instanceof Array
+    && t[1][0] === "word" && t[1][1] === "any";
+const isArraySyntaxAnyType = (t: ValueType) =>
+    t instanceof Array && t[0] === "array" && t[1] instanceof Array
+    && t[1][0] === "syntax" && t[1][1] === "any";
+const isCaptureType = (t: ValueType) =>
+    containsSyntaxType(t)
+    || (t instanceof Array && (t[0] === "word"
+        || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")));
+
+const convertMarker = (token: Token) => {
+    token.type = "literal";
+    token.sourceTxt = `'${token.txt}'`;
+    token.internalValueType = ["word", "any"];
+    token.out = ["word", "any"];
+    token.ins = [];
+    token.expectedArity = 0;
+    token.expectedArityOut = 1;
+    token.position = "prefix";
+    token.priority = 1000;
+    token.childs = [];
+    token.syntaxMarker = true;
+};
+const isBlockElement = (token: Token | undefined) =>
+    token !== undefined
+    && (token.type === "block" || token.type === "syntax_block"
+        || token.type === "word_block" || token.type === "ref_block"
+        || token.type === "record" || token.type === "array_block"
+        || token.type === "group");
+
 function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean, syntaxElements = false, elementSequence = false) {
     let childLeft = 0;
     let lastPointer = 0;
@@ -11427,9 +11508,24 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     // snapshot semantics are kept: definitions added to
     // currentDefinitions later are not in the array
     // already handed down, exactly as with the copy.
-    const scopeDefinitions = (): AST => currentDefinitions.length === 0
-        ? definitions
-        : definitions.concat(currentDefinitions);
+    // The concat is cached by currentDefinitions length:
+    // it only ever grows by push in this sequence, and
+    // nothing mutates a definitions array in place, so
+    // every hand-down at the same length is the same
+    // snapshot the fresh concat would have made. The
+    // uncached form copied the whole scope prefix at
+    // every nested block and macro call once the first
+    // definition landed in the sequence.
+    let scopeCache: AST | undefined = undefined;
+    let scopeCacheLength = -1;
+    const scopeDefinitions = (): AST => {
+        if (currentDefinitions.length === 0) return definitions;
+        if (scopeCacheLength !== currentDefinitions.length) {
+            scopeCache = definitions.concat(currentDefinitions);
+            scopeCacheLength = currentDefinitions.length;
+        }
+        return scopeCache!;
+    };
 
     // Macro-call coercion context (2026-12-25, Perekk): a
     // stack of parameter slots still to fill in this
@@ -11452,18 +11548,6 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     type MacroSlot = { macro: string, ordinal: number, types: ValueType[] } | undefined;
     let slots: MacroSlot[] = [];
     let lastFilledSlot: MacroSlot = undefined;
-    const isWordAnyType = (t: ValueType) =>
-        t instanceof Array && t[0] === "word" && t[1] === "any";
-    const isArrayWordAnyType = (t: ValueType) =>
-        t instanceof Array && t[0] === "array" && t[1] instanceof Array
-        && t[1][0] === "word" && t[1][1] === "any";
-    const isArraySyntaxAnyType = (t: ValueType) =>
-        t instanceof Array && t[0] === "array" && t[1] instanceof Array
-        && t[1][0] === "syntax" && t[1][1] === "any";
-    const isCaptureType = (t: ValueType) =>
-        containsSyntaxType(t)
-        || (t instanceof Array && (t[0] === "word"
-            || (t[0] === "array" && t[1] instanceof Array && t[1][0] === "word")));
 
     // Contextual markers: in the element sequence of an
     // array Syntax capture, an undefined word occupying a
@@ -11491,25 +11575,6 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
     // and the marker is then written 'else' explicitly.
     // The bracketed form [else] is the same marker as
     // the single child of a block element.
-    const convertMarker = (token: Token) => {
-        token.type = "literal";
-        token.sourceTxt = `'${token.txt}'`;
-        token.internalValueType = ["word", "any"];
-        token.out = ["word", "any"];
-        token.ins = [];
-        token.expectedArity = 0;
-        token.expectedArityOut = 1;
-        token.position = "prefix";
-        token.priority = 1000;
-        token.childs = [];
-        token.syntaxMarker = true;
-    };
-    const isBlockElement = (token: Token | undefined) =>
-        token !== undefined
-        && (token.type === "block" || token.type === "syntax_block"
-            || token.type === "word_block" || token.type === "ref_block"
-            || token.type === "record" || token.type === "array_block"
-            || token.type === "group");
 
     // Postfix macro operands precede the macro, so their
     // parameter slots cannot be pushed when the macro token
@@ -13655,6 +13720,14 @@ type ReferenceHooks = {
     simVisited?: Set<VarDefinitionSpec>,
     // A block-like token's context, for reference resetting.
     context?: (context: Context) => void,
+    // Enter/exit fire for every token the walk recurses
+    // into. A childless token that is not a definition
+    // statement (lit_word/struct), a record, a block-like
+    // context owner or a sim body is not recursed into:
+    // its reference, if any, was counted by its parent,
+    // and it has no subtree to walk. Enter/exit
+    // implementations therefore act only on those
+    // shapes, as both callers that pass them do.
     enter?: (token: Token, parent: Token | undefined) => void,
     exit?: (token: Token) => void,
     // A !syntax template child, before its names are
@@ -13752,8 +13825,9 @@ function countReferencesInner(
             ? 2 : token.type === "foreach_field" ? 3 : -1;
         const parentIsAsm = token.type === "asm";
         const parentIsStruct = token.type === "struct";
-        for (let i = 0; i < token.childs.length; i++) {
-            const child = token.childs[i];
+        const childs = token.childs;
+        for (let i = 0; i < childs.length; i++) {
+            const child = childs[i];
             const childType = child.type;
             // A bare word captured by a macro Word parameter
             // is quoted data, exactly like the contents of a
@@ -13765,8 +13839,10 @@ function countReferencesInner(
             // where its locals have no slots). The name and
             // type stay in scope through the definition
             // registry; only the initializer execution goes.
-            const captureType = captureIns?.[i];
-            const isWordCapture = captureType instanceof Array
+            const captureType = captureIns !== undefined
+                ? captureIns[i] : undefined;
+            const isWordCapture = captureType !== undefined
+                && captureType instanceof Array
                 && (captureType[0] === "word"
                     || (captureType[0] === "syntax"
                         && captureType[1] instanceof Array
@@ -13829,7 +13905,28 @@ function countReferencesInner(
             } else if (childType === "syntax_block") {
                 scanSyntaxInterpolations(child, hooks);
             } else if (childType !== "word_block") {
-                countReferencesInner(child, token, hooks, reference, resolve, enter, exitHook, contextHook, castSyntaxHook);
+                // A childless token with no subtree to walk
+                // is not recursed into (see the enter/exit
+                // contract on ReferenceHooks): the walk
+                // visits 1.73M tokens over the DCE plans of
+                // the x11 compile and most are leaves whose
+                // reference the parent loop just counted.
+                // Definition statements, records, block-like
+                // context owners and sim bodies still enter,
+                // childless or not.
+                if (child.childs.length !== 0 || child.simBody
+                    || (childType !== "word"
+                        && childType !== "literal"
+                        && childType !== "set_word"
+                        && (childType === "lit_word"
+                            || childType === "struct"
+                            || childType === "record"
+                            || childType === "block"
+                            || childType === "ref_block"
+                            || childType === "prog"
+                            || childType === "array_block"))) {
+                    countReferencesInner(child, token, hooks, reference, resolve, enter, exitHook, contextHook, castSyntaxHook);
+                }
             }
         }
     } finally {
