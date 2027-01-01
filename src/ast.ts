@@ -1408,24 +1408,37 @@ export type ExpansionScopeNode = {
 // buildExpansionScopeTemplate.
 export type ExpansionClonePlan = {
     tokens: Token[],
-    childIndices: number[][],
-    tokenContextIndex: number[],
     contexts: Context[],
     // Integer occurrence id of each template context:
     // ancestor context -> index into contexts, so a
     // descendant occurrence context is contexts[id] in
     // the clone's parallel array.
     contextIds: Map<Context, number>,
-    contextParentIndex: number[],
-    contextElementIndex: number[],
-    // Token indices whose child list the clone must
-    // materialise (non-empty childs, or an empty
-    // container that definitions splice into) and whose
-    // loc the clone restamps (expansion level blocks):
-    // the clone loops over these instead of rescanning
-    // every token for the rare cases (macro step 4).
-    childListIndices: number[],
-    levelBlockIndices: number[],
+    contextParentIndex: Int32Array,
+    // The block token owning each context, if any: a
+    // materialised occurrence context points at the
+    // container shell when its element is one, and at
+    // the shared element token otherwise.
+    contextElements: Array<Token | undefined>,
+    // The only tokens a clone materialises a shell for:
+    // the root (first entry) and the expansion level
+    // containers, in DFS order, with the child indices
+    // their fresh child list is built from and the
+    // occurrence context each shell carries. Every
+    // other token is shared with the ancestor template,
+    // so the plan stores no per-token child list,
+    // context index or cold-field mask for it: on the
+    // x11 compile the per-token form retained 512k
+    // child-index arrays and probed thirty cold fields
+    // on each of 876k plan tokens, to materialise 831
+    // shells over 393 clones. A materialised shell
+    // copies its cold fields live, as cloneTokenTree
+    // does.
+    containers: Array<{
+        index: number,
+        contextIndex: number,
+        childIndices: number[],
+    }>,
     // Function spec entries of the template contexts
     // (macro step 5): the clone shares each spec shell
     // (cowFunctionSpec copies on first mutation) except
@@ -1442,21 +1455,6 @@ export type ExpansionClonePlan = {
     // Token indices carrying a union functionSignature
     // the clone must remap to the copied signature.
     unionSignatureTokenIndices: number[],
-    // Cold token fields actually defined on each template
-    // token, as a bit mask over COLD_TOKEN_FIELDS: the
-    // clone copies only those instead of probing all
-    // thirty-one cold fields on every shell (1.75M
-    // shells on the x11 compile, cold state defined on
-    // a small minority). Presence is part of the
-    // template shape the plan already snapshots (child
-    // lists, contexts, spec entries); values are still
-    // read live from the template token at clone time.
-    // A field-name list with dynamic assignment was
-    // measured worse: cloned[field] proliferates token
-    // shapes and poisons the inline caches, so the
-    // clone assigns explicitly per set bit.
-    // Bit i set when COLD_TOKEN_FIELDS[i] is defined.
-    coldMasks: Uint32Array,
 };
 
 // Which child lists an expansion run can mutate is fixed by

@@ -3542,7 +3542,6 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
 // array_block) always get a fresh array at clone time:
 // definitions are spliced into them.
 const EMPTY_CHILDS: Token[] = [];
-const EMPTY_INDICES: number[] = [];
 
 function isContainerToken(token: Token): boolean {
     return token.type === "prog" || token.type === "block"
@@ -3582,22 +3581,6 @@ function isContainerToken(token: Token): boolean {
 // ancestor and descendant templates stays blocked by the
 // mutable context/childs/link fields -- that is the
 // linked-occurrence step, not this one.
-// The cold fields cloneTokenShell copies only when
-// defined. One list, so the clone plan can precompute
-// a presence mask per template token and the template
-// clone loop probes none of them.
-const COLD_TOKEN_FIELDS = [
-    "internalValueType", "originalOutType", "parameterReversed",
-    "functionSignature", "foreachInfo", "foreachFieldInfo",
-    "zpRangeHi", "zpRangeLo", "expansionLevelBlock", "nakedBody",
-    "structName", "asmIns", "asmOut", "simBody", "preGrouped",
-    "deadInit", "deadStore", "tailCall", "syntaxElements",
-    "syntaxSingle", "syntaxMarker", "bareWordType", "syntaxBinder",
-    "syntaxBinderReference", "syntaxDeferredCapture", "syntaxSplice",
-    "flatSplice", "deferredMacro", "syntaxExpansion", "groupDeferred",
-    "captureFold",
-] as const;
-
 function cloneTokenShellCore(token: Token): Token {
     const cloned: Token = {
         type: token.type,
@@ -3653,43 +3636,6 @@ function cloneTokenShell(token: Token): Token {
     if (token.groupDeferred !== undefined) cloned.groupDeferred = token.groupDeferred;
     if (token.captureFold !== undefined) cloned.captureFold = token.captureFold;
     return cloned;
-}
-
-// Copy the cold fields a clone plan mask says are
-// defined, assigning explicitly per field (see
-// coldMasks in ast.ts for why not dynamic assignment).
-function copyColdFields(source: Token, cloned: Token, mask: number) {
-    if (mask & 1) cloned.internalValueType = source.internalValueType;
-    if (mask & 2) cloned.originalOutType = source.originalOutType;
-    if (mask & 4) cloned.parameterReversed = source.parameterReversed;
-    if (mask & 8) cloned.functionSignature = source.functionSignature;
-    if (mask & 16) cloned.foreachInfo = source.foreachInfo;
-    if (mask & 32) cloned.foreachFieldInfo = source.foreachFieldInfo;
-    if (mask & 64) cloned.zpRangeHi = source.zpRangeHi;
-    if (mask & 128) cloned.zpRangeLo = source.zpRangeLo;
-    if (mask & 256) cloned.expansionLevelBlock = source.expansionLevelBlock;
-    if (mask & 512) cloned.nakedBody = source.nakedBody;
-    if (mask & 1024) cloned.structName = source.structName;
-    if (mask & 2048) cloned.asmIns = source.asmIns;
-    if (mask & 4096) cloned.asmOut = source.asmOut;
-    if (mask & 8192) cloned.simBody = source.simBody;
-    if (mask & 16384) cloned.preGrouped = source.preGrouped;
-    if (mask & 32768) cloned.deadInit = source.deadInit;
-    if (mask & 65536) cloned.deadStore = source.deadStore;
-    if (mask & 131072) cloned.tailCall = source.tailCall;
-    if (mask & 262144) cloned.syntaxElements = source.syntaxElements;
-    if (mask & 524288) cloned.syntaxSingle = source.syntaxSingle;
-    if (mask & 1048576) cloned.syntaxMarker = source.syntaxMarker;
-    if (mask & 2097152) cloned.bareWordType = source.bareWordType;
-    if (mask & 4194304) cloned.syntaxBinder = source.syntaxBinder;
-    if (mask & 8388608) cloned.syntaxBinderReference = source.syntaxBinderReference;
-    if (mask & 16777216) cloned.syntaxDeferredCapture = source.syntaxDeferredCapture;
-    if (mask & 33554432) cloned.syntaxSplice = source.syntaxSplice;
-    if (mask & 67108864) cloned.flatSplice = source.flatSplice;
-    if (mask & 134217728) cloned.deferredMacro = source.deferredMacro;
-    if (mask & 268435456) cloned.syntaxExpansion = source.syntaxExpansion;
-    if (mask & 536870912) cloned.groupDeferred = source.groupDeferred;
-    if (mask & 1073741824) cloned.captureFold = source.captureFold;
 }
 
 // Deep clone of a token tree for macro expansion input: loc,
@@ -4007,11 +3953,10 @@ function registerDefinitionAliasPlaceholders(astProgram: Token) {
 
 function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     const tokens: Token[] = [];
-    const childIndices: number[][] = [];
-    const tokenContextIndex: number[] = [];
     const contexts: Context[] = [];
     const contextIndex = new Map<Context, number>();
-    const tokenIndex = new Map<Token, number>();
+    const containers: ExpansionClonePlan["containers"] = [];
+    const unionSignatureTokenIndices: number[] = [];
     const indexContext = (context: Context | undefined): number => {
         if (context === undefined) return -1;
         let index = contextIndex.get(context);
@@ -4022,18 +3967,40 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
         }
         return index;
     };
+    // Sibling tokens usually share one context: only a
+    // context change probes the index map. The contexts
+    // list keeps its first-encounter DFS order.
+    let lastContext: Context | undefined;
     const walk = (token: Token): number => {
         const index = tokens.length;
         tokens.push(token);
-        tokenIndex.set(token, index);
-        childIndices.push(EMPTY_INDICES);
-        tokenContextIndex.push(indexContext(token.context));
-        if (token.childs.length > 0) {
-            const indices = new Array<number>(token.childs.length);
-            for (let i = 0; i < token.childs.length; i++) {
-                indices[i] = walk(token.childs[i]);
-            }
-            childIndices[index] = indices;
+        if (token.context !== lastContext) {
+            lastContext = token.context;
+            indexContext(token.context);
+        }
+        const signature = token.functionSignature;
+        if (signature !== undefined
+            && (signature.insSets !== undefined
+                || signature.instantiatedFrom !== undefined)) {
+            unionSignatureTokenIndices.push(index);
+        }
+        // Only the root and the level containers get a
+        // shell at clone time, so only they record their
+        // child indices and context index; the placeholder
+        // is pushed before the children walk so containers
+        // stay in DFS order.
+        let container: ExpansionClonePlan["containers"][number] | undefined;
+        if (index === 0 || token.expansionLevelBlock) {
+            container = {
+                index,
+                contextIndex: indexContext(token.context),
+                childIndices: [],
+            };
+            containers.push(container);
+        }
+        for (const child of token.childs) {
+            const childIndex = walk(child);
+            container?.childIndices.push(childIndex);
         }
         return index;
     };
@@ -4042,28 +4009,11 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     for (let i = 0; i < contexts.length; i++) {
         indexContext(contexts[i].parent);
     }
-    const childListIndices: number[] = [];
-    const levelBlockIndices: number[] = [];
-    const unionSignatureTokenIndices: number[] = [];
-    const coldMasks = new Uint32Array(tokens.length);
-    for (let i = 0; i < tokens.length; i++) {
-        if (childIndices[i].length > 0 || isContainerToken(tokens[i])) {
-            childListIndices.push(i);
-        }
-        if (tokens[i].expansionLevelBlock) levelBlockIndices.push(i);
-        const signature = tokens[i].functionSignature;
-        if (signature !== undefined
-            && (signature.insSets !== undefined
-                || signature.instantiatedFrom !== undefined)) {
-            unionSignatureTokenIndices.push(i);
-        }
-        let mask = 0;
-        for (let f = 0; f < COLD_TOKEN_FIELDS.length; f++) {
-            if (tokens[i][COLD_TOKEN_FIELDS[f]] !== undefined) {
-                mask |= 1 << f;
-            }
-        }
-        coldMasks[i] = mask;
+    const contextParentIndex = new Int32Array(contexts.length);
+    for (let i = 0; i < contexts.length; i++) {
+        const parent = contexts[i].parent;
+        contextParentIndex[i] = parent === undefined
+            ? -1 : contextIndex.get(parent) ?? -1;
     }
     const functionSpecEntries: ExpansionClonePlan["functionSpecEntries"] = [];
     contexts.forEach((context, contextIndex) => {
@@ -4082,18 +4032,13 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     });
     return {
         tokens,
-        childIndices,
-        tokenContextIndex,
         contexts,
         contextIds: contextIndex,
-        contextParentIndex: contexts.map(c => indexContext(c.parent)),
-        contextElementIndex: contexts.map(c =>
-            c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
-        childListIndices,
-        levelBlockIndices,
+        contextParentIndex,
+        contextElements: contexts.map(c => c.element),
+        containers,
         functionSpecEntries,
         unionSignatureTokenIndices,
-        coldMasks,
     };
 }
 
@@ -4101,7 +4046,9 @@ function cloneExpansionProgram(
     node: ExpansionScopeNode, loc: Location,
 ): {
     prog: Token,
-    tokens: Array<Token | undefined>,
+    // Materialised container shells by plan token index;
+    // a missing index is the shared template token.
+    shells: Map<number, Token>,
     contexts: Array<Context | undefined>,
 } {
     const plan = node.clonePlan!;
@@ -4152,11 +4099,10 @@ function cloneExpansionProgram(
         }
         return context;
     };
-    const rootContextIndex = plan.tokenContextIndex[0];
-    if (rootContextIndex >= 0) materialiseContext(rootContextIndex);
-    for (const i of plan.levelBlockIndices) {
-        const contextIndex = plan.tokenContextIndex[i];
-        if (contextIndex >= 0) materialiseContext(contextIndex);
+    for (const container of plan.containers) {
+        if (container.contextIndex >= 0) {
+            materialiseContext(container.contextIndex);
+        }
     }
     for (const entry of plan.functionSpecEntries) {
         if (entry.union) materialiseContext(entry.contextIndex);
@@ -4176,48 +4122,38 @@ function cloneExpansionProgram(
     // descendant template used to copy every shell of the
     // ancestor (1.75M shells over 393 clones on the x11
     // compile), now it copies one shell per level.
-    // Sparse occurrence tokens, same overlay idea: no
-    // slice of the library-sized token list per clone.
-    // A slot stays undefined for a shared node; readers
-    // fall back to plan.tokens[i], the shared node
-    // itself.
-    const tokens: Array<Token | undefined> =
-        new Array(plan.tokens.length);
-    const materialise = (i: number) => {
-        const source = plan.tokens[i];
-        const cloned = cloneTokenShellCore(source);
-        const mask = plan.coldMasks[i];
-        if (mask !== 0) copyColdFields(source, cloned, mask);
-        const contextIndex = plan.tokenContextIndex[i];
-        cloned.context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
+    // The shells by plan index, and by template token for
+    // context elements: a handful of containers, not a
+    // sparse slice of the library-sized token list.
+    const shells = new Map<number, Token>();
+    const shellByToken = new Map<Token, Token>();
+    for (const container of plan.containers) {
+        const source = plan.tokens[container.index];
+        const cloned = cloneTokenShell(source);
+        cloned.context = container.contextIndex >= 0
+            ? contexts[container.contextIndex] : undefined;
         cloned.loc = loc;
-        tokens[i] = cloned;
-    };
-    materialise(0);
-    for (const i of plan.levelBlockIndices) materialise(i);
+        shells.set(container.index, cloned);
+        shellByToken.set(source, cloned);
+    }
     // Fresh child lists for the materialised containers,
     // with nested level containers pointing at their own
     // occurrence shell; shared children stay shared.
-    const relinkContainer = (i: number) => {
-        const childIndices = plan.childIndices[i];
-        const childs: Token[] = new Array(childIndices.length);
-        for (let j = 0; j < childIndices.length; j++) {
-            const childIndex = childIndices[j];
-            childs[j] = tokens[childIndex] ?? plan.tokens[childIndex];
+    for (const container of plan.containers) {
+        const childs: Token[] = new Array(container.childIndices.length);
+        for (let j = 0; j < container.childIndices.length; j++) {
+            const childIndex = container.childIndices[j];
+            childs[j] = shells.get(childIndex) ?? plan.tokens[childIndex];
         }
-        tokens[i]!.childs = childs;
-    };
-    relinkContainer(0);
-    for (const i of plan.levelBlockIndices) relinkContainer(i);
+        shells.get(container.index)!.childs = childs;
+    }
     for (const i of materialisedContextIds) {
-        const context = contexts[i]!;
-        const elementIndex = plan.contextElementIndex[i];
-        if (elementIndex >= 0) {
-            context.element = tokens[elementIndex]
-                ?? plan.tokens[elementIndex];
+        const element = plan.contextElements[i];
+        if (element !== undefined) {
+            contexts[i]!.element = shellByToken.get(element) ?? element;
         }
     }
-    return { prog: tokens[0]!, tokens, contexts };
+    return { prog: shells.get(0)!, shells, contexts };
 }
 
 // Occurrence side table of a descendant template: the
@@ -4468,7 +4404,7 @@ function buildExpansionScopeTemplate(
                 copy = {
                     ...signature,
                     token: tokenIndex >= 0
-                        ? cloned.tokens[tokenIndex] ?? plan.tokens[tokenIndex]
+                        ? cloned.shells.get(tokenIndex) ?? plan.tokens[tokenIndex]
                         : signature.token,
                 };
                 signatureMap.set(signature, copy);
@@ -4499,7 +4435,7 @@ function buildExpansionScopeTemplate(
             }
         }
         for (const i of plan.unionSignatureTokenIndices) {
-            const token = cloned.tokens[i] ?? plan.tokens[i];
+            const token = cloned.shells.get(i) ?? plan.tokens[i];
             const copy = token.functionSignature !== undefined
                 ? signatureMap.get(token.functionSignature) : undefined;
             if (copy !== undefined) token.functionSignature = copy;
