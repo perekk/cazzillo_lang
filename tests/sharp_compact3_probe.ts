@@ -76,13 +76,20 @@ async function compileSharp(source: string, compact: boolean) {
 }
 
 // A recursive function never inlines: its self
-// calls sit inside its own span.
+// calls sit inside its own span. Since the hot-loop
+// register allocation made the two self-call
+// sequences identical, compact outlining extracts
+// them into one RT_OUTLINE helper that calls fn_0:
+// the routine still exists and is reached from the
+// entry and from the outline helper, with the two
+// body sites calling the helper.
 {
     const src = `include "lib/std.cazz"\n'fib :['n Number either n < 2 [n] [ [fib n - 1] + [fib n - 2] ] ]\nprin fib 15\n`;
     const c = await compileSharp(src, true);
     check("recursive fn stays a routine",
         /^fn_0:/m.test(c.asm)
-        && (c.asm.match(/SJP fn_0/g)?.length ?? 0) === 3);
+        && (c.asm.match(/SJP fn_0/g)?.length ?? 0) === 2
+        && (c.asm.match(/SJP RT_OUTLINE_\d+/g)?.length ?? 0) === 2);
 }
 
 // A suffix literal likewise keeps its own copy:
