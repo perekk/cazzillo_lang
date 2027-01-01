@@ -1371,8 +1371,9 @@ export type ExpansionScopeNode = {
 // restores or relink resets before the next run, and runs
 // are sequential. What must not leak back is scope state:
 // appended definitions and overload copies register in the
-// descendant occurrence contexts (cloned here, tables
-// copy-on-write), and definition resolution for DCE goes
+// descendant occurrence contexts (a sparse overlay
+// materialised only for root/level/union contexts,
+// tables copy-on-write), and definition resolution for DCE goes
 // through the occurrence contexts by integer context id
 // (contextIds), so an existing statement and a reference
 // in an appended definition meet on the same spec copy.

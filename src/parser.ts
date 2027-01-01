@@ -4080,28 +4080,67 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
 
 function cloneExpansionProgram(
     node: ExpansionScopeNode, loc: Location,
-): { prog: Token, tokens: Token[], contexts: Context[] } {
+): {
+    prog: Token,
+    tokens: Array<Token | undefined>,
+    contexts: Array<Context | undefined>,
+} {
     const plan = node.clonePlan!;
-    // Manual loops over the plan arrays: this runs once
-    // per template clone (393 on the x11 compile) over
-    // library-sized token/context lists, where map
-    // callbacks and per-token cold-field probes were a
-    // measured slice of the clone colli.
-    const contexts: Context[] = new Array(plan.contexts.length);
-    for (let i = 0; i < contexts.length; i++) {
-        const context = plan.contexts[i];
-        contexts[i] = {
+    // Lazy occurrence contexts (macro step 6, second
+    // slice): the contexts array is a sparse overlay
+    // keyed by integer context id, not a clone of every
+    // ancestor context (256k context slots over 393
+    // clones on the x11 compile, 3.6k materialised here,
+    // the residual quadratic
+    // term after template shells went shared). Only a
+    // context this scope can mutate gets an occurrence
+    // shell: the root and level containers, where
+    // appended definitions and overload copies register,
+    // and the contexts holding a union spec copy. Every
+    // other context resolves through the ancestor table
+    // in resolveOccurrenceDefinition, exactly as a
+    // copy-on-write shared table would read before its
+    // first write, and checkForUnusedCode leaves its
+    // table unfiltered -- the same deliberate difference
+    // the incremental DCE plan already makes, invisible
+    // to the simulator run that follows. Materialising
+    // a context materialises its parent chain, so a
+    // lookup from an appended definition walks occurrence
+    // tables up to the root, never an ancestor table a
+    // descendant append must not leak into.
+    const contexts: Array<Context | undefined> =
+        new Array(plan.contexts.length);
+    const materialisedContextIds: number[] = [];
+    const materialiseContext = (i: number): Context => {
+        let context = contexts[i];
+        if (context !== undefined) return context;
+        const source = plan.contexts[i];
+        context = {
             parent: undefined,
             element: undefined,
-            varsDefinition: shareVarsDefinition(context.varsDefinition),
-            level: context.level,
+            varsDefinition: shareVarsDefinition(source.varsDefinition),
+            level: source.level,
         };
-    }
-    for (let i = 0; i < contexts.length; i++) {
+        contexts[i] = context;
+        materialisedContextIds.push(i);
         const parentIndex = plan.contextParentIndex[i];
-        if (parentIndex >= 0) contexts[i].parent = contexts[parentIndex];
-        const aliases = S.contextAliasNames.get(plan.contexts[i]);
-        if (aliases !== undefined) S.contextAliasNames.set(contexts[i], new Set(aliases));
+        if (parentIndex >= 0) {
+            context.parent = materialiseContext(parentIndex);
+        }
+        const aliases = S.contextAliasNames.get(source);
+        if (aliases !== undefined) {
+            S.contextAliasNames.set(context, new Set(aliases));
+        }
+        return context;
+    };
+    const rootContextIndex = plan.tokenContextIndex[0];
+    if (rootContextIndex >= 0) materialiseContext(rootContextIndex);
+    for (const i of plan.levelBlockIndices) {
+        const contextIndex = plan.tokenContextIndex[i];
+        if (contextIndex >= 0) materialiseContext(contextIndex);
+    }
+    for (const entry of plan.functionSpecEntries) {
+        if (entry.union) materialiseContext(entry.contextIndex);
     }
     // Occurrence materialisation (immutable AST, integer
     // side table): every template token is a shared node;
@@ -4118,7 +4157,13 @@ function cloneExpansionProgram(
     // descendant template used to copy every shell of the
     // ancestor (1.75M shells over 393 clones on the x11
     // compile), now it copies one shell per level.
-    const tokens: Token[] = plan.tokens.slice();
+    // Sparse occurrence tokens, same overlay idea: no
+    // slice of the library-sized token list per clone.
+    // A slot stays undefined for a shared node; readers
+    // fall back to plan.tokens[i], the shared node
+    // itself.
+    const tokens: Array<Token | undefined> =
+        new Array(plan.tokens.length);
     const materialise = (i: number) => {
         const source = plan.tokens[i];
         const cloned = cloneTokenShellCore(source);
@@ -4138,39 +4183,51 @@ function cloneExpansionProgram(
         const childIndices = plan.childIndices[i];
         const childs: Token[] = new Array(childIndices.length);
         for (let j = 0; j < childIndices.length; j++) {
-            childs[j] = tokens[childIndices[j]];
+            const childIndex = childIndices[j];
+            childs[j] = tokens[childIndex] ?? plan.tokens[childIndex];
         }
-        tokens[i].childs = childs;
+        tokens[i]!.childs = childs;
     };
     relinkContainer(0);
     for (const i of plan.levelBlockIndices) relinkContainer(i);
-    for (let i = 0; i < contexts.length; i++) {
+    for (const i of materialisedContextIds) {
+        const context = contexts[i]!;
         const elementIndex = plan.contextElementIndex[i];
-        if (elementIndex >= 0) contexts[i].element = tokens[elementIndex];
+        if (elementIndex >= 0) {
+            context.element = tokens[elementIndex]
+                ?? plan.tokens[elementIndex];
+        }
     }
-    return { prog: tokens[0], tokens, contexts };
+    return { prog: tokens[0]!, tokens, contexts };
 }
 
 // Occurrence side table of a descendant template: the
 // ancestor clone plan (integer token/context ids) plus
-// this occurrence's cloned contexts, parallel to
-// plan.contexts. Shared definition tokens still carry
-// their ancestor context; resolution that must see this
-// scope's appended definitions and overload copies goes
-// through here, mapping each ancestor context in the
-// token's chain to its occurrence context by integer id.
-// A template restored from a .caxx snapshot has no entry:
-// its tokens carry their own descendant contexts already,
-// and the resolver falls back to them.
+// this occurrence's sparse context overlay, parallel to
+// plan.contexts with undefined slots for contexts this
+// scope never mutates. Shared definition tokens still
+// carry their ancestor context; resolution that must see
+// this scope's appended definitions and overload copies
+// goes through here, mapping each ancestor context in
+// the token's chain to its occurrence context by integer
+// id when one was materialised, and reading the ancestor
+// table otherwise. A template restored from a .caxx
+// snapshot has no entry: its tokens carry their own
+// descendant contexts already, and the resolver falls
+// back to them.
 const expansionOccurrences = new WeakMap<Token, {
     plan: ExpansionClonePlan,
-    contexts: Context[],
+    contexts: Array<Context | undefined>,
 }>();
 
 // The occurrence context of one shared token in this
-// template: its ancestor context mapped by integer id,
-// or the context it carries when there is no occurrence
-// side table (root template, .caxx restore, new tokens).
+// template, for table filtering: its ancestor context
+// mapped by integer id when materialised, undefined
+// when the sparse overlay has no shell for it (the
+// ancestor table stays unfiltered, as in the
+// incremental DCE plan), or the context it carries when
+// there is no occurrence side table (root template,
+// .caxx restore, new tokens).
 function occurrenceContextOf(
     root: Token, context: Context | undefined,
 ): Context | undefined {
@@ -4238,7 +4295,7 @@ function snapshotExpansionProgram(astProgram: Token): ExpansionProgramSnapshot {
         const occurrence = expansionOccurrences.get(astProgram);
         if (occurrence !== undefined) {
             for (const context of occurrence.contexts) {
-                if (!seenContexts.has(context)) {
+                if (context !== undefined && !seenContexts.has(context)) {
                     seenContexts.add(context);
                     contexts.push(context);
                 }
@@ -4382,7 +4439,8 @@ function buildExpansionScopeTemplate(
                 copy = {
                     ...signature,
                     token: tokenIndex >= 0
-                        ? cloned.tokens[tokenIndex] : signature.token,
+                        ? cloned.tokens[tokenIndex] ?? plan.tokens[tokenIndex]
+                        : signature.token,
                 };
                 signatureMap.set(signature, copy);
             }
@@ -4401,7 +4459,8 @@ function buildExpansionScopeTemplate(
                 };
                 specMap.set(entry.spec, copy);
             }
-            cowVarsDefinition(cloned.contexts[entry.contextIndex])[entry.name] = copy;
+            // Union contexts are materialised by the clone.
+            cowVarsDefinition(cloned.contexts[entry.contextIndex]!)[entry.name] = copy;
         }
         for (const [signature, copy] of signatureMap) {
             if (signature.instantiatedFrom !== undefined) {
@@ -4411,7 +4470,7 @@ function buildExpansionScopeTemplate(
             }
         }
         for (const i of plan.unionSignatureTokenIndices) {
-            const token = cloned.tokens[i];
+            const token = cloned.tokens[i] ?? plan.tokens[i];
             const copy = token.functionSignature !== undefined
                 ? signatureMap.get(token.functionSignature) : undefined;
             if (copy !== undefined) token.functionSignature = copy;
@@ -13684,9 +13743,14 @@ export function checkForUnusedCode(ast: Token) {
         // A shared template node carries its ancestor
         // context; the table this pass may filter is the
         // occurrence context of this scope, whose entries
-        // are the specs references were counted on.
+        // are the specs references were counted on. A
+        // context the sparse overlay never materialised
+        // keeps its ancestor table unfiltered: a dead
+        // spec stays registered, as in the incremental
+        // DCE plan, and no descendant append can have
+        // leaked into it.
         const context = occurrenceContextOf(ast, token.context);
-        if (ownsContext && !context) {
+        if (ownsContext && !token.context) {
             logError(token.loc, `'${token.txt}' does not have a context`);
             exit();
         }
