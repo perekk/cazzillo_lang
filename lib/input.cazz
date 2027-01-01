@@ -18,17 +18,32 @@
 ;
 ; input returns one line as a String, without the
 ; newline. The prompt is the caller's prin before the
-; call, exactly as BASIC INPUT with no prompt text.
+; call, exactly as BASIC INPUT with no prompt text:
+; input starts at the current text cursor position,
+; where the prompt left it, and typed characters are
+; printed there, advancing the cursor. There is no
+; way to move away from the input: cursor and other
+; control keys are ignored, only ENTER and ESC leave
+; it (Sara, 2027-01-01, design by Perekk).
 ; Declared semantics, identical on every target:
 ;   ENTER (13, or LF 10) ends the line; an immediate
-;     ENTER returns the empty string "".
+;     ENTER returns the empty string "". The cursor
+;     moves to the next line (input-newline).
+;   ESC (27; backends spell their cancel key so:
+;     RUN/STOP on the C64, ON/BREAK from the Sharp
+;     ROM decoder, the ESC byte on x86) cancels:
+;     input returns the empty string "", every echoed
+;     character is erased, the cursor is back where
+;     input started, and no newline is emitted, so
+;     the caller decides what happens at that spot.
 ;   Backspace (8; backends spell their delete key so)
-;     deletes the last character, and does nothing
-;     on an empty line. On the Sharp the LEFT key is
-;     code 8 from the ROM decoder and CL (24) clears
-;     the whole line being typed.
+;     deletes the last character, erasing it at the
+;     cursor, and does nothing on an empty line. On
+;     the Sharp the LEFT key is code 8 from the ROM
+;     decoder and CL (24) clears the whole line being
+;     typed, staying in the input.
 ;   At most 255 characters are kept; further
-;     printable keys are ignored until ENTER or
+;     printable keys are ignored until ENTER, ESC or
 ;     backspace, never silently wrapped.
 ;   Printable codes 32..126 are kept; other control
 ;     and cursor codes are ignored.
@@ -40,21 +55,29 @@
 ;     line); on Sharp and C64 there is no EOF and
 ;     input-eof? is always false.
 ; Echo is the target's declared business: Sharp and
-; C64 echo each kept character and erase on
-; backspace; x86 leaves echo to the terminal in its
-; canonical mode (a pipe echoes nothing), so the
-; returned string is the same either way.
+; C64 echo each kept character at the text cursor
+; and erase on backspace and on ESC; x86 leaves echo
+; to the terminal in its canonical mode (a pipe
+; echoes nothing, and the terminal owns its cursor
+; and its erase, so an ESC there cancels the value
+; but cannot un-echo what the terminal printed), so
+; the returned string is the same either way.
 ;
-; The backend contract is three words from the
-; target library, nothing in the compiler:
+; The backend contract is words from the target
+; library, nothing in the compiler:
 ;   input-key    next key as a Byte, waiting;
-;                13 ENTER, 8 backspace, 24 clear,
-;                0 end of input, else the code.
-;                On the Sharp this is the ROM
-;                keyboard wait (WAIT_4_KB), never a
-;                reimplementation.
+;                13 ENTER, 27 ESC, 8 backspace,
+;                24 clear, 0 end of input, else
+;                the code. On the Sharp this is
+;                the ROM keyboard wait (WAIT_4_KB),
+;                never a reimplementation.
 ;   input-echo?  true when input echoes itself.
-;   input-erase  erase one echoed character.
+;   input-erase  erase one echoed character,
+;                leaving the cursor on its cell.
+;   input-newline move the cursor to the next line
+;                after ENTER (emit 10 is not that
+;                on every target, so it is spelled
+;                by the backend, never assumed).
 ;   input-eof?   true after a call that hit EOF.
 ; A test can define input-key itself before
 ; including this file and drive input with scripted
@@ -82,31 +105,42 @@ include "lib/std.cazz"
   'done false
   while done ! [
     'k input-key
-    either [k = 13 !<] or [k = 0 !<] [
+    either k = 0 !< [
       done: true
     ] [
-      either k = 8 !< [
-        if len > 0 [
-          dec len
-          if input-echo? [input-erase]
-        ]
+      either k = 13 !< [
+        ; ENTER moves to the next line; ESC below
+        ; does not, and EOF above echoes nothing.
+        if input-echo? [input-newline]
+        done: true
       ] [
-        either k = 24 !< [
+        either [k = 27 !<] or [k = 24 !<] [
+          ; ESC and CL both erase what was echoed and
+          ; return the cursor to the input start; ESC
+          ; also leaves, with the empty string, CL
+          ; stays in the input.
           while len > 0 [
             dec len
             if input-echo? [input-erase]
           ]
+          if k = 27 !< [done: true]
         ] [
-          if [k >= 32 !<] and [k <= 126 !<] and [len < 255] [
-            poke [buf !addr + len] k
-            inc len
-            if input-echo? [emit k]
+          either k = 8 !< [
+            if len > 0 [
+              dec len
+              if input-echo? [input-erase]
+            ]
+          ] [
+            if [k >= 32 !<] and [k <= 126 !<] and [len < 255] [
+              poke [buf !addr + len] k
+              inc len
+              if input-echo? [emit k]
+            ]
           ]
         ]
       ]
     ]
   ]
-  if input-echo? [emit 10 !<]
   'out input-buffer len
   'i 0
   while i < len [

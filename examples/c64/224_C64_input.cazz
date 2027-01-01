@@ -1,0 +1,19 @@
+; Essential BASIC input on the C64: input is a
+; simple function returning the typed line. It
+; starts at the current text cursor, where the
+; prompt prin left it; typed characters print
+; there, DELETE erases the last one, cursor keys
+; do not move away from the input, RETURN ends it
+; and moves to the next line, RUN/STOP cancels:
+; the typed text is erased, the cursor returns to
+; the prompt, and the value is the empty string.
+include "lib/c64.cazz"
+include "lib/input.cazz"
+
+prin "NOME? "
+'nome input
+either nome = "" [
+  print "ANNULLATO"
+] [
+  prin "CIAO " print nome
+]

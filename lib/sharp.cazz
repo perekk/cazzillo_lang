@@ -290,10 +290,22 @@ def ANN_RUN 64
 ; Backend for lib/input.cazz: the ROM keyboard wait
 ; is the input routine, decoded and debounced by
 ; the ROM (ENTER 13, LEFT 8, CL 24, SPACE 32,
-; SHIFT/SML lowercase). Nothing is reimplemented.
-'input-key :[key_wait]
+; SHIFT/SML lowercase). Nothing is reimplemented;
+; the normal ROM input is unchanged. The one
+; spelling added here is the cancel key: ON/BREAK
+; is 14 from the ROM decoder, spelled as ESC 27
+; for the generic loop, so ON/BREAK cancels the
+; input, the echoed text is erased through the
+; ROM cursor below, and input returns "".
+'input-key :[
+  'k key_wait
+  either k = 14 !< [27 !<] [k]
+]
 'input-echo? :[true]
 'input-eof? :[false]
+; After ENTER the one LCD line clears for what
+; comes next: emit 10 is that newline here.
+def input-newline [emit 10 !<]
 ; Erase one echoed character: step the ROM cursor
 ; pointer back one cell, blank it through CHAR_OUT,
 ; step back again, and keep the backend cell count

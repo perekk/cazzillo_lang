@@ -1,7 +1,12 @@
 // Essential BASIC input probe: the simple input
 // function returning one line, on every target that
-// has it. Sharp keys come from the ROM keyboard
-// wait, injected in the emulator; x86 reads a pipe;
+// has it. Input starts at the current text cursor,
+// typed characters echo there, backspace erases the
+// last one, and only ENTER (next line) or ESC
+// (cancel: "", echoed text erased, cursor back at
+// the start, no newline) leave it. Sharp keys come
+// from the ROM keyboard wait, injected in the
+// emulator, ON/BREAK included; x86 reads a pipe;
 // the simulator run drives input with a scripted
 // input-key, the declared injection point; C64 is
 // compiled and its asm checked. DCE: including
@@ -28,9 +33,12 @@ const decoder = new TextDecoder();
 
 // Simulator, scripted keys: AB, backspace, C, ENTER
 // is "AC"; XYZ, CL, Q, ENTER is "Q"; ENTER alone
-// is ""; 300 printable keys keep the first 255.
+// is ""; AB, ESC cancels to ""; CD, ENTER is "CD";
+// ESC alone is ""; 300 printable keys keep the
+// first 255.
 {
     const codes = [65, 66, 8, 67, 13, 88, 89, 90, 24, 81, 13, 13,
+        65, 66, 27, 67, 68, 13, 27,
         ...Array(300).fill(65), 13];
     const source = `
 'keys rom-array Byte [${codes.join(" ")}]
@@ -43,8 +51,12 @@ const decoder = new TextDecoder();
 'input-echo? :[false]
 'input-eof? :[false]
 'input-erase :[]
+'input-newline :[]
 include "lib/input.cazz"
 print input
+print input
+print [input] #
+print [input] #
 print input
 print [input] #
 print [input] #
@@ -59,11 +71,54 @@ print [input] #
     const out = await child.output();
     const text = decoder.decode(out.stdout).trim();
     check("sim scripted input", out.success &&
-        text === "AC\nQ\n0\n255", JSON.stringify(text));
+        text === "AC\nQ\n0\n0\nCD\n0\n255", JSON.stringify(text));
 }
 
-// x86: lines from a pipe, empty line, CRLF, last
-// line without newline at EOF, then EOF empty.
+// Simulator, echo cleanup: ABC then ESC echoes ABC,
+// erases three cells, emits no newline, returns "";
+// D then ENTER echoes D and moves to the next line
+// once. Erase and newline are counted by the
+// scripted backend.
+{
+    const codes = [65, 66, 67, 27, 68, 13];
+    const source = `
+'keys rom-array Byte [${codes.join(" ")}]
+'pos 0
+'erased 0
+'newlines 0
+'input-key :[
+  'k keys at pos
+  inc pos
+  k
+]
+'input-echo? :[true]
+'input-eof? :[false]
+'input-erase :[inc erased]
+'input-newline :[inc newlines]
+include "lib/input.cazz"
+print [input] #
+print input
+print erased
+print newlines
+`;
+    const dir = Deno.makeTempDirSync();
+    Deno.writeTextFileSync(dir + "/main.cazz", source);
+    const child = new Deno.Command(Deno.execPath(), {
+        args: ["run", "--allow-all", root + "cazz.ts", "sim",
+            dir + "/main.cazz", "--quiet"],
+        cwd: root, stdout: "piped", stderr: "piped",
+    });
+    const out = await child.output();
+    const text = decoder.decode(out.stdout).trim();
+    check("sim esc echo cleanup", out.success &&
+        text === "ABC0\nDD\n3\n1", JSON.stringify(text));
+}
+
+// x86: lines from a pipe, empty line, CRLF, an ESC
+// cancelling a line to "" (the LF after it is
+// swallowed, no phantom empty line), a line after
+// the cancel, last line without newline at EOF,
+// then EOF empty.
 {
     const source = `
 include "lib/std.cazz"
@@ -73,8 +128,10 @@ include "lib/input.cazz"
 'a input print a print input-eof?
 'b input print [b] # print input-eof?
 'c input print c print input-eof?
-'d input print d print input-eof?
-'e input print [e] # print input-eof?
+'d input print [d] # print input-eof?
+'e input print e print input-eof?
+'f input print f print input-eof?
+'g input print [g] # print input-eof?
 `;
     const { asm } = await compileCazzillo({
         files: { ...libFiles, "/main.cazz": source },
@@ -94,18 +151,20 @@ include "lib/input.cazz"
         }).spawn();
         const writer = child.stdin.getWriter();
         await writer.write(new TextEncoder().encode(
-            "prima\n\nseconda\r\nX"));
+            "prima\n\nseconda\r\nAB\x1b\nCD\nX"));
         await writer.close();
         const out = await child.output();
         const text = decoder.decode(out.stdout).trim();
         check("x86 input pipe", out.success && text ===
-            "prima\nN\n0\nN\nseconda\nN\nX\nY\n0\nY",
+            "prima\nN\n0\nN\nseconda\nN\n0\nN\nCD\nN\nX\nY\n0\nY",
             JSON.stringify(text));
     }
 }
 
-// C64: compiles, asm carries the matrix wait and
-// the release wait; unused include is zero bytes.
+// C64: compiles, asm carries the matrix scan and
+// the cursor erase core (CURX/CURSOR state, never
+// EMIT 20, which writes a glyph); unused include
+// is zero bytes.
 {
     const used = await compileCazzillo({
         files: { ...libFiles, "/main.cazz": `
@@ -119,7 +178,9 @@ prin "CIAO " print nome
     });
     const errors = used.diagnostics.filter(d => !d.warning);
     check("c64 input compiles", errors.length === 0 &&
-        used.asm.includes("DC00") || used.asm.includes("dc00"),
+        (used.asm.includes("DC00") || used.asm.includes("dc00")) &&
+        used.asm.includes("CURX") &&
+        used.asm.includes("input_erase"),
         errors.map(d => d.message).join("; "));
     const plain = await compileCazzillo({
         files: { ...libFiles, "/main.cazz":
@@ -137,7 +198,10 @@ prin "CIAO " print nome
 // Sharp: ROM keyboard wait in the emulator. Type
 // AB, LEFT (backspace), C, ENTER: the line is AC,
 // echoed, then printed after the prompt clears.
-// Unused include is zero bytes in both modes.
+// Type AB, ON/BREAK: the ROM cancel key erases the
+// echoed AB, the prompt stays, no line clear, and
+// the value is "". Unused include is zero bytes in
+// both modes.
 {
     const compileSharp = async (source: string, compact: boolean) =>
         await compileCazzillo({
@@ -189,7 +253,14 @@ prin "CIAO " print nome
             }
             return out.trimEnd();
         };
+        const runs = [
+            { keys: ["A", "B", "LEFT", "C", "ENTER"],
+                want: "CIAO AC", name: "ROM keys" },
+            { keys: ["A", "B", "ON"],
+                want: "NOME? CIAO", name: "ROM ON/BREAK cancel" },
+        ];
         for (const compact of [true, false]) {
+          for (const run of runs) {
             const built = await compileSharp(`
 include "lib/sharp.cazz"
 include "lib/input.cazz"
@@ -211,7 +282,7 @@ prin "CIAO " prin nome
             // One key at a time, solid hold and release
             // gap, first press after the program is
             // already waiting in the ROM routine.
-            const keys = ["A", "B", "LEFT", "C", "ENTER"];
+            const keys = run.keys;
             let ki = 0, phase = 0, until = m.cpu.cycles + 600000;
             for (let steps = 0; steps < 30000000 &&
                 m.cpu.p !== 0x6ff2 && !m.cpu.illegalOpcode; steps++) {
@@ -228,9 +299,10 @@ prin "CIAO " prin nome
                 m.stepInstruction();
             }
             const text = decode(m.lcdPixels());
-            check(`sharp input ROM keys${compact ? " compact" : ""}`,
-                text === "CIAO AC" && !m.cpu.illegalOpcode,
+            check(`sharp input ${run.name}${compact ? " compact" : ""}`,
+                text === run.want && !m.cpu.illegalOpcode,
                 `(display ${JSON.stringify(text)}, ${built.sharpBytes} bytes)`);
+          }
         }
     }
 }

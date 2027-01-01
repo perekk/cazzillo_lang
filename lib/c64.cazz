@@ -541,14 +541,60 @@ def SID_NOISE 128
 ; the matrix scan, then wait for its release so one
 ; press is one character (no auto-repeat, declared;
 ; shifted characters are not composed, as in
-; which-key). DELETE is PETSCII 20, which the
-; generic input loop accepts as backspace.
+; which-key). DELETE is PETSCII 20, spelled as
+; backspace 8 for the generic input loop, and
+; RUN/STOP is PETSCII 3, spelled as ESC 27: the
+; C64 has no ESC key, STOP is its cancel key,
+; declared. Input starts at the current text
+; cursor (where the caller's prin left it), echo
+; prints there through EMIT, and cursor keys are
+; ignored by the generic loop, so there is no way
+; to move away from the input except ENTER, which
+; moves to the next line, or STOP, which erases
+; the typed text and leaves the cursor where the
+; input started, returning "".
 'input-key :[
   'k 0 !<
   while k = 0 !< [k: which-key]
   while [which-key] = k []
-  either k = 20 !< [8 !<] [k]
+  either k = 20 !< [8 !<] [
+    either k = 3 !< [27 !<] [k]]
 ]
 'input-echo? :[true]
 'input-eof? :[false]
-'input-erase :[emit 20 !<]
+def input-newline [emit 13 !<]
+; Erase one echoed character: step the text cursor
+; back one cell (wrapping to the end of the line
+; above at column 0) and blank that cell. EMIT
+; alone cannot spell this: in the runtime EMIT 13
+; is newline, 147 is clear screen, and every other
+; code, 20 included, writes a glyph and advances.
+; A naked core over the runtime cursor state
+; (CURSOR/CURX/CURY, the same state gotoxy sets),
+; declared; the simulator has no C64 keyboard or
+; screen cursor here, so its body is empty.
+'input_erase :[ naked asm [
+    "LDA CURX"
+    "BNE input_erase_col"
+    "LDA CURY"
+    "BEQ input_erase_done"
+    "DEC CURY"
+    "LDA #39"
+    "STA CURX"
+    "JMP input_erase_back"
+    "input_erase_col:"
+    "DEC CURX"
+    "input_erase_back:"
+    "LDA CURSOR"
+    "BNE input_erase_dec"
+    "DEC CURSOR+1"
+    "input_erase_dec:"
+    "DEC CURSOR"
+    "LDA #$20"
+    "LDY #0"
+    "STA (CURSOR),Y"
+    "input_erase_done:"
+    "RTS"
+  ]
+  sim '[ ] ]
+'input-erase :[input_erase]
