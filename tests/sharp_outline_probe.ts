@@ -76,6 +76,32 @@ check("threaded helper never outlined",
     outlineBodies.every(body =>
         !/SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI)/.test(body)));
 
+// Threaded helpers are a trade: on a small program
+// their bodies are never amortised, so compact
+// de-threads them and must not come out larger than
+// speed. With many sites the threaded form stays.
+for (const [name, source] of [
+    ["hello", `include "lib/std.cazz"\nprint "CIAO"\n`],
+    ["prin number", `include "lib/std.cazz"\n'x 12345\nprin x\n`],
+    ["loop sum", `include "lib/std.cazz"\n'sum 0\nloop i 100 [sum: sum + i]\nprin sum\n`],
+] as const) {
+    const compactSmall = await compileSharp(source, true);
+    const speedSmall = await compileSharp(source, false);
+    check(`compact not larger than speed: ${name}`,
+        (compactSmall.sharpBytes ?? 0)
+            <= (speedSmall.sharpBytes ?? 0),
+        `(compact ${compactSmall.sharpBytes}, ` +
+        `speed ${speedSmall.sharpBytes})`);
+}
+const helloCompact = await compileSharp(
+    `include "lib/std.cazz"\nprint "CIAO"\n`, true);
+check("small program de-threads every helper",
+    !/RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI):/
+        .test(helloCompact.asm));
+check("many sites keep the threaded form",
+    /RT_POPTOI:/.test(compactBuilt.asm)
+    || /RT_LOADSLOTI:/.test(compactBuilt.asm));
+
 // Emulator run when available: nested result must
 // match the simulator in both modes.
 const emulatorDir = Deno.env.get("PC1500_EMULATOR_DIR")

@@ -6656,8 +6656,51 @@ function peepholeAsm(input: Assembly): Assembly {
             }
             // The compact threaded form of the same
             // store is 9 bytes against the direct
-            // form's 10: compact is size-first, so it
-            // stays threaded.
+            // form's 10, so a nonzero literal stays
+            // threaded -- but zero is 8 direct (one
+            // LDA #$00 writes both bytes, and the
+            // repeated-immediate rule below coalesces
+            // a run of zero inits), and the mixed
+            // forms de-threading can leave behind are
+            // 10-11 against the direct 8-10. Those
+            // go direct; helpers may then DCE away.
+            {
+                const direct = (value: string, at: string) => [
+                    `LDA #$${value}`, `STA ${at}+1`,
+                    ...(value === "00"
+                        ? [`STA ${at}`]
+                        : ["LDA #$00", `STA ${at}`]),
+                ];
+                const dw = (text: string) =>
+                    text.match(/^DW (slot_\d+|xslot_\d+)$/);
+                const threaded = line === "SJP RT_PUSHIMM8I"
+                    ? next.match(/^DB \$([0-9A-F]{2})$/)
+                    : null;
+                if (threaded && next2 === "SJP RT_POPTOI"
+                    && threaded[1] === "00" && dw(next3)) {
+                    out.push(...direct("00", dw(next3)![1]));
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+                if (imm && next === "SJP RT_PUSHIMM8"
+                    && next2 === "SJP RT_POPTOI" && dw(next3)) {
+                    out.push(...direct(imm[1], dw(next3)![1]));
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+                const slotY = next2.match(
+                    /^LD YH,#(slot_\d+|xslot_\d+)>>8$/);
+                if (threaded && slotY
+                    && next3 === `LD YL,#${slotY[1]}&255`
+                    && next4 === "SJP RT_STORESLOT") {
+                    out.push(...direct(threaded[1], slotY[1]));
+                    i += 4;
+                    changed = true;
+                    continue;
+                }
+            }
             const call = line.match(/^SJP (\S+)$/);
             if (call && next === "RTN" && !THREADED.test(line)) {
                 out.push(`JMP ${call[1]}`);
@@ -6725,6 +6768,128 @@ function peepholeAsm(input: Assembly): Assembly {
     return lines;
 }
 
+// Compact threaded helpers are a trade, not a rule:
+// each site saves 1 byte (PUSHIMM8I: SJP+DB against
+// LDA#+SJP) or 2 (the DW helpers against LD YH/YL+SJP),
+// but the helper body itself costs bytes the speed
+// form does not pay. On a small program the body is
+// never amortised and compact came out larger than
+// speed (hello 241 against 223, prin-num 176 against
+// 164, measured 2027-01-01). So after the runtime
+// exists, count every site in body, functions,
+// outlines and runtime, measure the emitted body
+// (the peephole may already have dropped its tail
+// jump into a fallthrough), and de-thread a helper
+// whose sites do not repay its body: sites take the
+// speed form, the body leaves. A tie de-threads too:
+// same bytes, fewer cycles. The speed counterparts
+// are already in the image as the threaded helpers'
+// fallthrough/dependency (PUSHY, LOADSLOT, POPTO);
+// only PUSHIMM8 needs its 3-byte body swapped in,
+// and STORESLOT is a free label on POPTO. Semantics
+// are identical by construction: both forms push or
+// store the same word, X/Y/A end the same way the
+// speed backend leaves them.
+function deThreadCompact(parts: Assembly[]): Assembly[] {
+    // Exact sizes of the lines a threaded body holds.
+    const sizeOf = (line: string): number => {
+        if (/^(POP|PSH) /.test(line)) return 2;
+        if (/^(JMP|SJP) /.test(line)) return 3;
+        if (/^LD [XYU][HL],#/.test(line)) return 2;
+        return 1; // LDA (X)+, STA YH/YL, RTN
+    };
+    interface Helper {
+        name: string;
+        saving: number; // bytes saved per threaded site
+        rewrite: (operand: string) => Assembly;
+        replacement: Assembly; // body lines left behind
+    }
+    const dwForm = (target: string) =>
+        (operand: string): Assembly => [
+            `LD YH,#${operand}>>8`,
+            `LD YL,#${operand}&255`,
+            `SJP ${target}`,
+        ];
+    const helpers: Helper[] = [
+        {
+            name: "PUSHIMM8I", saving: 1,
+            rewrite: (operand) => [
+                `LDA #${operand}`, "SJP RT_PUSHIMM8",
+            ],
+            replacement: [
+                "RT_PUSHIMM8:", "STA YL", "LD YH,#$00",
+            ],
+        },
+        {
+            name: "LOADSLOTI", saving: 2,
+            rewrite: dwForm("RT_LOADSLOT"),
+            replacement: [],
+        },
+        {
+            name: "POPTOI", saving: 2,
+            rewrite: dwForm("RT_STORESLOT"),
+            replacement: ["RT_STORESLOT:"],
+        },
+        {
+            name: "PUSHADDRI", saving: 2,
+            rewrite: dwForm("RT_PUSHY"),
+            replacement: [],
+        },
+    ];
+    let current = parts.map(p => [...p]);
+    for (const helper of helpers) {
+        const call = `SJP RT_${helper.name}`;
+        const sites = current.reduce((sum, part) =>
+            sum + part.filter(line => line === call).length, 0);
+        if (sites === 0) continue;
+        // Measure the emitted body in the runtime part:
+        // label to the next label. PUSHIMM8I's extra is
+        // its body past PUSHIMM8's 3 bytes; the DW
+        // helpers' speed form pays no body at all.
+        let bodyBytes = 0;
+        for (const part of current) {
+            const at = part.indexOf(`RT_${helper.name}:`);
+            if (at < 0) continue;
+            for (let i = at + 1; i < part.length
+                && !/^[A-Za-z_][A-Za-z0-9_]*:$/.test(part[i]); i++) {
+                bodyBytes += sizeOf(part[i]);
+            }
+        }
+        if (bodyBytes === 0) continue; // no body, no trade
+        // A speed body already in the image (naked asm
+        // naming it) needs no replacement and makes
+        // the whole threaded body the saving.
+        const replacement = helper.replacement.length > 0
+            && current.some(part =>
+                part.includes(helper.replacement[0]))
+            ? [] : helper.replacement;
+        const extra = helper.name === "PUSHIMM8I"
+            && replacement.length > 0
+            ? bodyBytes - 3 : bodyBytes;
+        if (sites * helper.saving > extra) continue;
+        current = current.map(part => {
+            const out: Assembly = [];
+            for (let i = 0; i < part.length; i++) {
+                if (part[i] === call) {
+                    const operand = (part[i + 1] ?? "")
+                        .replace(/^(?:DB|DW) /, "");
+                    out.push(...helper.rewrite(operand));
+                    i++; // skip the inline operand
+                } else if (part[i] === `RT_${helper.name}:`) {
+                    out.push(...replacement);
+                    while (i + 1 < part.length
+                        && !/^[A-Za-z_][A-Za-z0-9_]*:$/
+                            .test(part[i + 1])) i++;
+                } else {
+                    out.push(part[i]);
+                }
+            }
+            return out;
+        });
+    }
+    return current;
+}
+
 export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     labelIndex = 0;
     stringIndex = 0;
@@ -6780,6 +6945,30 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // Runtime after functions: usedRuntime is complete now.
     let runtime = peepholeAsm(runtimeAsm());
     if (compact) {
+        // De-thread helpers whose sites do not repay
+        // their body (see deThreadCompact), then let
+        // the peephole see the speed forms it knows
+        // (a literal slot store goes direct) and drop
+        // a PUSHIMM8 body that lost its last site.
+        [body, functions, outlined, runtime] =
+            deThreadCompact(
+                [body, functions, outlined, runtime]
+                    .map(part => peepholeAsm(part)))
+                .map(part => peepholeAsm(part));
+        if (![...body, ...functions, ...outlined, ...runtime]
+            .some(line => line === "SJP RT_PUSHIMM8")) {
+            const at = runtime.indexOf("RT_PUSHIMM8:");
+            if (at >= 0) {
+                let end = at + 1;
+                while (end < runtime.length
+                    && !/^[A-Za-z_][A-Za-z0-9_]*:$/
+                        .test(runtime[end])) end++;
+                runtime = [
+                    ...runtime.slice(0, at),
+                    ...runtime.slice(end),
+                ];
+            }
+        }
         // Second outlining pass over body, functions
         // and the runtime itself: the runtime repeats
         // its own straight-line shapes (scratch moves,
