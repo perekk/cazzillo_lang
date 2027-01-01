@@ -1442,8 +1442,7 @@ export type ExpansionClonePlan = {
     // Function spec entries of the template contexts
     // (macro step 5): the clone shares each spec shell
     // (cowFunctionSpec copies on first mutation) except
-    // union specs, copied with signatures remapped to
-    // the cloned definition tokens. Precomputed here so
+    // union specs, copied per clone. Precomputed here so
     // a clone loops over function entries alone instead
     // of scanning every context's definition table.
     functionSpecEntries: Array<{
@@ -1452,9 +1451,29 @@ export type ExpansionClonePlan = {
         spec: VarDefinitionFunction,
         union: boolean,
     }>,
+    // The union subset of functionSpecEntries (same entry
+    // objects): materialising a clone and copying union
+    // specs loop over these alone, not over every plain
+    // entry of the template (355k entry visits over 393
+    // clones on the x11 compile, 17.5k of them union).
+    unionFunctionSpecEntries: ExpansionClonePlan["functionSpecEntries"],
     // Token indices carrying a union functionSignature
     // the clone must remap to the copied signature.
     unionSignatureTokenIndices: number[],
+    // Parent of each union definition token in this
+    // template, first in DFS order: the anchor a pending
+    // union combination inserts after. A descendant
+    // occurrence resolves it through its container shells
+    // instead of rescanning the whole template per flush
+    // for anchors that mostly belong to another scope
+    // (446 scans, 1.94M token visits on the x11 compile).
+    unionAnchorParentOf: Map<Token, Token>,
+    // Direct children of the containers (the shared
+    // statement level): a flush scan of a descendant
+    // occurrence skips these subtrees, whose union
+    // anchors unionAnchorParentOf already answers, and
+    // walks only what the descendant appended.
+    statementTokens: Set<Token>,
 };
 
 // Which child lists an expansion run can mutate is fixed by
@@ -3250,10 +3269,15 @@ export function getWordDefinition(context: Context | undefined, variableName: st
         // Skip the record table so every reference
         // resolves where it was written, outside the
         // record.
-        const tryDef = context.element?.type === "record"
-            ? undefined
-            : context.varsDefinition[variableName];
-        if (tryDef !== undefined) return tryDef;
+        // Probe first, record check only on a hit: most
+        // levels miss (5.15M levels for 2.13M calls on the
+        // x11 compile), and a miss continues outward
+        // whether the table is a record's or not. A hit in
+        // a record table is a field, not a variable, so it
+        // too continues outward.
+        const tryDef = context.varsDefinition[variableName];
+        if (tryDef !== undefined
+            && context.element?.type !== "record") return tryDef;
         if (context.parent === undefined) return undefined;
         context = context.parent;
     }
