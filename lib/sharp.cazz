@@ -257,28 +257,22 @@ def ANN_RUN 64
 ; 3 degree, 4 radian, 6 grad.
 'angle_degree :[ naked
   asm [
-    "LDA $764F"
-    "AND #$F8"
-    "ORA #$03"
-    "STA $764F"
+    "ANM $764F,#$F8"
+    "ORM $764F,#$03"
     "RTN"
   ]
   sim '[ ] ]
 'angle_radian :[ naked
   asm [
-    "LDA $764F"
-    "AND #$F8"
-    "ORA #$04"
-    "STA $764F"
+    "ANM $764F,#$F8"
+    "ORM $764F,#$04"
     "RTN"
   ]
   sim '[ ] ]
 'angle_grad :[ naked
   asm [
-    "LDA $764F"
-    "AND #$F8"
-    "ORA #$06"
-    "STA $764F"
+    "ANM $764F,#$F8"
+    "ORM $764F,#$06"
     "RTN"
   ]
   sim '[ ] ]
@@ -310,9 +304,7 @@ def input-newline [emit 10 !<]
   asm [
     "LDA $7875"
     "BZ input_erase_done"
-    "SEC"
-    "SBC #$06"
-    "STA $7875"
+    "ADM $7875,#$FA"
     "LDA RT_CURSOR"
     "BZ input_erase_blank"
     "ADM RT_CURSOR,#$FF"
@@ -322,10 +314,7 @@ def input-newline [emit 10 !<]
     "SJP $ED4D"
     "RIE"
     "POP U"
-    "LDA $7875"
-    "SEC"
-    "SBC #$06"
-    "STA $7875"
+    "ADM $7875,#$FA"
     "input_erase_done:"
     "RTN"
   ]
@@ -412,9 +401,7 @@ def GFX_CURSOR_ENA 30836
     "LDA #$9B"
     "gfx_cursor_ok:"
     "STA $7875"
-    "LDA $7874"
-    "ORA #$01"
-    "STA $7874"
+    "ORM $7874,#$01"
     "RTN"
   ]
   sim '[ gfx-cursor-sim n ] ]

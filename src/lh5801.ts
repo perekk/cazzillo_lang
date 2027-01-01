@@ -6612,7 +6612,16 @@ function outlineSize(line: string): number {
     const [, op, operand] = m;
     if (operand === "") return 1;
     if (op === "SJP" || op === "JMP") return 3;
+    if (op === "POP" || op === "PSH") return 2;
+    if (op === "DW") return 2;
+    if (op === "DB") {
+        return operand.startsWith("\"")
+            ? operand.length - 2
+            : operand.split(",").length;
+    }
     if (/^(ADM|ANM|ORM|EORM)$/.test(op)) return 4;
+    if (/^[XYU][HL],#/.test(operand)) return 2; // LD/CPA rH/rL,#imm
+    if (/^(LDX|LDY|LDU)$/.test(op)) return 2;
     if (operand.startsWith("#")) return 2;
     if (/^[A-Z][HL]?$/.test(operand)) return op.length > 3 ? 2 : 1;
     if (operand.startsWith("(")) return 1;
@@ -6624,7 +6633,7 @@ function outlineEligible(line: string): boolean {
         && !/^(REC|SEC)$/.test(line)) return false;
     // Threaded helpers read their inline operand
     // through the return address: never outline one.
-    if (/^SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI|LOADSLOTWIDE|POPTOWIDE|OUTLINE)/.test(line)) {
+    if (/^SJP RT_(PUSHIMM8I|POPTOI|LOADSLOTI|PUSHADDRI|LOADSLOTWIDE|POPTOWIDE|PRINT_STRI|OUTLINE)/.test(line)) {
         return false;
     }
     return true;
@@ -7257,42 +7266,40 @@ function inlineSingleSiteCompact(
     return current;
 }
 
-// Dead runtime sweep: de-threading, the peephole and
-// single-site inlining can each remove a routine's
-// last caller after the runtime closure was computed
-// (a literal slot store goes direct and POPTOI's
-// POPTO body stays behind, 10 dead bytes in a
-// prin-variable program). A runtime routine is live
-// when a non-runtime part references it, a live
-// routine references it, it is the fallthrough
-// successor of a live routine (PUSHIMM8 into PUSHY,
-// PRINT_STR into PRINT_CORE, the STORESLOT alias
-// into POPTO), or the entry calls it (LCD_CLEAR).
-// References are code text only, comments stripped;
-// scratch cells are not routine heads and their DS
-// already DCEs by reference below.
-function sweepDeadRuntime(parts: Assembly[],
-    extraLive: Set<string>): Assembly[] {
-    const runtime = parts[3];
-    // Spans split at every RT_ label, not only routine
-    // heads: the STORESLOT alias label is not a head
-    // (de-threading inserts it where POPTOI stood), and
-    // splitting only at heads swept the POPTO body it
-    // falls through into, leaving the alias pointing
-    // at LCD_CLEAR. Internal labels split too; a live
-    // routine's branches and fallthrough keep its
-    // pieces live, a dead routine's pieces stay dead.
-    const spans: { head: string, at: number, end: number }[] = [];
+// Runtime spans split at every RT_ label, not only
+// routine heads: the STORESLOT alias label is not a
+// head (de-threading inserts it where POPTOI stood),
+// and splitting only at heads swept the POPTO body
+// it falls through into, leaving the alias pointing
+// at LCD_CLEAR. Internal labels split too; a live
+// routine's branches and fallthrough keep its pieces
+// live, a dead routine's pieces stay dead.
+interface RuntimeSpan { head: string, at: number, end: number }
+function runtimeSpans(runtime: Assembly): RuntimeSpan[] {
+    const spans: RuntimeSpan[] = [];
     runtime.forEach((line, i) => {
         const m = line.match(/^(RT_[A-Z0-9_]+):$/);
         if (m !== null) {
             spans.push({ head: m[1], at: i, end: runtime.length });
         }
     });
-    if (spans.length === 0) return parts;
     spans.forEach((span, i) => {
         if (i + 1 < spans.length) span.end = spans[i + 1].at;
     });
+    return spans;
+}
+
+// Live runtime spans: referenced from a non-runtime
+// part, referenced from a live span, the fallthrough
+// successor of a live span (PUSHIMM8 into PUSHY,
+// PRINT_STR into PRINT_CORE, the STORESLOT alias
+// into POPTO), or named by the caller (the entry's
+// LCD_CLEAR). References are code text only,
+// comments stripped.
+function liveRuntimeHeads(parts: Assembly[],
+    extraLive: Set<string>): Set<string> {
+    const runtime = parts[3];
+    const spans = runtimeSpans(runtime);
     const refsOf = (lines: Assembly): Set<string> => {
         const refs = new Set<string>();
         for (const line of lines) {
@@ -7310,15 +7317,16 @@ function sweepDeadRuntime(parts: Assembly[],
     for (const ref of refsOf([...parts[0], ...parts[1], ...parts[2]])) {
         live.add(ref);
     }
-    // Fallthrough into the first routine only when the
-    // preceding parts do not end in a return: the body
-    // ends SIE/RTN and functions/outlines RTN, so this
-    // is a guard, not the common path.
-    const before = [...parts[0], ...parts[1], ...parts[2]]
+    // Fallthrough into the first routine only when
+    // the part emitted right before the runtime does
+    // not end in a return: that is the outlines, else
+    // the functions, else the body's SIE/RTN, which
+    // the final assembly adds after the body part.
+    const before = [...parts[1], ...parts[2]]
         .filter(line => line.split(";")[0].trim() !== "");
-    const lastBefore = before[before.length - 1] ?? "";
-    if (lastBefore !== "RTN" && lastBefore !== "HLT"
-        && !lastBefore.startsWith("JMP ")) {
+    const lastBefore = before[before.length - 1] ?? "RTN";
+    if (spans.length > 0 && lastBefore !== "RTN"
+        && lastBefore !== "HLT" && !lastBefore.startsWith("JMP ")) {
         live.add(spans[0].head);
     }
     let grew = true;
@@ -7344,6 +7352,162 @@ function sweepDeadRuntime(parts: Assembly[],
             }
         });
     }
+    return live;
+}
+
+// Compact threaded literal print: prin of a string
+// literal builds the pair on the data stack (address
+// push, length push, PRINT_STR call: 12-15 bytes a
+// site depending on which threaded helpers survived
+// de-threading) for a text whose address and length
+// are known here. The threaded form is one call with
+// the pair inline, SJP RT_PRINT_STRI / DW text /
+// DB length, 6 bytes a site, plus a 20-byte helper
+// that reads the pair through the return address and
+// enters PRINT_CORE. It is a trade like the other
+// threaded helpers, so sites are counted and measured
+// first and the transform runs only on a strict byte
+// win, crediting every runtime span it orphans
+// (the sweep below then removes them). PRINT_BOOL's
+// TRUE/FALSE sites ride
+// along. A tail site the peephole already turned
+// into JMP RT_PRINT_STR becomes call plus RTN.
+// Length past 255 stays stack-form: DB holds a byte.
+function threadLiteralPrintCompact(parts: Assembly[]): Assembly[] {
+    interface Site {
+        part: number; at: number; len: number;
+        label: string; length: number; tail: boolean;
+        saving: number;
+    }
+    const sites: Site[] = [];
+    const labelRe = "(str_\\d+|RT_TRUE|RT_FALSE)";
+    parts.forEach((part, pi) => {
+        for (let i = 0; i < part.length; i++) {
+            let label: string | null = null;
+            let j = i;
+            let m = part[j].match(
+                new RegExp(`^LD YH,#${labelRe}>>8$`));
+            if (m !== null && part[j + 1] === `LD YL,#${m[1]}&255`
+                && part[j + 2] === "SJP RT_PUSHY") {
+                label = m[1];
+                j += 3;
+            } else if (part[j] === "SJP RT_PUSHADDRI"
+                && (m = (part[j + 1] ?? "").match(
+                    new RegExp(`^DW ${labelRe}$`))) !== null) {
+                label = m[1];
+                j += 2;
+            }
+            if (label === null) continue;
+            let length: number | null = null;
+            const imm = (part[j] ?? "").match(/^LDA #\$([0-9A-F]{2})$/);
+            if (imm !== null && part[j + 1] === "SJP RT_PUSHIMM8") {
+                length = parseInt(imm[1], 16);
+                j += 2;
+            } else if (part[j] === "SJP RT_PUSHIMM8I") {
+                const db = (part[j + 1] ?? "").match(
+                    /^DB \$([0-9A-F]{2})$/);
+                if (db !== null) {
+                    length = parseInt(db[1], 16);
+                    j += 2;
+                }
+            }
+            if (length === null) continue;
+            const tail = part[j] === "JMP RT_PRINT_STR";
+            if (!tail && part[j] !== "SJP RT_PRINT_STR") continue;
+            const siteBytes = part.slice(i, j + 1)
+                .reduce((sum, line) => sum + outlineSize(line), 0);
+            const newBytes = 6 + (tail ? 1 : 0);
+            sites.push({
+                part: pi, at: i, len: j + 1 - i, label,
+                length, tail, saving: siteBytes - newBytes,
+            });
+            i = j;
+        }
+    });
+    if (sites.length === 0) return parts;
+    const helper: Assembly = [
+        "RT_PRINT_STRI:",
+        "POP X", "LDA (X)+", "STA YH",
+        "LDA (X)+", "STA YL",
+        "LDA (X)+", "STA RT_LEN+1",
+        "LDA #$00", "STA RT_LEN",
+        "PSH X", "JMP RT_PRINT_CORE",
+    ];
+    const helperBytes = helper.slice(1)
+        .reduce((sum, line) => sum + outlineSize(line), 0);
+    const byPart = new Map<number, Map<number, Site>>();
+    for (const site of sites) {
+        if (!byPart.has(site.part)) byPart.set(site.part, new Map());
+        byPart.get(site.part)!.set(site.at, site);
+    }
+    const out = parts.map((part, pi) => {
+        const starts = byPart.get(pi);
+        if (starts === undefined) return [...part];
+        const lines: Assembly = [];
+        for (let i = 0; i < part.length; i++) {
+            const site = starts.get(i);
+            if (site === undefined) {
+                lines.push(part[i]);
+                continue;
+            }
+            lines.push("SJP RT_PRINT_STRI", `DW ${site.label}`,
+                `DB $${site.length.toString(16).toUpperCase()
+                    .padStart(2, "0")}`);
+            if (site.tail) lines.push("RTN");
+            i += site.len - 1;
+        }
+        return lines;
+    });
+    const at = out[3].indexOf("RT_PRINT_STR:");
+    if (at >= 0) out[3].splice(at, 0, ...helper);
+    else out[3].push(...helper);
+    // Exact trade: site savings plus every runtime
+    // span the transform orphans (the PRINT_STR
+    // prologue, and PUSHY/POPY/PUSHIMM8 bodies whose
+    // last caller was a literal site), measured with
+    // the sweep's own liveness before and after.
+    const entryLive = new Set<string>();
+    if (["EMIT", "EMIT_OWN", "PRINT_NUM",
+        "PRINT_STR", "PRINT_CORE"]
+        .some(n => usedRuntime.has(n))) {
+        entryLive.add("RT_LCD_CLEAR");
+    }
+    const liveBefore = liveRuntimeHeads(parts, entryLive);
+    const liveAfter = liveRuntimeHeads(out, entryLive);
+    let credit = 0;
+    for (const span of runtimeSpans(parts[3])) {
+        if (liveBefore.has(span.head)
+            && !liveAfter.has(span.head)) {
+            credit += parts[3].slice(span.at + 1, span.end)
+                .reduce((sum, line) => sum + outlineSize(line), 0);
+        }
+    }
+    const win = sites.reduce((sum, site) => sum + site.saving, 0)
+        + credit - helperBytes;
+    if (win <= 0) return parts;
+    return out;
+}
+
+// Dead runtime sweep: de-threading, the peephole and
+// single-site inlining can each remove a routine's
+// last caller after the runtime closure was computed
+// (a literal slot store goes direct and POPTOI's
+// POPTO body stays behind, 10 dead bytes in a
+// prin-variable program). A runtime routine is live
+// when a non-runtime part references it, a live
+// routine references it, it is the fallthrough
+// successor of a live routine (PUSHIMM8 into PUSHY,
+// PRINT_STR into PRINT_CORE, the STORESLOT alias
+// into POPTO), or the entry calls it (LCD_CLEAR).
+// References are code text only, comments stripped;
+// scratch cells are not routine heads and their DS
+// already DCEs by reference below.
+function sweepDeadRuntime(parts: Assembly[],
+    extraLive: Set<string>): Assembly[] {
+    const runtime = parts[3];
+    const spans = runtimeSpans(runtime);
+    if (spans.length === 0) return parts;
+    const live = liveRuntimeHeads(parts, extraLive);
     if (spans.every(span => live.has(span.head))) return parts;
     const kept: Assembly = runtime.slice(0, spans[0].at);
     for (const span of spans) {
@@ -7433,6 +7597,11 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
                 ];
             }
         }
+        // Threaded literal prin sites when they repay
+        // the helper (see threadLiteralPrintCompact).
+        [body, functions, outlined, runtime] =
+            threadLiteralPrintCompact(
+                [body, functions, outlined, runtime]);
         // Inline single-site runtime routines (see
         // inlineSingleSiteCompact), then outline: a
         // sequence the inlining repeats can still be
@@ -7557,7 +7726,73 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // reached through SJP, so both keep the full
     // entry by construction. Printing calls
     // RT_LCD_CLEAR from the entry itself.
-    const usesStacks = !residentUFree && (prints
+    //
+    // Hardware-stack-only programs (beep, angle mode:
+    // ROM calls and PSH/POP U preservation, no data
+    // stack traffic, no runtime) also run on the
+    // caller's stack: the ROM routines nest there as
+    // they do from BASIC, U is preserved by the
+    // wrappers, and the entry's 11-byte relocation
+    // plus data-stack load leaves. The static call
+    // depth must be small and acyclic -- a recursive
+    // program names RT_STACK_GUARD and data-stack
+    // traffic, so it keeps the relocated stack and
+    // its guard by construction.
+    let hwOnlyEntry = false;
+    {
+        const code = [...body, ...functions, ...outlined]
+            .map(line => line.split(";")[0]);
+        const dataTraffic = runtimeSpans(runtime).length > 0
+            || code.some(line =>
+                /\(U\)|\b(UH|UL)\b|\b(INC|DEC) U\b|\bLDU\b|\bLDX U\b|\bRT_/
+                    .test(line));
+        if (!dataTraffic && !prints) {
+            // Call graph over body and fn_ spans; SJP
+            // adds a frame, a tail JMP reuses it, a
+            // ROM call is a leaf frame.
+            const spans = new Map<string, string[]>();
+            spans.set("", body.map(l => l.split(";")[0]));
+            let current: string[] | null = null;
+            for (const line of [...functions, ...outlined]) {
+                const m = line.match(/^(fn_\d+|RT_OUTLINE_\d+):/);
+                if (m !== null) {
+                    current = [];
+                    spans.set(m[1], current);
+                } else if (current !== null) {
+                    current.push(line.split(";")[0]);
+                }
+            }
+            const depth = new Map<string, number>();
+            const visiting = new Set<string>();
+            let cyclic = false;
+            const visit = (name: string): number => {
+                if (depth.has(name)) return depth.get(name)!;
+                if (visiting.has(name)) { cyclic = true; return 0; }
+                visiting.add(name);
+                let best = 0;
+                for (const line of spans.get(name) ?? []) {
+                    const call = line.match(
+                        /^(SJP|JMP) (fn_\d+|RT_OUTLINE_\d+|\$[0-9A-F]+)$/);
+                    const vej = /^VEJ \$/.test(line);
+                    if (call !== null && call[2].startsWith("$")) {
+                        best = Math.max(best, 1);
+                    } else if (call !== null
+                        && spans.has(call[2])) {
+                        best = Math.max(best,
+                            (call[1] === "SJP" ? 1 : 0)
+                            + visit(call[2]));
+                    } else if (vej) {
+                        best = Math.max(best, 1);
+                    }
+                }
+                visiting.delete(name);
+                depth.set(name, best);
+                return best;
+            };
+            hwOnlyEntry = !cyclic && visit("") <= 4 && !cyclic;
+        }
+    }
+    const usesStacks = !residentUFree && !hwOnlyEntry && (prints
         || /\b(SJP|PSH|POP|RTN|VEJ|VNC|VC|VNH|VH|VNZ|VZ|VV)\b/
             .test(emittedCode)
         || /\(U\)|\b(UH|UL)\b|\b(INC|DEC) U\b|\bLDU\b|\bLDX U\b/

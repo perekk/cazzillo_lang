@@ -154,6 +154,10 @@ for (const [name, source, expected] of cases) {
     const built = await compileSharp(S + `prin "HELLO"`, true);
     check("no RT_CH in prin string", !/\bRT_CH\b/.test(built.asm));
     check("cursor one byte", /RT_CURSOR: DS 1/.test(built.asm));
+    const beep = await compileSharp(S + `beep`, true);
+    check("beep hw-only entry, no LDS", !/^LDS /m.test(beep.asm),
+        `(${beep.binary!.length} bytes)`);
+    check("prin keeps relocated stack", /^LDS /m.test(built.asm));
     const v = await compileSharp(S + `'x 42 prin x`, true);
     check("no dead POPTO in prin var compact",
         !/^RT_POPTO:/m.test(v.asm), `(${v.binary!.length} bytes)`);
