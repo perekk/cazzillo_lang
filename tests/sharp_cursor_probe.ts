@@ -277,10 +277,13 @@ prin sum
         !each.asm.includes("RT_GE16:"));
 }
 
-// Two resident cursors (Y + U) and the down-count
-// form: two arrays written by the counter in one
+// Two resident cursors and the down-count form:
+// two arrays written by the counter in one
 // straight-line loop, counter value after the loop,
-// and stack traffic after it (U restored).
+// and stack traffic after it (U restored). A body
+// that never reads the counter counts trips in UL
+// with LOP and keeps the cursors in X + Y; a body
+// that reads it keeps the X counter and Y + U.
 await runCheck("two arrays one loop resident YU", `include "lib/std.cazz"
 'a array 40 Byte
 'b array 40 Byte
@@ -336,13 +339,14 @@ while i < 76 [
 ]
 prin i
 `, compact);
-    check(`two-area scroll resident U${tag}`,
+    check(`two-area scroll resident XY LOP${tag}`,
         two.asm.includes("PSH U")
-        && two.asm.includes("LDA (U)")
-        && two.asm.includes("POP U"));
+        && two.asm.includes("LDA (X)+")
+        && two.asm.includes("LOP counted_body")
+        && two.asm.includes("POP U")
+        && !two.asm.includes("DEC XL"));
     check(`two-area scroll down-count${tag}`,
-        two.asm.includes("DEC XL")
-        && !two.asm.split("counted_body")[1]
+        !two.asm.split("counted_body")[1]
             .split("counted_end")[0].includes("SJP"));
     // Post-inc/dec fold + direct register init:
     // no cursor cell load/store in the loop init.
@@ -351,8 +355,9 @@ prin i
         && two.asm.includes("STA (Y)-"));
     check(`two-area scroll direct init${tag}`,
         !/STA xslot_\d/.test(two.asm)
-        && two.asm.includes("LD YL,#$4D")
-        && two.asm.includes("LD XL,#$4C"));
+        && two.asm.includes("LD XL,#$4D")
+        && two.asm.includes("LD YL,#$FD")
+        && two.asm.includes("LD UL,#$4B"));
     // Tail nibble swap is AEX, slot peek/poke direct.
     const tail = await compileSharp(`include "lib/sharp.cazz"
 's peek 28748
@@ -371,8 +376,9 @@ prin s
 // and the down-count register from constants, a
 // proven zero trip emits no loop at all, and a
 // stackless resident scroll pays no entry stack
-// relocation. Speed keeps page-apart areas in Y+U;
-// compact shares one cursor with a YH walk.
+// relocation. Speed keeps page-apart areas in X+Y
+// with the trip counter in UL (LOP); compact shares
+// one cursor with a YH walk and still counts in UL.
 await runCheck("known start nonzero", `include "lib/std.cazz"
 'a array 50 Byte
 'sum 0
@@ -417,8 +423,93 @@ poke 28928 [[edge2 shl 4] bor [edge2 shr 4]]
         && !scroll.asm.includes("PSH U"));
     check(`page-apart cursor form${tag}`, compact
         ? scroll.asm.includes("INC YH")
-        : scroll.asm.includes("LDA (U)+")
+            && scroll.asm.includes("LOP counted_body")
+        : scroll.asm.includes("LDA (X)+")
+            && scroll.asm.includes("LDA (Y)+")
+            && scroll.asm.includes("LOP counted_body")
             && !scroll.asm.includes("INC YH"));
+}
+
+// LOP guard with an unproven start: the start
+// comes from peek/arithmetic, so the guard computes
+// trips - 1 into UL (DEA / STA UL) and zero trips
+// skip with the counter slot untouched. Affine
+// poke is the straight-line resident shape here;
+// array change carries a bounds branch in the body.
+await runCheck("lop unknown start", `include "lib/std.cazz"
+poke 19999 40
+'i [peek 19999] !n
+while i < 50 [poke 20000 + i 7 i: i + 1]
+prin i prin " " prin peek 20049
+`);
+await runCheck("lop unknown zero trip", `include "lib/std.cazz"
+poke 19999 80
+'i [peek 19999] !n
+while i < 76 [poke 20000 + i 7 i: i + 1]
+prin i prin " " prin peek 20000
+`);
+await runCheck("lop unknown start at limit", `include "lib/std.cazz"
+poke 19999 76
+'i [peek 19999] !n
+while i < 76 [poke 20000 + i 7 i: i + 1]
+prin i prin " " prin peek 20000
+`);
+await runCheck("lop unknown start past 255", `include "lib/std.cazz"
+'base 300
+'i base + 0
+while i < 76 [poke 20000 + i 7 i: i + 1]
+prin i prin " " prin peek 20000
+`);
+await runCheck("lop single trip", `include "lib/std.cazz"
+'i 9
+while i < 10 [poke 20000 + i 5 i: i + 1]
+prin i prin " " prin peek 20009
+`);
+await runCheck("lop nested in counted loop", `include "lib/std.cazz"
+'i 0
+loop j 3 [
+  i: 0
+  while i < 10 [poke 20000 + i j !< i: i + 1]
+]
+prin peek 20009 prin " " prin i
+`);
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : " speed";
+    const unknown = await compileSharp(`include "lib/std.cazz"
+poke 19999 40
+'i [peek 19999] !n
+while i < 50 [poke 20000 + i 7 i: i + 1]
+prin i
+`, compact);
+    check(`lop unknown guard DEA STA UL${tag}`,
+        unknown.asm.includes("DEA")
+        && unknown.asm.includes("STA UL")
+        && unknown.asm.includes("LOP counted_body")
+        && unknown.asm.includes("PSH U")
+        && unknown.asm.includes("POP U"));
+    // One cursor: Y cursor, UL counter, no X cursor.
+    const one = await compileSharp(`include "lib/sharp.cazz"
+'i 0
+while i < 76 [poke 28749 - i peek 28748 - i i: i + 1]
+prin i
+`, compact);
+    check(`lop one cursor Y${tag}`,
+        one.asm.includes("LDA (Y)+")
+        && one.asm.includes("LOP counted_body")
+        && !one.asm.includes("DEC XL"));
+    // Body reads the counter: no LOP, the X counter
+    // and the old Y + U cursor allocation stay.
+    const reads = await compileSharp(`include "lib/sharp.cazz"
+'i 0
+while i < 76 [
+  poke 28749 - i [peek 28748 - i] + i !<
+  poke 29005 - i peek 29004 - i
+  i: i + 1
+]
+prin i
+`, compact);
+    check(`counter read keeps X counter${tag}`,
+        !reads.asm.includes("LOP counted_body"));
 }
 
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);

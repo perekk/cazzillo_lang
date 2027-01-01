@@ -2397,13 +2397,40 @@ function compileCountedWhile(
     // doubt keeps the cell form: Y and U are scratch
     // and stack everywhere else.
     let resident: { init: Assembly, advance: Assembly,
-        restore: Assembly, skipInit: Assembly[] } | null = null;
+        restore: Assembly, skipInit: Assembly[],
+        lop: boolean } | null = null;
+    // LOP allocation: a down-count loop whose body
+    // never reads the counter can count trips in UL
+    // with the LH5801 LOP instruction (decrement UL,
+    // branch back while the old value was nonzero:
+    // 11 cycles taken against DEC XL + BNZ at 16),
+    // freeing X for the second resident cursor. The
+    // cursors then live in X and Y (one cursor: Y)
+    // and U is saved around the loop like the old
+    // second-cursor form. Any X or U touch in the
+    // body outside the cursor sites keeps the old
+    // Y/U allocation and X counter, so this is a
+    // pure register-allocation choice, never a
+    // semantic one. The body-length bound keeps the
+    // backward LOP offset inside its 255-byte range
+    // (40 short straight-line instructions at most).
+    const lopCandidate = cursors !== null
+        && stepImm === 1 && limitImm !== null
+        && limitImm >= 1 && limitImm <= 255
+        && bodyLines.length <= 40
+        && !bodyLines.some((line) =>
+            line === "LDA XH" || line === "LDA XL"
+            || /(^| )(XH|XL|UH|UL)( |$|,)|\(X\)|\(U\)|^(INC|DEC) [XU]$/
+                .test(line));
     if (cursors !== null
         && cursors.cursorCells.length >= 1
         && cursors.cursorCells.length <= 2
         && cursors.cursorCells.every(
             (c) => Math.abs(c.amount) <= 4)) {
-        const regs = ["Y", "U"];
+        const regs = lopCandidate
+            ? (cursors.cursorCells.length === 2
+                ? ["X", "Y"] : ["Y"])
+            : ["Y", "U"];
         const cells = cursors.cursorCells;
         const out: Assembly = [];
         const pos = cells.map(() => ({ high: 0, off: 0 }));
@@ -2551,7 +2578,7 @@ function compileCountedWhile(
             advanceOut.length = 0;
             for (let i = 0; i + 2 < combined.length; i++) {
                 const m = combined[i].match(
-                    /^(LDA|STA) \(([YU])\)$/);
+                    /^(LDA|STA) \(([XYU])\)$/);
                 if (m && combined[i + 1]
                         .match(new RegExp(
                             `^(INC|DEC) ${m[2]}H$`))
@@ -2581,8 +2608,9 @@ function compileCountedWhile(
             const direct = cells.every(
                 (c) => cursors.cellInit.has(c.cell));
             resident = {
+                lop: lopCandidate,
                 init: [
-                    ...(cells.length === 2
+                    ...(cells.length === 2 || lopCandidate
                         ? ["PSH U ; resident cursor U"] : []),
                     ...(direct
                         ? cells.flatMap((c, k) =>
@@ -2592,12 +2620,13 @@ function compileCountedWhile(
                             `LDA ${c.cell}`, `STA ${regs[k]}H`,
                             `LDA ${c.cell}+1`,
                             `STA ${regs[k]}L`])),
-                ].map((line) => cells.length === 2
+                ].map((line) => (cells.length === 2
+                        || lopCandidate)
                     && /\b(UH|UL)\b/.test(line)
                     && !line.includes("; resident cursor U")
                     ? `${line} ; resident cursor U` : line),
                 advance: advanceOut,
-                restore: cells.length === 2
+                restore: cells.length === 2 || lopCandidate
                     ? ["POP U ; resident cursor U"] : [],
                 skipInit: direct ? cells.map((c) =>
                     cursors.cellInit.get(c.cell)!.lines) : [],
@@ -2719,6 +2748,14 @@ function compileCountedWhile(
         && limitImm <= 255 && spilled.length <= 40
         && !spilled.some((line) =>
             line === "LDA XH" || line === "LDA XL");
+    // LOP form of the down-count: UL starts at
+    // trips - 1, because LOP branches while the
+    // value before its decrement was nonzero, so a
+    // single trip starts UL at zero and falls
+    // through after the body. UH is don't-care:
+    // LOP reads UL alone and the saved U is
+    // restored after the loop.
+    const lopCount = downCount && resident!.lop;
     const done = newLabel("counted_done");
     // Cursor init minus the cells a resident cursor
     // initialises straight into its register.
@@ -2738,12 +2775,18 @@ function compileCountedWhile(
         ...(resident?.init ?? []),
         ...(downCount
             ? startImm !== null
-                ? [`LD XL,${imm(limitImm! - startImm)}`]
+                ? [lopCount
+                    ? `LD UL,${imm(limitImm! - startImm - 1)} ; resident cursor U`
+                    : `LD XL,${imm(limitImm! - startImm)}`]
                 : [...(def.out === "byte" ? []
                     : [`LDA ${slot}`, `BNZ ${end}`]),
                     "SEC", `LDA ${imm(limitImm!)}`,
                     `SBC ${slot}+1`, `BNC ${end}`,
-                    `BZ ${end}`, "STA XL"]
+                    `BZ ${end}`,
+                    ...(lopCount
+                        ? ["DEA",
+                            "STA UL ; resident cursor U"]
+                        : ["STA XL"])]
             : startImm !== null
             ? [`LD XH,${imm(startImm >> 8)}`,
                 `LD XL,${imm(startImm)}`]
@@ -2763,7 +2806,9 @@ function compileCountedWhile(
             : cursors?.cursorAdvance ?? []),
         ...(cursors?.advance ?? []),
         ...(downCount
-            ? ["DEC XL", `BNZ ${bodyLabel}`,
+            ? [...(lopCount
+                ? [`LOP ${bodyLabel} ; resident cursor U`]
+                : ["DEC XL", `BNZ ${bodyLabel}`]),
                 // Completion stores the limit's low
                 // byte only: the guard already proved
                 // the slot's high byte zero (a Byte
