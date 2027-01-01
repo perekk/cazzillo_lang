@@ -222,6 +222,11 @@ type CursorSite = {
     // remaining count past zero into wrap territory,
     // while X < len is the plain trap exactly.
     lenSlot: string | null,
+    // Bounds proven at compile time: the array's
+    // length is a known literal at least the counted
+    // limit, so counter < limit <= len at every
+    // change site and the trap test is dead.
+    boundsProven: boolean,
     yOffset: number,
     // Peek/poke sites a whole page apart (the two
     // display areas) share one cursor cell; YH
@@ -229,6 +234,19 @@ type CursorSite = {
     yHighOffset: number,
 };
 let cursorSites = new Map<Token, CursorSite>();
+// Arrays whose length is a compile-time literal: a
+// top-level `'flags array 500 Byte` (or array block)
+// never reassigned anywhere in the program or a
+// reachable body, with no computed-address poke or
+// set_arrow that could rewrite its length slot.
+// Registered as the top-level statements compile, in
+// execution order, so a loop above the definition
+// never sees the proof. Cleared before function
+// bodies compile (their call time is unknown).
+let knownArrayLen = new Map<VarDefinitionValue, number>();
+let unsafeArrayDefs = new Set<VarDefinitionValue>();
+let pokeUnsafe = false;
+let statementDepth = 0;
 
 function newLabel(prefix: string): string {
     return `${prefix}_${labelIndex++}`;
@@ -1519,6 +1537,89 @@ function directSlotStore(
                 "LDA #$00", `STA ${slot}`];
         }
     }
+    // Sum of words and a constant into a slot
+    // (`prime: [i + i] + 3`, `k: i + prime`): byte
+    // ADC chains from slots and the X-resident
+    // counter, no stack ADD16 round trip. Terms are
+    // Byte/Number words; casts do not change the
+    // low bytes kept.
+    {
+        let expr = value;
+        while (expr.type.startsWith("cast_")) {
+            expr = unwrapGroup(expr.childs[0]);
+        }
+        if (expr.type === "plus" && expr.childs.length === 2) {
+            const terms: { hi: string, lo: string }[] = [];
+            let constant = 0;
+            let okSum = true;
+            const collect = (t: Token) => {
+                let u = unwrapGroup(t);
+                while (u.type.startsWith("cast_")) {
+                    u = unwrapGroup(u.childs[0]);
+                }
+                if (u.type === "plus" && u.childs.length === 2) {
+                    collect(u.childs[0]);
+                    collect(u.childs[1]);
+                    return;
+                }
+                if (u.type === "literal" && u.out !== "string"
+                    && u.out !== "bool") {
+                    const v = parseLiteralBigInt(u.txt);
+                    if (v < 0n || v > 65535n) { okSum = false; return; }
+                    constant = (constant + Number(v)) & 0xffff;
+                    return;
+                }
+                const src = slotWordDef(u) ?? (
+                    u.type === "word" && u.childs.length === 0
+                    && registerVar !== null
+                    && getWordDefinition(u.context, u.txt)
+                        === registerVar
+                    ? registerVar : null);
+                if (src === null) { okSum = false; return; }
+                if (src === registerVar) {
+                    terms.push({ hi: "XH", lo: "XL" });
+                } else {
+                    const from = slotLabel(src);
+                    terms.push({
+                        hi: src.out === "number" ? from : "#$00",
+                        lo: `${from}+1` });
+                }
+            };
+            collect(expr);
+            if (okSum && terms.length >= 1
+                && (terms.length >= 2 || constant !== 0)) {
+                const imm = (b: number) =>
+                    `#$${(b & 0xff).toString(16)
+                        .toUpperCase().padStart(2, "0")}`;
+                // Term by term full-width: an ADC
+                // chain on the low byte alone loses
+                // the intermediate carry when a later
+                // add does not overflow again.
+                const lines: Assembly = [
+                    `LDA ${terms[0].lo}`, `STA ${slot}+1`,
+                    `LDA ${terms[0].hi}`, `STA ${slot}`];
+                for (const term of terms.slice(1)) {
+                    lines.push("REC", `LDA ${slot}+1`,
+                        `ADC ${term.lo}`, `STA ${slot}+1`,
+                        `LDA ${slot}`, `ADC ${term.hi}`,
+                        `STA ${slot}`);
+                }
+                if (constant !== 0) {
+                    lines.push("REC", `LDA ${slot}+1`,
+                        `ADC ${imm(constant)}`,
+                        `STA ${slot}+1`,
+                        `LDA ${slot}`,
+                        `ADC ${imm(constant >> 8)}`,
+                        `STA ${slot}`);
+                }
+                if (def.out === "byte"
+                    && !terms.some(t => t.lo === `${slot}+1`)) {
+                    lines.push("LDA #$00", `STA ${slot}`);
+                }
+                return lines;
+            }
+        }
+    }
     // Slot op literal into another slot (`mix: crc
     // band 32768`, `dst: src + 3`): byte operations
     // slot to slot, no load/push/runtime/store round
@@ -1650,23 +1751,133 @@ function literalAssignment(
             ? Number(value) & 0xff : Number(value) };
 }
 
+// Shift-carry fusion: `mix: crc band 32768` /
+// `crc: crc shl 1` / `if mix = 32768 [body]` -- the
+// carry out of the high-byte ADC is exactly the old
+// top bit, so the temp store and compare vanish and
+// BNC skips the body. The temp must not be read
+// again in this block (its slot keeps the plain
+// form's value only if nobody looks).
+function carryShiftFusion(
+    statements: Token[], i: number,
+): Assembly | null {
+    if (i + 2 >= statements.length) return null;
+    const [s0, s1, s2] = statements.slice(i, i + 3)
+        .map(unwrapGroup);
+    if (s0.type !== "set_word" || s1.type !== "set_word"
+        || s2.type !== "if") return null;
+    const tempDef = getWordDefinition(s0.context, s0.txt);
+    const varDef = getWordDefinition(s1.context, s1.txt);
+    if (tempDef?.type !== "value" || varDef?.type !== "value"
+        || tempDef === varDef) return null;
+    const variable = varDef as VarDefinitionValue;
+    if (variable === registerVar
+        || (variable.out !== "number"
+            && variable.out !== "byte")) return null;
+    const topBit = variable.out === "number" ? 32768n : 128n;
+    const band = unwrapGroup(s0.childs[0]);
+    const shl = unwrapGroup(s1.childs[0]);
+    const cond = unwrapGroup(s2.childs[0]);
+    const isVar = (t: Token) => {
+        const u = unwrapGroup(t);
+        return u.type === "word" && u.childs.length === 0
+            && getWordDefinition(u.context, u.txt) === varDef;
+    };
+    const isTemp = (t: Token) => {
+        const u = unwrapGroup(t);
+        return u.type === "word" && u.childs.length === 0
+            && getWordDefinition(u.context, u.txt) === tempDef;
+    };
+    if (band.type !== "band" || band.childs.length !== 2
+        || !isVar(band.childs[0])
+        || literalShiftCount(band.childs[1]) !== topBit) return null;
+    if (shl.type !== "shl" || shl.childs.length !== 2
+        || !isVar(shl.childs[0])
+        || literalShiftCount(shl.childs[1]) !== 1n) return null;
+    if (cond.type !== "eq" || cond.childs.length !== 2
+        || !isTemp(cond.childs[0])
+        || literalShiftCount(cond.childs[1]) !== topBit) return null;
+    // Temp dead after the if, in this block.
+    let tempRead = false;
+    const scan = (t: Token) => {
+        if (t.type === "word" && t.childs.length === 0
+            && getWordDefinition(t.context, t.txt) === tempDef) {
+            tempRead = true;
+        }
+        for (const child of t.childs) scan(child);
+    };
+    scan(s2.childs[1]);
+    for (const rest of statements.slice(i + 3)) scan(rest);
+    if (tempRead) return null;
+    const slot = slotLabel(variable);
+    const done = newLabel("carry_shift_done");
+    return [
+        "REC", `LDA ${slot}+1`, `ADC ${slot}+1`,
+        `STA ${slot}+1`,
+        ...(variable.out === "number"
+            ? [`LDA ${slot}`, `ADC ${slot}`, `STA ${slot}`]
+            : []),
+        `BNC ${done}`,
+        ...compileNode(s2.childs[1]),
+        ...discardWords(valueWords(s2.childs[1])),
+        `${done}:`,
+    ];
+}
+
 function compileStatements(
     statements: Token[], keepLastValue: boolean,
 ): Assembly {
     const lines: Assembly = [];
-    statements.forEach((child, i) => {
+    statementDepth++;
+    for (let i = 0; i < statements.length; i++) {
+        const child = statements[i];
         const stmt = unwrapGroup(child);
+        const fused = carryShiftFusion(statements, i);
+        if (fused !== null) {
+            lines.push(...fused);
+            i += 2;
+            continue;
+        }
         const known = stmt.type === "while"
             ? literalAssignment(statements[i - 1]) : null;
         const counted = known !== null
             ? compileCountedWhile(stmt, known) : null;
         lines.push(...(counted ?? compileNode(child)));
+        // A top-level literal array definition proves
+        // its length from here on (see knownArrayLen).
+        if (statementDepth === 1 && functionStack.length === 0
+            && !pokeUnsafe && stmt.type === "lit_word") {
+            const def = getWordDefinition(stmt.context, stmt.txt);
+            const init = stmt.childs[0] !== undefined
+                ? unwrapGroup(stmt.childs[0]) : undefined;
+            if (def?.type === "value" && init !== undefined
+                && !unsafeArrayDefs.has(
+                    def as VarDefinitionValue)) {
+                let len: number | null = null;
+                if (init.type === "array"
+                    && init.childs.length >= 1) {
+                    const n = unwrapGroup(init.childs[0]);
+                    if (n.type === "literal"
+                        && n.out !== "string" && n.out !== "bool") {
+                        const v = parseLiteralBigInt(n.txt);
+                        if (v >= 0n && v <= 65535n) len = Number(v);
+                    }
+                } else if (init.type === "array_block") {
+                    len = init.childs.length;
+                }
+                if (len !== null) {
+                    knownArrayLen.set(
+                        def as VarDefinitionValue, len);
+                }
+            }
+        }
         const last = i === statements.length - 1;
         const words = valueWords(child);
         if (!last || !keepLastValue) {
             lines.push(...discardWords(words));
         }
-    });
+    }
+    statementDepth--;
     return lines;
 }
 
@@ -2043,6 +2254,7 @@ function planCursors(
     body: Token[], counter: VarDefinitionValue,
     stepImm: number | null, stepDef: VarDefinitionValue | null,
     startImm: number | null = null,
+    limitImm: number | null = null,
 ): { sites: Map<Token, CursorSite>, init: Assembly,
     advance: Assembly, cursorAdvance: Assembly,
     cursorCells: { cell: string, amount: number }[],
@@ -2190,7 +2402,7 @@ function planCursors(
                     const fresh = { cell: extraSlot(2),
                         step: addr.step, kind: "peekpoke" as const,
                         elemSize: 1, elemType: "byte" as ValueType,
-                        remaining: null, lenSlot: null,
+                        remaining: null, lenSlot: null, boundsProven: false,
                         yOffset: 0, yHighOffset: 0, base: addr.base };
                     byKey.set(`pp:${addr.base}:${addr.step}`, fresh);
                     initAffine(fresh.cell, addr.base, addr.step);
@@ -2230,11 +2442,19 @@ function planCursors(
                     const base = slotLabel(
                         baseDef as VarDefinitionValue);
                     const unit = stepImm === 1;
-                    site = { cell: extraSlot(unit ? 4 : 2),
+                    const knownLen = knownArrayLen.get(
+                        baseDef as VarDefinitionValue);
+                    const boundsProven = limitImm !== null
+                        && knownLen !== undefined
+                        && knownLen >= limitImm;
+                    site = { cell: extraSlot(
+                            unit && !boundsProven ? 4 : 2),
                         step: size, kind: "array",
                         elemSize: size, elemType,
                         remaining: null,
-                        lenSlot: unit ? null : `${base}+2`,
+                        lenSlot: unit || boundsProven
+                            ? null : `${base}+2`,
+                        boundsProven,
                         yOffset: 0, yHighOffset: 0 };
                     byKey.set(key, site);
                     // cell = addr + counter*size;
@@ -2297,7 +2517,7 @@ function planCursors(
                             }
                             return lines;
                         } });
-                    if (stepImm === 1) {
+                    if (stepImm === 1 && !boundsProven) {
                         init.push("SEC", `LDA ${base}+3`,
                             startImm !== null
                                 ? `SBC ${imm(startImm)}`
@@ -2312,7 +2532,8 @@ function planCursors(
                     }
                     advanceBy(site.cell, size, 0, cursorAdvance);
                 }
-                if (t.type === "change" && stepImm === 1) {
+                if (t.type === "change" && stepImm === 1
+                    && !site.boundsProven) {
                     site.remaining = `${site.cell}+2`;
                 }
                 sites.set(t, site);
@@ -2416,7 +2637,7 @@ function compileCountedWhile(
             "LDA XL", `CPA ${slotLabel(limitDef!)}+1`,
             `BC ${end}`];
     const cursors = planCursors(
-        body, def, stepImm, stepDef, startImm);
+        body, def, stepImm, stepDef, startImm, limitImm);
     const previous = registerVar;
     const previousSites = cursorSites;
     registerVar = def;
@@ -2681,6 +2902,82 @@ function compileCountedWhile(
             };
         }
     }
+    // Stride-resident cursor: one cursor cell, a
+    // variable (or large immediate) step, and a body
+    // with no call or stack traffic keeps the cursor
+    // in Y across iterations, advanced by the step
+    // slot in the register instead of reloading and
+    // advancing its cell -- the sieve marking loop.
+    // Branches inside the body (the bounds trap) are
+    // fine: Y survives them. Any other Y/U writer
+    // keeps the cell form.
+    if (resident === null && cursors !== null
+        && (stepDef !== null
+            || (stepImm !== null && stepImm > 1))) {
+        const cells = [...new Set(
+            [...cursors.sites.values()].map(s => s.cell))];
+        const site0 = [...cursors.sites.values()][0];
+        if (cells.length === 1 && site0 !== undefined
+            && site0.yOffset === 0 && site0.yHighOffset === 0
+            && cursors.cellInit.has(cells[0])) {
+            const cell = cells[0];
+            const out: Assembly = [];
+            let okStride = true;
+            for (let i = 0; i < bodyLines.length && okStride; i++) {
+                const line = bodyLines[i];
+                if (line === `LDA ${cell}`
+                    && bodyLines[i + 1] === "STA YH"
+                    && bodyLines[i + 2] === `LDA ${cell}+1`
+                    && bodyLines[i + 3] === "STA YL") {
+                    i += 3;
+                    continue;
+                }
+                if (/^(SJP|PSH|POP) /.test(line)
+                    || line.startsWith("; nested")) {
+                    okStride = false;
+                    break;
+                }
+                if (/(^| )(YH|YL|UH|UL)( |$|,)|\(U\)|^(INC|DEC) [YU]$/
+                        .test(line)) {
+                    okStride = false;
+                    break;
+                }
+                out.push(line);
+            }
+            if (okStride) {
+                bodyLines.length = 0;
+                bodyLines.push(...out);
+                const advance: Assembly = [];
+                for (let n = 0; n < Math.abs(site0.step); n++) {
+                    if (stepDef !== null) {
+                        const stepSlot = slotLabel(stepDef);
+                        const carry = site0.step > 0
+                            ? "REC" : "SEC";
+                        const op = site0.step > 0 ? "ADC" : "SBC";
+                        advance.push(carry, "LDA YL",
+                            `${op} ${stepSlot}+1`, "STA YL",
+                            "LDA YH", `${op} ${stepSlot}`,
+                            "STA YH");
+                    } else {
+                        const amount = (site0.step * stepImm!)
+                            & 0xffff;
+                        advance.push("REC", "LDA YL",
+                            `ADC ${imm(amount)}`, "STA YL",
+                            "LDA YH", `ADC ${imm(amount >> 8)}`,
+                            "STA YH");
+                    }
+                }
+                resident = {
+                    lop: false,
+                    init: cursors.cellInit.get(cell)!.reg("Y"),
+                    advance,
+                    restore: [],
+                    skipInit: [
+                        cursors.cellInit.get(cell)!.lines],
+                };
+            }
+        }
+    }
     // Spill X around every call in the body. Threaded
     // calls carry inline DB/DW data after the SJP; the
     // POP X belongs after that data. User calls sync
@@ -2928,9 +3225,37 @@ function selfLiteralOp(
         }
         return null;
     }
+    const slot = slotLabel(def);
+    // `crc: crc bxor [[peek addr] shl 8]`: the byte
+    // lands in the high half only, one EOR on the
+    // slot instead of the stack XOR16 round trip.
+    // Cursor peek/at and slot-byte sources alike.
+    if (inner.type === "bxor" && def.out === "number") {
+        let right = unwrapGroup(inner.childs[1]);
+        while (right.type.startsWith("cast_")) {
+            right = unwrapGroup(right.childs[0]);
+        }
+        if (right.type === "shl" && right.childs.length === 2
+            && literalShiftCount(right.childs[1]) === 8n) {
+            let src = unwrapGroup(right.childs[0]);
+            while (src.type.startsWith("cast_")) {
+                src = unwrapGroup(src.childs[0]);
+            }
+            const site = (src.type === "peek" || src.type === "at")
+                ? cursorSites.get(src) : undefined;
+            if (site !== undefined && site.elemSize === 1) {
+                return [...cursorLoadY(site), "LDA (Y)",
+                    `EOR ${slot}`, `STA ${slot}`];
+            }
+            const srcDef = slotWordDef(src);
+            if (srcDef !== null && srcDef !== def) {
+                return [`LDA ${slotLabel(srcDef)}+1`,
+                    `EOR ${slot}`, `STA ${slot}`];
+            }
+        }
+    }
     const count = literalShiftCount(inner.childs[1]);
     if (count === null) return null;
-    const slot = slotLabel(def);
     const imm = (b: number) =>
         `#$${b.toString(16).toUpperCase().padStart(2, "0")}`;
     const bytes = def.out === "byte" ? [1] : [0, 1];
@@ -3017,6 +3342,26 @@ function inlineCondJumpFalse(
                     return [`LDA ${slot}+${byteIndex}`,
                         `AND ${imm(byteMask)}`, `BNZ ${label}`];
                 }
+            }
+        }
+    }
+    // Cursor byte compare: `[flags at i] = 1` inside
+    // a counted loop tests the cursor byte direct,
+    // no stack EQ16 round trip.
+    if (cond.type === "eq" && cond.childs.length === 2) {
+        const [a, b] = cond.childs.map(unwrapGroup);
+        const at = a.type === "at" || a.type === "peek" ? a
+            : b.type === "at" || b.type === "peek" ? b : null;
+        const lit = at === a ? b : a;
+        const site = at !== null ? cursorSites.get(at) : undefined;
+        if (site !== undefined && site.elemSize === 1
+            && lit.type === "literal" && lit.out !== "string"
+            && lit.out !== "bool") {
+            const v = parseLiteralBigInt(lit.txt);
+            if (v >= 0n && v <= 255n) {
+                return [...cursorLoadY(site), "LDA (Y)",
+                    ...(v === 0n ? [] : [`CPA ${imm(Number(v))}`]),
+                    `BNZ ${label}`];
             }
         }
     }
@@ -3421,6 +3766,42 @@ function compileNode(token: Token): Assembly {
                         lines.push(...maskByteIf(token));
                     }
                     return lines;
+                }
+            }
+            // Word +/- literal from a slot or the
+            // X counter (`fib n - 1`): compute into Y
+            // and push, no load/push/ADD16 round trip.
+            // Compact pays a few bytes per site for
+            // the cycle cut (measured on fib).
+            if ((token.type === "plus"
+                    || token.type === "minus")
+                && promoted === "number" && !signed) {
+                const src = slotWordDef(token.childs[0]);
+                const count = literalShiftCount(token.childs[1]);
+                const regSrc = src === null
+                    && registerVar !== null
+                    && unwrapGroup(token.childs[0]).type === "word"
+                    && getWordDefinition(
+                        unwrapGroup(token.childs[0]).context,
+                        unwrapGroup(token.childs[0]).txt)
+                        === registerVar;
+                if ((src !== null || regSrc) && count !== null
+                    && count <= 65535n) {
+                    const delta = (token.type === "plus"
+                        ? Number(count)
+                        : (-Number(count)) & 0xffff) & 0xffff;
+                    const imm = (b: number) =>
+                        `#$${(b & 0xff).toString(16)
+                            .toUpperCase().padStart(2, "0")}`;
+                    const hi = regSrc ? "XH"
+                        : src!.out === "number"
+                        ? slotLabel(src!) : "#$00";
+                    const lo = regSrc ? "XL"
+                        : `${slotLabel(src!)}+1`;
+                    return ["REC", `LDA ${lo}`,
+                        `ADC ${imm(delta)}`, "STA YL",
+                        `LDA ${hi}`, `ADC ${imm(delta >> 8)}`,
+                        "STA YH", ...PUSH_Y];
                 }
             }
             // Constant multiply/divide: Horner shift-add
@@ -4064,7 +4445,8 @@ function compileNode(token: Token): Assembly {
                     // slot, since a variable step can
                     // jump a remaining count past zero
                     // into wrap territory.
-                    ...(site.lenSlot !== null
+                    ...(site.boundsProven ? []
+                        : site.lenSlot !== null
                         ? ["LDA XH", `CPA ${site.lenSlot}`,
                             `BNC ${ok}`, `BNZ ${ok}_trap`,
                             "LDA XL", `CPA ${site.lenSlot}+1`,
@@ -6799,6 +7181,35 @@ function peepholeAsm(input: Assembly): Assembly {
                     continue;
                 }
             }
+            // Call result parked in an xslot while a
+            // slot is restored from the data stack,
+            // then pushed again: park it on the
+            // hardware stack instead (PSH/POP Y),
+            // the xslot traffic vanishes.
+            {
+                const park = line === "SJP RT_POPY"
+                    && next === "LDA YH"
+                    ? (next2.match(/^STA (xslot_\d+)(\+0)?$/)?.[1])
+                    : undefined;
+                if (park !== undefined
+                    && next3 === "LDA YL"
+                    && next4 === `STA ${park}+1`
+                    && lines[i + 5] === "SJP RT_POPTOI"
+                    && /^DW slot_\d+$/.test(lines[i + 6] ?? "")
+                    && (lines[i + 7] === `LDA ${park}`
+                        || lines[i + 7] === `LDA ${park}+0`)
+                    && lines[i + 8] === "STA YH"
+                    && lines[i + 9] === `LDA ${park}+1`
+                    && lines[i + 10] === "STA YL"
+                    && lines[i + 11] === "SJP RT_PUSHY") {
+                    out.push("SJP RT_POPY", "PSH Y",
+                        "SJP RT_POPTOI", lines[i + 6],
+                        "POP Y", "SJP RT_PUSHY");
+                    i += 11;
+                    changed = true;
+                    continue;
+                }
+            }
             // A already holds the literal a compact
             // threaded slot store is about to push
             // (only stores since the load, STA leaves A
@@ -7697,10 +8108,55 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     compact = options.compact;
     arrayBlockCount = 0;
     registerVar = null;
+    knownArrayLen = new Map();
+    unsafeArrayDefs = new Set();
+    pokeUnsafe = false;
+    statementDepth = 0;
     romRevision = sharpRomRevision(options.romRevision);
 
     markReachable(prog);
+    // Length-proof safety scan (see knownArrayLen):
+    // a reassignment of the array anywhere, a
+    // computed-address poke, or a set_arrow could
+    // rewrite the length slot behind the proof.
+    // Literal-address pokes (LCD, ROM state) cannot
+    // reach a user slot below the heap limit.
+    {
+        const scan = (t: Token) => {
+            if (t.simBody) return;
+            if (t.type === "set_word") {
+                const def = getWordDefinition(t.context, t.txt);
+                if (def?.type === "value") {
+                    unsafeArrayDefs.add(
+                        def as VarDefinitionValue);
+                }
+            }
+            if (t.type === "set_arrow") pokeUnsafe = true;
+            if (t.type === "poke") {
+                const addr = t.childs[0] !== undefined
+                    ? unwrapGroup(t.childs[0]) : undefined;
+                if (addr === undefined || addr.type !== "literal"
+                    || addr.out === "string"
+                    || addr.out === "bool") {
+                    pokeUnsafe = true;
+                } else {
+                    const v = Number(
+                        parseLiteralBigInt(addr.txt) & 0xffffn);
+                    if (v >= origin && v < heapLimit) {
+                        pokeUnsafe = true;
+                    }
+                }
+            }
+            for (const child of t.childs) scan(child);
+        };
+        scan(prog);
+        for (const signature of reachable) {
+            const body = signature.token.childs[0];
+            if (body !== undefined) scan(body);
+        }
+    }
     let body = peepholeAsm(compileBlock(prog));
+    knownArrayLen = new Map();
     let functions: Assembly = [];
     for (const signature of reachable) {
         functions.push(...compileFunction(signature));
