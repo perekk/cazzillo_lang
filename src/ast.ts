@@ -1372,6 +1372,53 @@ export type ExpansionScopeNode = {
         transportedEntries: Array<[string, { name: string }]>,
         definedNames: string[],
     },
+    // Checkpoint record of this node's template build:
+    // the counter state when its appended batch started
+    // grouping and the total counter consumption of the
+    // build. Building a template regroups its batch
+    // definitions, and nested macro expansions inside
+    // them consume the hygiene/gensym/alias counters, so
+    // which templates already exist -- and therefore
+    // which batches regroup, and how often -- is part of
+    // the numbering a compilation produces. A .caxx
+    // snapshot stores these records for every templated
+    // node (see CaxxScopeCheckpoint) instead of the
+    // templates themselves: after a restore the node is
+    // marked restored, counts as templated for ancestor
+    // search, and its template is rebuilt on demand in
+    // replay -- batch grouping starts from groupStart,
+    // so nested expansion ids land exactly where the
+    // original build put them, and the net counter
+    // effect is zero outside a replay (the snapshot
+    // counters already include the original build) and
+    // delta inside one (the original build consumed it
+    // at that point of the outer batch grouping).
+    checkpoint?: {
+        groupStart: Record<string, number>,
+        delta: Record<string, number>,
+        restored: boolean,
+    },
+    // Counter state at batch-grouping start of the build
+    // in progress, consumed by the build wrapper to
+    // record the checkpoint above.
+    groupStartCounters?: Record<string, number>,
+};
+
+// One expansion-scope trie node in a .caxx snapshot: the
+// skeleton path to every templated node, parent by index
+// into the same list (-1 for the root), the definition
+// token keying the node in its parent, and -- for a
+// templated node -- its checkpoint record. The template
+// itself is not stored: it is rebuilt on demand in
+// replay from the grouped definitions the snapshot
+// already carries, and its clone/DCE/snapshot plans are
+// structural and rebuild lazily without consuming
+// counters.
+export type CaxxScopeCheckpoint = {
+    parent: number,
+    definition: Token | undefined,
+    groupStart: Record<string, number> | undefined,
+    delta: Record<string, number> | undefined,
 };
 
 // Precomputed clone plan for a template: flat token/context
@@ -1865,6 +1912,15 @@ export type CompilerState = {
     contextIds: WeakMap<Context, number>;
     contextIdIndex: number;
     expansionScopeRoot: ExpansionScopeNode;
+    // Every scope node created this compilation, in
+    // creation order. The trie children are WeakMaps
+    // (not enumerable), so snapshot assembly walks this
+    // registry to find the templated nodes whose
+    // checkpoint records it must store.
+    expansionScopeNodes: ExpansionScopeNode[];
+    // Depth of checkpoint-template replay after a .caxx
+    // restore (see ExpansionScopeNode.checkpoint).
+    caxxReplayDepth: number;
     parameterDefaultCache: WeakMap<Token, Token>;
     // .caxx library cache switches and pending state
     // (see CaxxDelta/CaxxPending above). caxxEnabled is
@@ -1875,7 +1931,15 @@ export type CompilerState = {
     caxxEnabled: boolean;
     caxxDisk: boolean | undefined;
     caxxPending: CaxxPending | undefined;
-    caxxDelta: { fullNode: ExpansionScopeNode, delta: CaxxDelta } | undefined;
+    caxxDelta: {
+        fullNode: ExpansionScopeNode, delta: CaxxDelta,
+        // Checkpoint records of the templates the prebuild
+        // materialised, merged into the trie when the
+        // delta applies (a divergent first request never
+        // merges them, exactly as the lazy build would
+        // not have built them yet).
+        checkpoints: CaxxScopeCheckpoint[],
+    } | undefined;
     caxxOutcome: "hit" | "build" | "fallback" | "off" | undefined;
     // Reads of transported definitions during macro call
     // evaluation, verified at the end of parse() against
@@ -2258,6 +2322,8 @@ export const S: CompilerState = {
     contextIds: new WeakMap<Context, number>(),
     contextIdIndex: 0,
     expansionScopeRoot: { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() },
+    expansionScopeNodes: [],
+    caxxReplayDepth: 0,
     // Default declaration for a function parameter in the
     // expansion program, cached per parameter token so the
     // completeCode list doMacro derives has stable token
@@ -2565,6 +2631,8 @@ export function resetCompilerState() {
     // compilation: they key on this compilation's definition
     // tokens and bake in compilation-wide switches.
     S.expansionScopeRoot = { parent: undefined, definition: undefined, template: undefined, clonePlan: undefined, children: new WeakMap() };
+    S.expansionScopeNodes = [];
+    S.caxxReplayDepth = 0;
     S.parameterDefaultCache = new WeakMap();
     S.expansionDcePlans = new WeakMap();
     S.caxxEnabled = true;

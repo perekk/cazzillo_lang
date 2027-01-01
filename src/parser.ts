@@ -16,7 +16,7 @@ import {
     resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
 import type {
-    AST, CaxxDelta, CaxxPending, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, ExpansionSnapshotPlan, FunctionSignature,
+    AST, CaxxDelta, CaxxPending, CaxxScopeCheckpoint, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, ExpansionSnapshotPlan, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
     Token, TokenType,
     ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
@@ -279,7 +279,12 @@ function definitionAliasName(ownerContext: Context, name: string): string {
 }
 
 function newExpansionScopeNode(parent: ExpansionScopeNode | undefined, definition: Token | undefined): ExpansionScopeNode {
-    return { parent, definition, template: undefined, clonePlan: undefined, children: new WeakMap() };
+    const node: ExpansionScopeNode = {
+        parent, definition, template: undefined,
+        clonePlan: undefined, children: new WeakMap(),
+    };
+    S.expansionScopeNodes.push(node);
+    return node;
 }
 
 function expansionScopeNodeFor(completeCode: AST): ExpansionScopeNode {
@@ -1867,6 +1872,152 @@ function caxxWriteCounters(counters: CaxxCounters) {
     }
 }
 
+// Checkpoint records of the templated scope nodes whose
+// whole definition path belongs to the snapshot graph
+// (keptTokens): the skeleton trie to those nodes, parent
+// by index, templated nodes carrying their groupStart
+// and delta counters. A templated node whose path holds
+// a definition outside the graph -- a transient
+// substitute variant the snapshot does not carry -- is
+// left out: no future completeCode can name that token
+// identity again, and if its template is ever rebuilt
+// inside a replay batch grouping, the replay counter
+// position is the original one, so the natural rebuild
+// consumes exactly what the original build consumed.
+function collectScopeCheckpoints(
+    keptTokens: Set<Token>,
+    exclude?: Set<ExpansionScopeNode>,
+): CaxxScopeCheckpoint[] {
+    const depths = new Map<ExpansionScopeNode, number>();
+    const depthOf = (node: ExpansionScopeNode): number => {
+        let depth = depths.get(node);
+        if (depth === undefined) {
+            depth = node.parent === undefined
+                ? 0 : depthOf(node.parent) + 1;
+            depths.set(node, depth);
+        }
+        return depth;
+    };
+    const included: ExpansionScopeNode[] = [];
+    const skeleton = new Set<ExpansionScopeNode>();
+    const candidates = [S.expansionScopeRoot, ...S.expansionScopeNodes];
+    for (const node of candidates) {
+        if (node.template === undefined || node.checkpoint === undefined
+            || exclude?.has(node)) continue;
+        const path: ExpansionScopeNode[] = [];
+        let kept = true;
+        for (let current: ExpansionScopeNode | undefined = node;
+            current !== undefined; current = current.parent) {
+            path.push(current);
+            if (current.definition !== undefined
+                && !keptTokens.has(current.definition)) {
+                kept = false;
+                break;
+            }
+        }
+        if (!kept) continue;
+        included.push(node);
+        for (const ancestor of path) skeleton.add(ancestor);
+    }
+    if (included.length === 0) return [];
+    const ordered = [...skeleton]
+        .sort((a, b) => depthOf(a) - depthOf(b));
+    const indexOf = new Map(ordered.map((node, i) => [node, i]));
+    const includedSet = new Set(included);
+    return ordered.map(node => ({
+        parent: node.parent === undefined
+            ? -1 : indexOf.get(node.parent)!,
+        definition: node.definition,
+        groupStart: includedSet.has(node)
+            ? { ...node.checkpoint!.groupStart } : undefined,
+        delta: includedSet.has(node)
+            ? { ...node.checkpoint!.delta } : undefined,
+    }));
+}
+
+// Merge snapshot checkpoint records into the trie rooted
+// at root, creating skeleton nodes by definition-token
+// identity and marking templated nodes restored (their
+// template rebuilds on demand in replay). Existing
+// nodes and checkpoint records win: merging the prebuild
+// delta checkpoints over the library-end trie must not
+// overwrite a record the library parse already made.
+// Throws on a malformed list; the caller falls back to a
+// whole parse.
+function mergeScopeCheckpoints(
+    entries: CaxxScopeCheckpoint[],
+    root: ExpansionScopeNode,
+): ExpansionScopeNode[] {
+    if (!Array.isArray(entries)) {
+        throw new Error("caxx: malformed scope checkpoints");
+    }
+    entries.forEach((entry, i) => {
+        const recordOk = (entry.groupStart === undefined
+            && entry.delta === undefined)
+            || (typeof entry.groupStart === "object"
+                && typeof entry.delta === "object"
+                && CAXX_COUNTERS.every(name =>
+                    typeof entry.groupStart![name] === "number"
+                    && typeof entry.delta![name] === "number"));
+        if (entry === null || typeof entry !== "object"
+            || !Number.isInteger(entry.parent)
+            || entry.parent < -1 || entry.parent >= i
+            || (i === 0 && entry.parent !== -1)
+            || (entry.parent === -1 && entry.definition !== undefined)
+            || (entry.parent >= 0
+                && (entry.definition === undefined
+                    || typeof entry.definition.type !== "string"))
+            || !recordOk) {
+            throw new Error("caxx: malformed scope checkpoints");
+        }
+    });
+    const merged: ExpansionScopeNode[] = [];
+    entries.forEach((entry, i) => {
+        if (entry.parent === -1) {
+            merged.push(root);
+            if (entry.groupStart !== undefined
+                && root.checkpoint === undefined) {
+                root.checkpoint = {
+                    groupStart: { ...entry.groupStart },
+                    delta: { ...entry.delta! },
+                    restored: true,
+                };
+            }
+            return;
+        }
+        const parent = merged[entry.parent];
+        let node = parent.children.get(entry.definition!);
+        if (node === undefined) {
+            node = newExpansionScopeNode(parent, entry.definition);
+            parent.children.set(entry.definition!, node);
+        }
+        if (entry.groupStart !== undefined
+            && node.checkpoint === undefined) {
+            node.checkpoint = {
+                groupStart: { ...entry.groupStart },
+                delta: { ...entry.delta! },
+                restored: true,
+            };
+        }
+        merged.push(node);
+    });
+    return merged;
+}
+
+// Restore a snapshot's checkpoint trie as this
+// compilation's expansion scope trie.
+function restoreScopeCheckpoints(entries: CaxxScopeCheckpoint[]) {
+    const root: ExpansionScopeNode = {
+        parent: undefined, definition: undefined,
+        template: undefined, clonePlan: undefined,
+        children: new WeakMap(),
+    };
+    S.expansionScopeNodes = [];
+    const merged = mergeScopeCheckpoints(entries, root);
+    S.expansionScopeRoot = root;
+    if (!merged.includes(root)) S.expansionScopeNodes.push(root);
+}
+
 const builtinUnions: Array<[string, string[]]> =
     [...unionRegistry].map(([name, members]) => [name, [...members]]);
 
@@ -2124,6 +2275,12 @@ type CaxxSnapshotGraph = {
     output: string[];
     sourceCode: Array<[string, string]>;
     delta: CaxxDelta;
+    // Checkpoint records of the templates built while
+    // grouping the prefix (library-end state), and of
+    // the templates the prebuild materialised on top of
+    // them (merged only when the delta applies).
+    scopeCheckpoints: CaxxScopeCheckpoint[];
+    deltaScopeCheckpoints: CaxxScopeCheckpoint[];
 };
 
 // Build the snapshot graph for a parsed library prefix.
@@ -2191,6 +2348,29 @@ function buildCaxxSnapshotGraph(
             `caxx: library prefix too large (${prefixTokens} tokens)`);
     }
 
+    // Checkpoint records as of library end, before the
+    // prebuild: the templates grouping the prefix built,
+    // which a lazy compilation would hold at this point.
+    const libraryKeptTokens = new Set<Token>();
+    const keepLibraryToken = (token: Token) => {
+        if (libraryKeptTokens.has(token)) return;
+        libraryKeptTokens.add(token);
+        token.childs.forEach(keepLibraryToken);
+        token.syntaxElements?.forEach(keepLibraryToken);
+    };
+    keepLibraryToken(prog);
+    completeCode.forEach(keepLibraryToken);
+    for (const token of [...libraryKeptTokens]) {
+        const defaultDefinition = S.parameterDefaultCache.get(token);
+        if (defaultDefinition !== undefined) {
+            keepLibraryToken(defaultDefinition);
+        }
+    }
+    const scopeCheckpoints = collectScopeCheckpoints(libraryKeptTokens);
+    const templatedBeforePrebuild = new Set(
+        [S.expansionScopeRoot, ...S.expansionScopeNodes]
+            .filter(node => node.template !== undefined));
+
     // Prebuild the full-prefix expansion template and its
     // plans, as the first user macro expansion would.
     const deltaDiagnostics: CazzilloDiagnostic[] = [];
@@ -2242,11 +2422,14 @@ function buildCaxxSnapshotGraph(
     };
 
     // The trie chain root..full, as shadow nodes: only the
-    // full node carries its template and clone plan.
-    // Intermediate checkpoint templates are not stored: a
-    // user scope is a superset of the full prefix, and a
-    // divergent scope discards the cached template and
-    // builds for real (see caxxTemplateRequest).
+    // full node carries its template and clone plan. The
+    // intermediate checkpoint templates are not stored
+    // either, but their checkpoint records are (above and
+    // below): after a restore they rebuild on demand in
+    // replay, so a divergent scope -- which discards the
+    // cached full template and builds for real -- and a
+    // descendant scope alike regroup exactly the batches
+    // a lazy compilation would (see caxxTemplateRequest).
     const chainNodes: ExpansionScopeNode[] = [];
     for (let node: ExpansionScopeNode | undefined = fullNode;
         node !== undefined; node = node.parent) {
@@ -2365,6 +2548,12 @@ function buildCaxxSnapshotGraph(
         output,
         sourceCode: [...depSources],
         delta,
+        scopeCheckpoints,
+        // Templates the prebuild materialised beyond the
+        // library-end set, collected against the full
+        // kept-token set of the finished graph.
+        deltaScopeCheckpoints: collectScopeCheckpoints(
+            keptTokens, templatedBeforePrebuild),
     };
 
     const blockTypes = new Set([
@@ -2434,6 +2623,8 @@ function restoreCaxxSnapshot(
         || !Array.isArray(snapshot.aliasRegistry)
         || !Array.isArray(snapshot.diagnostics)
         || !Array.isArray(snapshot.output)
+        || !Array.isArray(snapshot.scopeCheckpoints)
+        || !Array.isArray(snapshot.deltaScopeCheckpoints)
         || snapshot.delta === undefined) {
         throw new Error("caxx: malformed snapshot");
     }
@@ -2465,6 +2656,11 @@ function restoreCaxxSnapshot(
     }
 
     S.expansionScopeRoot = nodes[0];
+    S.expansionScopeNodes = [...nodes];
+    // Library-end checkpoint trie over the main chain:
+    // skeleton nodes merge by definition identity, so a
+    // checkpoint on the chain lands on its chain node.
+    mergeScopeCheckpoints(snapshot.scopeCheckpoints, nodes[0]);
     S.parameterDefaultCache = new WeakMap(snapshot.parameterDefaults);
     S.expansionDcePlans = new WeakMap(snapshot.dcePlans);
     S.expansionSnapshotPlans = new WeakMap(snapshot.snapshotPlans);
@@ -2488,7 +2684,10 @@ function restoreCaxxSnapshot(
     for (const [path, source] of snapshot.sourceCode) {
         S.sourceCode[path] = source;
     }
-    S.caxxDelta = { fullNode, delta: snapshot.delta };
+    S.caxxDelta = {
+        fullNode, delta: snapshot.delta,
+        checkpoints: snapshot.deltaScopeCheckpoints,
+    };
     snapshot.prog.loc = { row: 1, col: 1, filename: entryFilename };
     reportProgress({
         phase: "parsing", macrosExpanded: S.macroExpansionIndex,
@@ -2566,6 +2765,12 @@ function caxxTemplateRequest(node: ExpansionScopeNode) {
         unionRegistry.set(name, [...members]);
     }
     if (delta.multiPostfixDefined) S.multiPostfixDefined = true;
+    // The templates the prebuild materialised join the
+    // trie as restored checkpoints: their consumption is
+    // in the delta just applied, so rebuilding one on
+    // demand replays net-zero, exactly as reusing the
+    // lazy build's template would consume nothing.
+    mergeScopeCheckpoints(pending.checkpoints, S.expansionScopeRoot);
     caxxDebug("prebuild delta applied");
 }
 
@@ -2625,10 +2830,12 @@ function readCaxxDepSource(path: string): string | undefined {
 // A program snapshot is taken at the end of parse(): the
 // grouped, typechecked prog with its contexts and specs,
 // counters, alias registry, unions, transported reads,
-// diagnostics and output. No expansion template or plans:
-// downstream passes work on the grouped program, and a
-// later macro expansion builds its template from the
-// restored definitions. The key is the entry file plus
+// diagnostics and output. No expansion template or plans,
+// but the checkpoint records of the templates parse
+// built: downstream passes work on the grouped program,
+// and a later macro expansion regroups exactly the
+// batches an uncached compilation would. The key is the
+// entry file plus
 // every option that can change parsing; validity is the
 // sha256 of the entry source and the transitive include
 // closure (scanned textually, runtime included), so
@@ -2650,6 +2857,11 @@ type CaxxProgramGraph = {
     diagnostics: CazzilloDiagnostic[];
     output: string[];
     sourceCode: Array<[string, string]>;
+    // Checkpoint records of every templated scope node
+    // at snapshot time, so the restored trie regroups
+    // exactly the batches an uncached compilation would
+    // (see ExpansionScopeNode.checkpoint).
+    scopeCheckpoints: CaxxScopeCheckpoint[];
 };
 
 type CaxxProgramBuild = {
@@ -2773,9 +2985,11 @@ function restoreCaxxProgram(graph: unknown): CaxxProgramGraph {
         || typeof snapshot.counters !== "object"
         || !Array.isArray(snapshot.aliasRegistry)
         || !Array.isArray(snapshot.diagnostics)
-        || !Array.isArray(snapshot.output)) {
+        || !Array.isArray(snapshot.output)
+        || !Array.isArray(snapshot.scopeCheckpoints)) {
         throw new Error("caxx: malformed program snapshot");
     }
+    restoreScopeCheckpoints(snapshot.scopeCheckpoints);
     S.definitionAliasRegistry.clear();
     for (const [alias, info] of snapshot.aliasRegistry) {
         S.definitionAliasRegistry.set(alias, info);
@@ -3016,6 +3230,7 @@ function caxxGraphFromProg(
         // Reloaded from the dependency closure on a hit;
         // storing it would duplicate every source.
         sourceCode: [],
+        scopeCheckpoints: collectScopeCheckpoints(keptTokens),
     };
     const prune: CaxxPrune = (object, key, value) => {
         if (key === "scope") return undefined;
@@ -3096,10 +3311,12 @@ function abandonCaxxProgramBuild() {
 // snapshot's bulk, and the VCS library's template did
 // not fit the graph cap): the counters and registries
 // restored are the library-end state before any forced
-// prebuild, so the first macro expansion in the next
-// link or the body builds its template lazily and
-// naturally, consuming counters exactly as an uncached
-// compilation does. The entry file itself keeps the
+// prebuild, and the checkpoint records of the templates
+// grouping the link built are restored with them, so
+// the first macro expansion in the next link or the
+// body regroups exactly the batches an uncached
+// compilation would and consumes counters exactly as
+// it does. The entry file itself keeps the
 // whole-program snapshot above, so an unchanged program
 // still loads in one graph; a changed body or a sibling
 // program over the same chain loads the chain links and
@@ -3134,7 +3351,8 @@ function restoreCaxxFile(
         || typeof snapshot.counters !== "object"
         || !Array.isArray(snapshot.aliasRegistry)
         || !Array.isArray(snapshot.diagnostics)
-        || !Array.isArray(snapshot.output)) {
+        || !Array.isArray(snapshot.output)
+        || !Array.isArray(snapshot.scopeCheckpoints)) {
         throw new Error("caxx: malformed file snapshot");
     }
     for (const statement of snapshot.prog.childs) {
@@ -3143,6 +3361,7 @@ function restoreCaxxFile(
             throw new Error("caxx: file snapshot is not definitions");
         }
     }
+    restoreScopeCheckpoints(snapshot.scopeCheckpoints);
     S.definitionAliasRegistry.clear();
     for (const [alias, info] of snapshot.aliasRegistry) {
         S.definitionAliasRegistry.set(alias, info);
@@ -4534,6 +4753,72 @@ function buildExpansionScopeTemplate(
     // before the template is used or extended.
     caxxTemplateRequest(node);
     if (node.template !== undefined) return node.template;
+    const checkpoint = node.checkpoint;
+    if (checkpoint?.restored) {
+        // Replay rebuild of a checkpoint template the
+        // snapshot did not store: the batch regroups from
+        // the original groupStart counters (set inside),
+        // so nested expansion ids land where the original
+        // build put them. The net counter effect is zero
+        // at the outermost rebuild -- the snapshot
+        // counters already include the original build --
+        // and delta for a rebuild nested inside another
+        // replay batch grouping, where the original build
+        // consumed it at exactly that counter position.
+        // Diagnostics, output and transported reads the
+        // regrouping re-emits are already in the snapshot
+        // replay, so the outermost rebuild discards them.
+        const entryCounters = caxxReadCounters();
+        const nested = S.caxxReplayDepth > 0;
+        const transportedLength = S.macroTransportedReads.length;
+        S.caxxReplayDepth++;
+        try {
+            const build = () => buildExpansionScopeTemplateInner(
+                node, completeCode, vocabulary, loc);
+            const template = nested ? build()
+                : captureCaxxDiagnostics([], () =>
+                    captureCaxxOutput([], build));
+            checkpoint.restored = false;
+            return template;
+        } finally {
+            S.caxxReplayDepth--;
+            if (nested) {
+                const advanced: CaxxCounters = {};
+                for (const name of CAXX_COUNTERS) {
+                    advanced[name] = entryCounters[name]
+                        + (checkpoint.delta[name] ?? 0);
+                }
+                caxxWriteCounters(advanced);
+            } else {
+                caxxWriteCounters(entryCounters);
+                S.macroTransportedReads.length = transportedLength;
+            }
+        }
+    }
+    const entryCounters = caxxReadCounters();
+    const template = buildExpansionScopeTemplateInner(
+        node, completeCode, vocabulary, loc);
+    if (node.checkpoint === undefined) {
+        const afterCounters = caxxReadCounters();
+        const delta: CaxxCounters = {};
+        for (const name of CAXX_COUNTERS) {
+            delta[name] = afterCounters[name] - entryCounters[name];
+        }
+        node.checkpoint = {
+            groupStart: node.groupStartCounters ?? entryCounters,
+            delta,
+            restored: false,
+        };
+    }
+    return template;
+}
+
+function buildExpansionScopeTemplateInner(
+    node: ExpansionScopeNode,
+    completeCode: AST,
+    vocabulary: Vocabulary,
+    loc: Location,
+): Token {
     if (node.parent === undefined) {
         const rootContext = createNewContext(undefined);
         const astProgram: Token = {
@@ -4546,10 +4831,15 @@ function buildExpansionScopeTemplate(
         return astProgram;
     }
     // Nearest ancestor with a template (the root always
-    // builds immediately, so this terminates).
+    // builds immediately, so this terminates). A restored
+    // checkpoint node counts as templated: its template
+    // rebuilds in replay, and the batch appended here is
+    // exactly the batch the original build appended.
     let ancestor = node.parent;
     let ancestorDepth = completeCode.length - 1;
-    while (ancestor.template === undefined && ancestor.parent !== undefined) {
+    while (ancestor.template === undefined
+        && !ancestor.checkpoint?.restored
+        && ancestor.parent !== undefined) {
         ancestor = ancestor.parent;
         ancestorDepth--;
     }
@@ -4771,6 +5061,16 @@ function buildExpansionScopeTemplate(
     const scopeSignatures = new Set(completeCode
         .map(token => token.functionSignature)
         .filter(signature => signature !== undefined));
+    // Batch grouping starts here: record the counter
+    // state for the checkpoint record, or -- replaying a
+    // restored checkpoint -- restore the original one,
+    // so nested expansions in the batch allocate the
+    // ids the original build allocated.
+    if (node.checkpoint?.restored) {
+        caxxWriteCounters(node.checkpoint.groupStart);
+    } else {
+        node.groupStartCounters = caxxReadCounters();
+    }
     for (let i = ancestorDepth; i < completeCode.length; i++) {
         const definition = completeCode[i];
         const level = definition.context?.level ?? 0;

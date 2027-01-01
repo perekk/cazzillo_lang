@@ -292,6 +292,23 @@ await equivalence("dense struct example",
     await Deno.readTextFile(
         new URL("../examples/c64/177_C64_struct_dense.cazz", import.meta.url)));
 
+// Checkpoint templates built while grouping the library
+// are part of the numbering: regrouping a batch after a
+// restore consumes nested-expansion counters, so a
+// snapshot that forgets which templates existed shifts
+// every hygiene id after it. These two examples pin the
+// exact numbering in both directions (the cache once
+// consumed fewer expansions than no-cache on 101, more
+// on 61).
+await equivalence("macro hygiene example 101 linux",
+    await Deno.readTextFile(
+        new URL("../examples/core/101_C64_macro_hygiene.cazz", import.meta.url)),
+    { target: "linux" });
+
+await equivalence("peek poke as macro example 61",
+    await Deno.readTextFile(
+        new URL("../examples/c64/61_C64_peek_poke_as_macro.cazz", import.meta.url)));
+
 await equivalence("sharp real", `include "lib/sharp-real.cazz"
 'a "3" !r
 'b "4" !r

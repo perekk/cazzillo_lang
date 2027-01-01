@@ -31,7 +31,12 @@
 // rename) so parallel probe/pool workers sharing one
 // cache directory only ever read a complete file.
 
-export const CAXX_FORMAT = 3;
+// Format 4: snapshot graphs carry expansion-scope
+// checkpoint records (templated trie nodes with their
+// build counter state), so a restore reproduces the
+// template-sharing -- and therefore the hygiene/gensym
+// numbering -- of an uncached compilation.
+export const CAXX_FORMAT = 4;
 
 export type CaxxHeader = {
     magic: "caxx";
