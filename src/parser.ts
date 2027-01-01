@@ -7510,7 +7510,11 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     try {
         if (undoExpansion === undefined) {
             block.childs.push(newCall);
-            checkForUnusedCode(astProgram);
+            // Expansion program: dead initializers evaluate
+            // only inside a definition body, never for the
+            // template's transported top-level definitions
+            // (see deadInitializerMustEvaluate).
+            checkForUnusedCode(astProgram, false);
         }
 
         if (verboseLogging()) {
@@ -10213,6 +10217,187 @@ function isPureExpression(token: Token): boolean {
         default:
             return false;
     }
+}
+
+// A value definition nobody reads is dead only when its
+// initializer is pure: a pure initializer has no side
+// effect, so its value can be discarded with the
+// definition. An initializer that is not proven pure
+// must still be evaluated, result discarded, exactly
+// like an explicit drop -- the side effect is part of
+// what the written line means. This is the root rule
+// both unused-definition passes apply: the iterative
+// removal in checkForUnusedCode and the incremental
+// expansion DCE plan, where such a definition is exempt
+// from splicing. In an expansion program the rule
+// applies only inside a definition body: the template's
+// top-level definitions are transported scope, not
+// statements of the program being compiled, and
+// evaluating their initializers again at expansion time
+// would repeat (or invent) effects that belong to the
+// real execution -- a macro local reading a Syntax
+// capture is the shape that proves it. The final
+// program pass applies the rule at every level, and
+// there the transported definition's own statement is
+// the one that evaluates. Purity starts from
+// isPureExpression above, the conservative analysis
+// already used for discarding an operand, because the
+// zp backend's whole-function purity runs only later
+// and for one target family, while this semantics must
+// hold identically in the simulator and on every
+// backend.
+// In doubt the initializer evaluates. On top of
+// isPureExpression, an initializer whose only effects
+// are reads through pointers, an allocation nobody can
+// reach, or a call to a function proven pure here has
+// no observable side effect either: discarding it
+// changes no program state (arena consumption of an
+// unreachable allocation aside). Whole-function purity
+// is proven on the body as written -- parameters and
+// locals, pure expressions, either/if over pure
+// branches, calls to functions proven pure the same
+// way; a cycle (recursion, whose termination is not
+// proven), a loop, an assignment, peek, asm, a macro
+// or naked signature all answer impure.
+function isSideEffectFreeInitializer(
+    token: Token, visiting: Set<object>, locals: Set<string>,
+): boolean {
+    if (isPureExpression(token)) return true;
+    const node = unwrapGroup(token);
+    switch (node.type) {
+        case "plus":
+        case "minus":
+        case "mult":
+        case "div":
+        case "mod":
+        case "band":
+        case "bor":
+        case "bxor":
+        case "bnot":
+        case "shl":
+        case "shr":
+        case "lt":
+        case "lteq":
+        case "eq":
+        case "gt":
+        case "gteq":
+        case "and":
+        case "or":
+        case "not":
+        case "lenght":
+        case "at":
+        case "arrow":
+        case "either":
+        case "if":
+        case "while":
+        case "new":
+        case "str_join":
+        case "peek":
+        case "addr":
+            return node.childs.every(
+                (child) => isSideEffectFreeInitializer(child, visiting, locals));
+        case "array":
+            return node.childs.every((child) => isTypeToken(child)
+                || isSideEffectFreeInitializer(child, visiting, locals));
+        case "group":
+        case "block":
+        case "ref_block":
+        case "word_block":
+        case "array_block":
+            return node.childs.every(
+                (child) => isSideEffectFreeStatement(child, visiting, locals));
+        case "word": {
+            if (!node.childs.every(
+                (child) => isSideEffectFreeInitializer(child, visiting, locals))) {
+                return false;
+            }
+            const definition = getWordDefinition(node.context, node.txt);
+            // The array vocabulary word allocates an
+            // unreachable array: no observable effect
+            // beyond arena consumption, like a literal.
+            if (definition === undefined && node.txt === "array") return true;
+            if (definition?.type !== "function") return false;
+            const signature = node.functionSignature
+                ?? (definition.signatures.length === 1
+                    ? definition.signatures[0] : undefined);
+            if (signature === undefined || signature.isMacro
+                || signature.asmMacro || signature.recursive
+                || signature.token === undefined) return false;
+            if (visiting.has(signature)) return false;
+            // Names the body itself defines (parameters and
+            // locals, not nested function bodies): writes
+            // to those are not observable outside the call.
+            const bodyLocals = new Set<string>();
+            const collect = (t: Token) => {
+                if (t.type === "lit_word") bodyLocals.add(t.txt);
+                if (t.type !== "ref_block") t.childs.forEach(collect);
+            };
+            const body = signature.token.childs.length === 1
+                && signature.token.childs[0].type === "ref_block"
+                ? signature.token.childs[0].childs
+                : signature.token.childs;
+            body.forEach(collect);
+            visiting.add(signature);
+            const pure = body.every(
+                (child) => isSideEffectFreeStatement(child, visiting, bodyLocals));
+            visiting.delete(signature);
+            return pure;
+        }
+        default:
+            if (node.type.startsWith("cast_")) {
+                return node.childs.every(
+                    (child) => isSideEffectFreeInitializer(child, visiting, locals));
+            }
+            return false;
+    }
+}
+
+function isSideEffectFreeStatement(
+    token: Token, visiting: Set<object>, locals: Set<string>,
+): boolean {
+    const node = unwrapGroup(token);
+    if (node.type === "lit_word") {
+        if (node.childs.length === 0) return true;
+        if (node.childs.length !== 1) return false;
+        const initializer = node.childs[0];
+        if (initializer.grabFromStack || isTypeToken(initializer)
+            || initializer.type === "rom_array"
+            || initializer.type === "ref_block") return true;
+        return isSideEffectFreeInitializer(initializer, visiting, locals);
+    }
+    if (node.type === "set_word") {
+        return locals.has(node.txt) && node.childs.every(
+            (child) => isSideEffectFreeInitializer(child, visiting, locals));
+    }
+    if (node.type === "inc" || node.type === "dec") {
+        return node.childs.length === 1
+            && locals.has(node.childs[0].txt);
+    }
+    if (node.type === "return") {
+        return node.childs.every(
+            (child) => isSideEffectFreeInitializer(child, visiting, locals));
+    }
+    return isSideEffectFreeInitializer(node, visiting, locals);
+}
+
+function deadInitializerMustEvaluate(
+    token: Token, def: VarDefinitionSpec | undefined,
+): boolean {
+    if (token.type !== "lit_word" || def?.type !== "value") return false;
+    // No initializer at all (synthetic binder definitions,
+    // foreach machinery): nothing to evaluate.
+    if (token.childs.length === 0) return false;
+    if (token.childs.length !== 1) return true;
+    const initializer = token.childs[0];
+    // A parameter declaration (grab/type token) and a
+    // rom-array table (constant read-only data, a root
+    // only when asm names its label) have no initializer
+    // effect to evaluate.
+    if (initializer.grabFromStack || isTypeToken(initializer)
+        || initializer.type === "rom_array"
+        || initializer.type === "cast_syntax"
+        || initializer.type === "gensym") return false;
+    return !isSideEffectFreeInitializer(initializer, new Set(), new Set());
 }
 
 function combinedLiteral(template: Token, value: bigint, outType: ValueType): Token {
@@ -14760,7 +14945,15 @@ function scanSyntaxInterpolations(
     }
 }
 
-export function checkForUnusedCode(ast: Token) {
+// deadInitializersEvaluate is true for the final
+// program, where a never-read definition with an impure
+// initializer evaluates at every level, and false for a
+// macro expansion program, where the rule applies only
+// inside a definition body (see
+// deadInitializerMustEvaluate).
+export function checkForUnusedCode(
+    ast: Token, deadInitializersEvaluate = true,
+) {
     // Shared template nodes resolve in this occurrence's
     // scope (appended definitions, overload copies), not
     // in the ancestor context they carry.
@@ -14823,7 +15016,9 @@ export function checkForUnusedCode(ast: Token) {
     collectAsm(ast);
     const romArrayAsmUsed = (name: string) =>
         asmText.some(text => text.includes(`${name}_table`));
-    const removeUnusedWord = (token: Token, inNaked = false) => {
+    const removeUnusedWord = (
+        token: Token, inNaked = false, inBody = false,
+    ) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
@@ -14832,7 +15027,8 @@ export function checkForUnusedCode(ast: Token) {
         for (let i = token.childs.length - 1; i >= 0; i--) {
             const child = token.childs[i];
             ret += removeUnusedWord(child,
-                inNaked || nakedDefinitionOf(child) !== undefined);
+                inNaked || nakedDefinitionOf(child) !== undefined,
+                inBody || token.type === "ref_block");
             if (child.type === "lit_word") {
                 if (child.childs.length === 1 && child.childs[0].grabFromStack) continue;
                 // Naked and pure runtime definitions stay:
@@ -14853,6 +15049,15 @@ export function checkForUnusedCode(ast: Token) {
                     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
                     exit();
                 }
+                // A never-read value definition whose
+                // initializer is not proven pure stays:
+                // the initializer evaluates and its result
+                // is discarded, like an explicit drop. In
+                // an expansion program only inside a
+                // definition body, never for transported
+                // top-level definitions.
+                if ((deadInitializersEvaluate || inBody)
+                    && deadInitializerMustEvaluate(child, def)) continue;
                 // Signature-level DCE for overloads: a used
                 // name keeps only the signatures actually
                 // referenced. A reference without a resolved
@@ -14958,6 +15163,14 @@ export function checkForUnusedCode(ast: Token) {
                         // is a type token without grabFromStack,
                         // unlike the scalar type words.
                         return isParameter(def.token)
+                            || ((deadInitializersEvaluate
+                                || (() => {
+                                    for (let p = def.token.parent; p !== undefined; p = p.parent) {
+                                        if (p.type === "ref_block") return true;
+                                    }
+                                    return false;
+                                })())
+                                && deadInitializerMustEvaluate(def.token, def))
                             || (def.token.childs.length === 1 && def.token.childs[0].grabFromStack) || def.reference.length > 0
                     }
                 })
@@ -15183,7 +15396,20 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
                     const naked = nakedDefinitionOf(token) !== undefined;
                     const rom = token.type === "lit_word"
                         && token.childs[0]?.type === "rom_array";
-                    const exempt = !!(grab || naked || rom);
+                    // A never-read value definition inside
+                    // a definition body whose initializer is
+                    // not proven pure is a root, as in
+                    // checkForUnusedCode on an expansion
+                    // program: when the body executes, the
+                    // initializer evaluates and its result
+                    // is discarded. A top-level template
+                    // definition is transported scope and
+                    // gets no exemption: evaluating it here
+                    // would repeat effects that belong to
+                    // the real execution.
+                    const exempt = !!(grab || naked || rom
+                        || (ownerStack[ownerStack.length - 1] !== undefined
+                            && deadInitializerMustEvaluate(token, spec)));
                     const parameter = !exempt && token.type === "lit_word"
                         && token.childs.length >= 1 && isTypeToken(token.childs[0]);
                     const parentNode = ownerStack[ownerStack.length - 1];
