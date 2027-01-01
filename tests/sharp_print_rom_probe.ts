@@ -119,6 +119,42 @@ await runCheck("number-only wrap",
 await runCheck("signed ROM",
     `include "lib/std.cazz"\nprin -32768 !sn prin " " prin -7 !sn\n`,
     "-32768 -7");
+// Compact literal print trades: a dirty literal keeps
+// the newline/high-code checks in the byte core, a
+// variable string keeps the generic 16-bit core, and
+// prin "A" pays neither the threaded helper, the
+// generic core boilerplate, nor the entry stack
+// relocation (no data-stack traffic at all).
+await runCheck("dirty literal high code",
+    `include "lib/std.cazz"\nprin "café x"\n`, "caf  x");
+await runCheck("bool literal",
+    `include "lib/std.cazz"\nprin true prin " " prin false\n`,
+    "TRUE FALSE");
+await runCheck("variable string",
+    `include "lib/std.cazz"\n's "hello world" prin s\n`,
+    "hello world");
+// Mixed literal and variable: the direct literal
+// entry must not clobber the variable length that
+// PRINT_STR falls through with.
+await runCheck("mixed literal variable",
+    `include "lib/std.cazz"\n's "world" prin "hello " prin s\n`,
+    "hello world");
+{
+    const prinA = await compileSharp(
+        `include "lib/std.cazz"\nprin "A"\n`, true);
+    check("prinA compact direct byte core",
+        prinA.asm.includes("SJP RT_PRINT_CORE_B")
+        && !prinA.asm.includes("RT_PRINT_STRI")
+        && !/\bRT_LEN\b/.test(prinA.asm)
+        && !prinA.asm.includes("LDS #"),
+        `(${prinA.sharpBytes} B)`);
+    const varStr = await compileSharp(
+        `include "lib/std.cazz"\n's "hello world" prin s\n`, true);
+    check("variable string generic core",
+        varStr.asm.includes("RT_PRINT_STR:")
+        && /\bRT_LEN\b/.test(varStr.asm),
+        `(${varStr.sharpBytes} B)`);
+}
 // Including the 3x5 library unused is DCE'd to the
 // exact base-print image.
 for (const compact of [false, true]) {

@@ -7381,29 +7381,53 @@ function liveRuntimeHeads(parts: Assembly[],
     return live;
 }
 
-// Compact threaded literal print: prin of a string
-// literal builds the pair on the data stack (address
-// push, length push, PRINT_STR call: 12-15 bytes a
-// site depending on which threaded helpers survived
+// Compact literal print: prin of a string literal
+// builds the pair on the data stack (address push,
+// length push, PRINT_STR call: 12-15 bytes a site
+// depending on which threaded helpers survived
 // de-threading) for a text whose address and length
-// are known here. The threaded form is one call with
-// the pair inline, SJP RT_PRINT_STRI / DW text /
-// DB length, 6 bytes a site, plus a 20-byte helper
-// that reads the pair through the return address and
-// enters PRINT_CORE. It is a trade like the other
-// threaded helpers, so sites are counted and measured
-// first and the transform runs only on a strict byte
-// win, crediting every runtime span it orphans
-// (the sweep below then removes them). PRINT_BOOL's
-// TRUE/FALSE sites ride
-// along. A tail site the peephole already turned
-// into JMP RT_PRINT_STR becomes call plus RTN.
-// Length past 255 stays stack-form: DB holds a byte.
+// are known here. Two measured forms replace it:
+// threaded, SJP RT_PRINT_STRI / DW text / DB length,
+// 6 bytes a site plus a helper that reads the pair
+// through the return address; and direct, LD YH/YL
+// plus LDA #length plus SJP RT_PRINT_CORE_B, 9 bytes
+// a site plus a 5-byte core entry. Direct wins the
+// few-site programs (prin "A" paid the whole helper
+// for one site), threaded wins from four sites up;
+// the exact totals decide. It is a trade like the
+// other threaded helpers, so sites are counted and
+// measured first and the transform runs only on a
+// strict byte win, crediting every runtime span it
+// orphans (the sweep below then removes them).
+// PRINT_BOOL's TRUE/FALSE sites ride along. A tail
+// site the peephole already turned into
+// JMP RT_PRINT_STR becomes call plus RTN. Length
+// past 255 stays stack-form: DB holds a byte.
+//
+// When every PRINT_STR reference is a literal site
+// being transformed, the generic core's remaining
+// entrants are all byte-length and known-clean
+// (literal sites, PRINT_NUM digits, PRINT_W2S
+// sign+digits, PRINT_BOOL): the 16-bit length test
+// and borrow decrement are boilerplate no entrant
+// can reach, and when no literal text contains a
+// newline or a code >= $80 the newline/high-code
+// checks are too (CHAR_OUT draws code 10 as a space
+// glyph and codes >= $80 as katakana depending on
+// KATAFLAGS, so a dirty literal keeps both checks;
+// the wrap test stays in every variant because
+// CHAR_OUT wraps CURSOR_PTR to zero without clearing
+// and RT_CURSOR is what distinguishes a full line
+// from an empty one). The core then counts one byte
+// in RT_PNCNT, entrants drop their RT_LEN zeroing,
+// and the RT_LEN cell DCEs when nothing else names
+// it. A variable string keeps the generic core
+// untouched: its length and content are unknown.
 function threadLiteralPrintCompact(parts: Assembly[]): Assembly[] {
     interface Site {
         part: number; at: number; len: number;
         label: string; length: number; tail: boolean;
-        saving: number;
+        bytes: number;
     }
     const sites: Site[] = [];
     const labelRe = "(str_\\d+|RT_TRUE|RT_FALSE)";
@@ -7442,25 +7466,62 @@ function threadLiteralPrintCompact(parts: Assembly[]): Assembly[] {
             if (!tail && part[j] !== "SJP RT_PRINT_STR") continue;
             const siteBytes = part.slice(i, j + 1)
                 .reduce((sum, line) => sum + outlineSize(line), 0);
-            const newBytes = 6 + (tail ? 1 : 0);
             sites.push({
                 part: pi, at: i, len: j + 1 - i, label,
-                length, tail, saving: siteBytes - newBytes,
+                length, tail, bytes: siteBytes,
             });
             i = j;
         }
     });
     if (sites.length === 0) return parts;
+    // Byte core only when transforming every
+    // PRINT_STR reference orphans the generic
+    // prologue: the remaining core entrants are then
+    // byte-length by construction. Clean only when
+    // no literal text needs the newline/high checks.
+    const printStrRefs = parts.flat()
+        .filter(line => /^(SJP|JMP) RT_PRINT_STR$/.test(line)).length;
+    const byteCore = printStrRefs === sites.length
+        && parts[3].includes("RT_PRINT_CORE:");
+    const textOf = (label: string): string =>
+        label === "RT_TRUE" ? "TRUE"
+        : label === "RT_FALSE" ? "FALSE"
+        : strings.find(s => s.label === label)?.text ?? "\n";
+    const cleanCore = byteCore && sites.every(site =>
+        [...textOf(site.label)].every(c => {
+            const code = c.charCodeAt(0) & 0xff;
+            return code !== 0x0a && code < 0x80;
+        }));
     const helper: Assembly = [
         "RT_PRINT_STRI:",
         "POP X", "LDA (X)+", "STA YH",
         "LDA (X)+", "STA YL",
-        "LDA (X)+", "STA RT_LEN+1",
-        "LDA #$00", "STA RT_LEN",
+        "LDA (X)+",
+        ...(byteCore ? ["STA RT_PNCNT"]
+            : ["STA RT_LEN+1", "LDA #$00", "STA RT_LEN"]),
         "PSH X", "JMP RT_PRINT_CORE",
     ];
     const helperBytes = helper.slice(1)
         .reduce((sum, line) => sum + outlineSize(line), 0);
+    // The direct entry sits inside the core span,
+    // past a BRA: PRINT_STR falls through into
+    // RT_PRINT_CORE with its length already in
+    // RT_LEN, and must not re-enter through the
+    // length store (a variable string printed
+    // nothing when it did).
+    const entry: Assembly = [
+        "BRA RT_PS_loop",
+        "RT_PRINT_CORE_B:",
+        ...(byteCore ? ["STA RT_PNCNT"]
+            : ["STA RT_LEN+1", "LDA #$00", "STA RT_LEN"]),
+    ];
+    const entryBytes = entry
+        .reduce((sum, line) => sum + outlineSize(line), 0);
+    const tails = sites.filter(site => site.tail).length;
+    const threadedTotal = 6 * sites.length + tails + helperBytes;
+    const directTotal = 9 * sites.length + tails + entryBytes;
+    const direct = directTotal <= threadedTotal;
+    const fixedBytes = direct ? entryBytes : helperBytes;
     const byPart = new Map<number, Map<number, Site>>();
     for (const site of sites) {
         if (!byPart.has(site.part)) byPart.set(site.part, new Map());
@@ -7476,22 +7537,89 @@ function threadLiteralPrintCompact(parts: Assembly[]): Assembly[] {
                 lines.push(part[i]);
                 continue;
             }
-            lines.push("SJP RT_PRINT_STRI", `DW ${site.label}`,
-                `DB $${site.length.toString(16).toUpperCase()
-                    .padStart(2, "0")}`);
+            if (direct) {
+                lines.push(`LD YH,#${site.label}>>8`,
+                    `LD YL,#${site.label}&255`,
+                    `LDA #$${site.length.toString(16)
+                        .toUpperCase().padStart(2, "0")}`,
+                    "SJP RT_PRINT_CORE_B");
+            } else {
+                lines.push("SJP RT_PRINT_STRI", `DW ${site.label}`,
+                    `DB $${site.length.toString(16).toUpperCase()
+                        .padStart(2, "0")}`);
+            }
             if (site.tail) lines.push("RTN");
             i += site.len - 1;
         }
         return lines;
     });
-    const at = out[3].indexOf("RT_PRINT_STR:");
-    if (at >= 0) out[3].splice(at, 0, ...helper);
-    else out[3].push(...helper);
+    let coreDelta = 0;
+    if (byteCore) {
+        // Replace the generic core span with the byte
+        // variant; entrants that zeroed RT_LEN now
+        // store the count byte straight to RT_PNCNT.
+        const runtime = out[3];
+        const coreAt = runtime.indexOf("RT_PRINT_CORE:");
+        let coreEnd = coreAt + 1;
+        while (coreEnd < runtime.length
+            && !/^RT_(?!PS_)[A-Z0-9_]+:$/.test(runtime[coreEnd])) {
+            coreEnd++;
+        }
+        const oldCoreBytes = runtime.slice(coreAt + 1, coreEnd)
+            .reduce((sum, line) => sum + outlineSize(line), 0);
+        const newCore: Assembly = [
+            "RT_PS_loop:",
+            "LDA RT_PNCNT", "BZ RT_PS_done",
+            "LDA RT_CURSOR", "CPA #$1A", "BNC RT_PS_load",
+            "SJP RT_LCD_CLEAR",
+            "RT_PS_load:", "LDA (Y)+", "ADM RT_PNCNT,#$FF",
+            ...(cleanCore ? [] : [
+                "CPA #$0A", "BZ RT_PS_newline",
+                "CPA #$80", "BNC RT_PS_out",
+                "LDA #$20", "RT_PS_out:",
+            ]),
+            "PSH U", "SJP $ED4D", "RIE", "POP U",
+            "ADM RT_CURSOR,#$01", "BRA RT_PS_loop",
+            ...(cleanCore ? [] : [
+                "RT_PS_newline:", "SJP RT_LCD_CLEAR",
+                "BRA RT_PS_loop",
+            ]),
+            "RT_PS_done:", "RTN",
+        ];
+        coreDelta = oldCoreBytes - newCore
+            .reduce((sum, line) => sum + outlineSize(line), 0);
+        runtime.splice(coreAt + 1, coreEnd - coreAt - 1, ...newCore);
+        for (const head of ["RT_PRINT_NUM:", "RT_PRINT_W2S:"]) {
+            const at = runtime.indexOf(head);
+            if (at < 0) continue;
+            for (let i = at + 1; i + 2 < runtime.length
+                && !/^RT_(?!P[NS]_)[A-Z0-9_]+:$/.test(runtime[i]);
+                i++) {
+                if (runtime[i] === "STA RT_LEN+1"
+                    && runtime[i + 1] === "LDA #$00"
+                    && runtime[i + 2] === "STA RT_LEN") {
+                    runtime.splice(i, 3, "STA RT_PNCNT");
+                    coreDelta += 5;
+                    break;
+                }
+            }
+        }
+    }
+    if (direct) {
+        const at = out[3].indexOf("RT_PRINT_CORE:");
+        out[3].splice(at + 1, 0, ...entry);
+    } else {
+        const at = out[3].indexOf("RT_PRINT_STR:");
+        if (at >= 0) out[3].splice(at, 0, ...helper);
+        else out[3].push(...helper);
+    }
     // Exact trade: site savings plus every runtime
     // span the transform orphans (the PRINT_STR
     // prologue, and PUSHY/POPY/PUSHIMM8 bodies whose
     // last caller was a literal site), measured with
-    // the sweep's own liveness before and after.
+    // the sweep's own liveness before and after, plus
+    // the byte-core shrink and the RT_LEN cell when
+    // nothing names it any more.
     const entryLive = new Set<string>();
     if (["EMIT", "EMIT_OWN", "PRINT_NUM",
         "PRINT_STR", "PRINT_CORE"]
@@ -7508,8 +7636,14 @@ function threadLiteralPrintCompact(parts: Assembly[]): Assembly[] {
                 .reduce((sum, line) => sum + outlineSize(line), 0);
         }
     }
-    const win = sites.reduce((sum, site) => sum + site.saving, 0)
-        + credit - helperBytes;
+    if (byteCore && !/\bRT_LEN\b/.test(out.flat().join("\n"))) {
+        credit += 2;
+    }
+    const newSiteBytes = (direct ? 9 : 6);
+    const win = sites.reduce((sum, site) =>
+        sum + site.bytes - newSiteBytes
+        - (site.tail ? 1 : 0), 0)
+        + credit + coreDelta - fixedBytes;
     if (win <= 0) return parts;
     return out;
 }
@@ -7774,23 +7908,54 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     // program names RT_STACK_GUARD and data-stack
     // traffic, so it keeps the relocated stack and
     // its guard by construction.
+    //
+    // Literal-print programs join them: after the
+    // compact literal transform the only runtime is
+    // LCD_CLEAR plus the print core (and its threaded
+    // helper), whose U traffic is PSH/POP preservation
+    // around ROM calls that destroy U, never data
+    // stack traffic. prin "A" paid the 11-byte entry
+    // relocation for a data stack nothing touched.
+    // The allowance is narrow by construction: print
+    // runtime spans only, no data-stack pattern in
+    // any part, no inline asm, and no ROM call
+    // outside the print runtime (a naked wrapper's U
+    // contract is not ours to assume); the depth
+    // graph below then counts runtime frames too.
     let hwOnlyEntry = false;
     {
         const code = [...body, ...functions, ...outlined]
             .map(line => line.split(";")[0]);
-        const dataTraffic = runtimeSpans(runtime).length > 0
+        const allCode = [...code,
+            ...runtime.map(line => line.split(";")[0])];
+        const printSpansOnly = prints
+            && runtimeSpans(runtime).every(span =>
+                /^RT_(LCD_CLEAR|PRINT_CORE|PRINT_CORE_B|PRINT_STRI|PS_[A-Z]+)$/
+                    .test(span.head));
+        const dataTraffic = (runtimeSpans(runtime).length > 0
+                && !printSpansOnly)
+            || allCode.some(line =>
+                line !== "PSH U" && line !== "POP U"
+                && /\(U\)|\b(UH|UL)\b|\b(INC|DEC) U\b|\bLDU\b|\bLD[XY] U\b/
+                    .test(line))
             || code.some(line =>
-                /\(U\)|\b(UH|UL)\b|\b(INC|DEC) U\b|\bLDU\b|\bLDX U\b|\bRT_/
-                    .test(line));
-        if (!dataTraffic && !prints) {
-            // Call graph over body and fn_ spans; SJP
-            // adds a frame, a tail JMP reuses it, a
-            // ROM call is a leaf frame.
+                /\bRT_/.test(line)
+                && !/^(SJP|JMP) RT_(PRINT_CORE_B|PRINT_STRI|LCD_CLEAR)$/
+                    .test(line))
+            || (prints && (emittedCode.includes("; inline asm")
+                || code.some(line =>
+                    /^(SJP|JMP) \$|^VEJ \$/.test(line))));
+        if (!dataTraffic) {
+            // Call graph over body, fn_ and runtime
+            // spans; SJP adds a frame, a tail JMP
+            // reuses it, a ROM call is a leaf frame.
             const spans = new Map<string, string[]>();
             spans.set("", body.map(l => l.split(";")[0]));
             let current: string[] | null = null;
-            for (const line of [...functions, ...outlined]) {
-                const m = line.match(/^(fn_\d+|RT_OUTLINE_\d+):/);
+            for (const line of [...functions, ...outlined,
+                ...runtime]) {
+                const m = line.match(
+                    /^([A-Za-z_][A-Za-z0-9_]*):/);
                 if (m !== null) {
                     current = [];
                     spans.set(m[1], current);
@@ -7808,7 +7973,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
                 let best = 0;
                 for (const line of spans.get(name) ?? []) {
                     const call = line.match(
-                        /^(SJP|JMP) (fn_\d+|RT_OUTLINE_\d+|\$[0-9A-F]+)$/);
+                        /^(SJP|JMP) ([A-Za-z_][A-Za-z0-9_]*|\$[0-9A-F]+)$/);
                     const vej = /^VEJ \$/.test(line);
                     if (call !== null && call[2].startsWith("$")) {
                         best = Math.max(best, 1);
@@ -7825,7 +7990,10 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
                 depth.set(name, best);
                 return best;
             };
-            hwOnlyEntry = !cyclic && visit("") <= 4 && !cyclic;
+            // The entry's own LCD_CLEAR frame counts
+            // when printing: entry -> clear -> ROM.
+            hwOnlyEntry = !cyclic
+                && Math.max(visit(""), prints ? 2 : 0) <= 4;
         }
     }
     const usesStacks = !residentUFree && !hwOnlyEntry && (prints
