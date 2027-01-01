@@ -4042,18 +4042,15 @@ function compileNode(token: Token): Assembly {
                 // Direct packed store in speed mode, bounds
                 // trap identical to CHANGE_BYTE.
                 const ok = newLabel("change_byte_ok");
-                const trap = newLabel("change_byte_trap");
                 return [
                     ...compileNode(token.childs[0]),
                     ...compileNode(token.childs[1]),
                     ...compileNode(token.childs[2]),
                     ...popTo("RT_RES"), ...popTo("RT_TMP"),
                     ...popTo("RT_LEN"), ...popTo("RT_PTR"),
-                    "LDA RT_TMP", "CPA RT_LEN", `BNC ${ok}`,
-                    `BNZ ${trap}`,
-                    "LDA RT_TMP+1", "CPA RT_LEN+1", `BNC ${ok}`,
-                    `${trap}:`, "HLT",
-                    `${ok}:`,
+                    "REC", "LDA RT_LEN+1", "SBC RT_TMP+1",
+                    "LDA RT_LEN", "SBC RT_TMP",
+                    `BC ${ok}`, "HLT", `${ok}:`,
                     "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
                     "LDA RT_PTR", "ADC RT_TMP", "STA YH",
                     "LDA RT_RES+1", "STA (Y)",
@@ -4478,6 +4475,17 @@ function shiftWord(label: string, times: number): Assembly {
         `LDA ${label}`, `ADC ${label}`, `STA ${label}`,
     ]).flat();
 }
+// Bounds trap for change: index < len, else HLT.
+// len-1-index borrows exactly when len <= index, so
+// one SBC chain replaces the two CPA comparisons
+// (16 bytes against 19, same trap).
+function boundsTrap(tag: string, index = "RT_TMP"): Assembly {
+    return [
+        "REC", "LDA RT_LEN+1", `SBC ${index}+1`,
+        "LDA RT_LEN", `SBC ${index}`,
+        `BC ${tag}_ok`, "HLT", `${tag}_ok:`,
+    ];
+}
 function popTo(label: string): Assembly {
     if (compact) return storeSlotAt(label);
     usedRuntime.add("POPTO");
@@ -4729,11 +4737,11 @@ function runtimeAsm(): Assembly {
         "RT_SHL16_zero:", ...pushImm(0), "RTN",
         "RT_SHL16_go:", "STA RT_COUNT+1",
         "LDA RT_LFT", "STA RT_RES", "LDA RT_LFT+1", "STA RT_RES+1",
-        "RT_SHL16_loop:", "LDA RT_COUNT+1", "BZ RT_SHL16_done",
+        "LDA RT_COUNT+1", "BZ RT_SHL16_done",
+        "RT_SHL16_loop:",
         "REC", "LDA RT_RES+1", "ADC RT_RES+1", "STA RT_RES+1",
         "LDA RT_RES", "ADC RT_RES", "STA RT_RES",
-        "LDA RT_COUNT+1", "DEA", "STA RT_COUNT+1",
-        "JMP RT_SHL16_loop",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_SHL16_loop",
         "RT_SHL16_done:", ...pushRes,
     ]);
     def("SHR16", [], [
@@ -4743,17 +4751,18 @@ function runtimeAsm(): Assembly {
         "RT_SHR16_zero:", ...pushImm(0), "RTN",
         "RT_SHR16_go:", "STA RT_COUNT+1",
         "LDA RT_LFT", "STA RT_RES", "LDA RT_LFT+1", "STA RT_RES+1",
-        "RT_SHR16_loop:", "LDA RT_COUNT+1", "BZ RT_SHR16_done",
+        "LDA RT_COUNT+1", "BZ RT_SHR16_done",
+        "RT_SHR16_loop:",
         "REC", "LDA RT_RES", "ROR", "STA RT_RES",
         "LDA RT_RES+1", "ROR", "STA RT_RES+1",
-        "LDA RT_COUNT+1", "DEA", "STA RT_COUNT+1",
-        "JMP RT_SHR16_loop",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_SHR16_loop",
         "RT_SHR16_done:", ...pushRes,
     ]);
     def("MUL16", [], [
         ...popBoth,
-        "LDA #$00", "STA RT_RES", "STA RT_RES+1", "STA RT_COUNT+1",
-        "RT_MUL16_loop:", "LDA RT_COUNT+1", "CPA #$10", "BC RT_MUL16_done",
+        "LDA #$00", "STA RT_RES", "STA RT_RES+1",
+        "LDA #$10", "STA RT_COUNT+1",
+        "RT_MUL16_loop:",
         // if multiplier bit0 set, res += multiplicand
         "LDA RT_RGT+1", "AND #$01", "BZ RT_MUL16_skip",
         "REC", "LDA RT_RES+1", "ADC RT_LFT+1", "STA RT_RES+1",
@@ -4764,9 +4773,8 @@ function runtimeAsm(): Assembly {
         "LDA RT_LFT", "ADC RT_LFT", "STA RT_LFT",
         "REC", "LDA RT_RGT", "ROR", "STA RT_RGT",
         "LDA RT_RGT+1", "ROR", "STA RT_RGT+1",
-        "LDA RT_COUNT+1", "INA", "STA RT_COUNT+1",
-        "JMP RT_MUL16_loop",
-        "RT_MUL16_done:", ...pushRes,
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_MUL16_loop",
+        ...pushRes,
     ]);
     // Unsigned div/mod: quotient in RT_RES, remainder in
     // RT_TMP. Divisor 0: quotient $FFFF, remainder dividend
@@ -4779,8 +4787,9 @@ function runtimeAsm(): Assembly {
         "JMP RT_DIV_done",
         `RT_${p}_go:`,
         "LDA #$00", "STA RT_RES", "STA RT_RES+1",
-        "STA RT_TMP", "STA RT_TMP+1", "STA RT_COUNT+1",
-        `RT_${p}_loop:`, "LDA RT_COUNT+1", "CPA #$10", "BC RT_DIV_done",
+        "STA RT_TMP", "STA RT_TMP+1",
+        "LDA #$10", "STA RT_COUNT+1",
+        `RT_${p}_loop:`,
         // remainder = (remainder << 1) | dividend bit15
         "REC", "LDA RT_LFT+1", "ADC RT_LFT+1", "STA RT_LFT+1",
         "LDA RT_LFT", "ADC RT_LFT", "STA RT_LFT",
@@ -4798,8 +4807,7 @@ function runtimeAsm(): Assembly {
         "LDA RT_TMP", "SBC RT_RGT", "STA RT_TMP",
         "LDA RT_RES+1", "ORA #$01", "STA RT_RES+1",
         `RT_${p}_skip:`,
-        "LDA RT_COUNT+1", "INA", "STA RT_COUNT+1",
-        "JMP RT_DIV_loop",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_DIV_loop",
         `RT_${p}_done:`,
     ];
     R["DIVMOD"] = { deps: [], lines: [
@@ -4830,6 +4838,31 @@ function runtimeAsm(): Assembly {
     def("LE16", [], cmpInPlace("LE16", 1, 1, 0));
     def("GT16", [], cmpInPlace("GT16", 0, 0, 1));
     def("GE16", [], cmpInPlace("GE16", 0, 1, 1));
+    // Zero-fill RT_COUNT bytes at RT_RES. Compact:
+    // ROM DELU_FROMX ($D3C4) zeroes U bytes at X and
+    // destroys U, the data-stack pointer, so preserve
+    // it; a zero count skips the call (DELU with 0
+    // wraps and zeroes 64K, emulator-probed
+    // 2027-01-01). Speed: the plain loop. Callers
+    // that overwrite every allocated byte use
+    // ALLOC_BUMP instead and pay none of this.
+    const allocZero: Assembly = compact ? [
+        "LDA RT_COUNT", "ORA RT_COUNT+1", "BZ RT_ALLOC_done",
+        "PSH U",
+        "LDA RT_RES", "STA XH", "LDA RT_RES+1", "STA XL",
+        "LDA RT_COUNT", "STA UH", "LDA RT_COUNT+1", "STA UL",
+        "SJP $D3C4", "POP U",
+        "RT_ALLOC_done:",
+    ] : [
+        "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
+        "RT_ALLOC_loop:",
+        "LDA YH", "CPA RT_HEAP", "BNC RT_ALLOC_body",
+        "BNZ RT_ALLOC_done",
+        "LDA YL", "CPA RT_HEAP+1", "BC RT_ALLOC_done",
+        "RT_ALLOC_body:", "LDA #$00", "STA (Y)+",
+        "JMP RT_ALLOC_loop",
+        "RT_ALLOC_done:",
+    ];
     // Allocation: pop byte count, push address, zero-fill.
     def("ALLOC", ["HEAP_GUARD"], [
         ...popTo("RT_COUNT"),
@@ -4837,27 +4870,7 @@ function runtimeAsm(): Assembly {
         "REC", "LDA RT_HEAP+1", "ADC RT_COUNT+1", "STA RT_HEAP+1",
         "LDA RT_HEAP", "ADC RT_COUNT", "STA RT_HEAP",
         "SJP RT_HEAP_GUARD",
-        ...(compact ? [
-            // ROM DELU_FROMX ($D3C4): zero U bytes at X.
-            // It destroys U, the data-stack pointer, so
-            // preserve it; a zero count skips the call.
-            "LDA RT_COUNT", "ORA RT_COUNT+1", "BZ RT_ALLOC_done",
-            "PSH U",
-            "LDA RT_RES", "STA XH", "LDA RT_RES+1", "STA XL",
-            "LDA RT_COUNT", "STA UH", "LDA RT_COUNT+1", "STA UL",
-            "SJP $D3C4", "POP U",
-            "RT_ALLOC_done:", ...pushRes,
-        ] : [
-            // zero [RT_RES, RT_HEAP)
-            "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
-            "RT_ALLOC_loop:",
-            "LDA YH", "CPA RT_HEAP", "BNC RT_ALLOC_body",
-            "BNZ RT_ALLOC_done",
-            "LDA YL", "CPA RT_HEAP+1", "BC RT_ALLOC_done",
-            "RT_ALLOC_body:", "LDA #$00", "STA (Y)+",
-            "JMP RT_ALLOC_loop",
-            "RT_ALLOC_done:", ...pushRes,
-        ]),
+        ...allocZero, ...pushRes,
     ]);
     def("ARRAY_NEW", ["MUL16", "ALLOC"], [
         // stack: len, elemsize -> alloc len*size, push addr,len
@@ -4865,14 +4878,14 @@ function runtimeAsm(): Assembly {
         ...pushFrom("RT_LEN"), ...pushFrom("RT_TMP2"),
         "SJP RT_MUL16", "SJP RT_ALLOC", ...pushFrom("RT_LEN"),
     ]);
-    def("ARRAY_BLOCK", ["ALLOC", "MUL16"], [
+    def("ARRAY_BLOCK", ["ALLOC_BUMP", "MUL16"], [
         // stack: elems..., count, elemsize. Elements are
         // contiguous words on the data stack, last on top,
         // so copy word by word in reverse element order.
         ...popTo("RT_TMP2"), ...popTo("RT_LEN"),
         ...pushFrom("RT_LEN"), ...pushFrom("RT_TMP2"),
         "SJP RT_MUL16", ...popTo("RT_COUNT"),
-        ...pushFrom("RT_COUNT"), "SJP RT_ALLOC", ...popTo("RT_PTR"),
+        ...pushFrom("RT_COUNT"), "SJP RT_ALLOC_BUMP", ...popTo("RT_PTR"),
         // src = U+2 (top element), dst = ptr+(count-size)
         "LDX U",
         "LDA XH", "STA RT_TMP", "LDA XL", "STA RT_TMP+1",
@@ -4928,11 +4941,13 @@ function runtimeAsm(): Assembly {
         ...pushFrom("RT_PTR"), ...pushFrom("RT_LEN"),
     ]);
     def("ALLOC_BUMP", ["HEAP_GUARD"], [
-        // Bump allocation without zero-fill, for array
-        // blocks that overwrite every byte: pop count,
-        // push address. The zeroing ALLOC stays for
-        // array-new/record/string allocation.
+        // Bump allocation without zero-fill, for the
+        // callers that overwrite every byte: pop count,
+        // push address. RT_BUMP_CORE is the same bump
+        // with the count already in RT_COUNT, for the
+        // shared ALLOC below.
         ...popTo("RT_COUNT"),
+        "RT_BUMP_CORE:",
         "LDA RT_HEAP", "STA RT_RES", "LDA RT_HEAP+1", "STA RT_RES+1",
         "REC", "LDA RT_HEAP+1", "ADC RT_COUNT+1", "STA RT_HEAP+1",
         "LDA RT_HEAP", "ADC RT_COUNT", "STA RT_HEAP",
@@ -4970,11 +4985,7 @@ function runtimeAsm(): Assembly {
         // addr,len,index,value,size=1, bounds trap.
         ...discardWords(1), ...popTo("RT_RES"),
         ...popTo("RT_TMP"), ...popTo("RT_LEN"), ...popTo("RT_PTR"),
-        "LDA RT_TMP", "CPA RT_LEN", "BNC RT_CB_ok",
-        "BNZ RT_CB_trap",
-        "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CB_ok",
-        "RT_CB_trap:", "HLT",
-        "RT_CB_ok:",
+        ...boundsTrap("RT_CB"),
         "REC", "LDA RT_PTR+1", "ADC RT_TMP+1", "STA YL",
         "LDA RT_PTR", "ADC RT_TMP", "STA YH",
         "LDA RT_RES+1", "STA (Y)",
@@ -5024,11 +5035,7 @@ function runtimeAsm(): Assembly {
         // bounds: index < len else trap
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
-        "LDA RT_TMP", "CPA RT_LEN", "BNC RT_CW_ok",
-        "BNZ RT_CW_trap",
-        "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CW_ok",
-        "RT_CW_trap:", "HLT",
-        "RT_CW_ok:",
+        ...boundsTrap("RT_CW"),
         ...shiftWord("RT_TMP", 1), ...pushFrom("RT_TMP"),
         ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
@@ -5042,11 +5049,7 @@ function runtimeAsm(): Assembly {
         ...popTo("RT_DIGCOUNT"), ...popTo("RT_DIVIDEND"),
         ...POP_Y, "LDA YH", "STA RT_TMP", "LDA YL", "STA RT_TMP+1",
         ...POP_Y, "LDA YH", "STA RT_LEN", "LDA YL", "STA RT_LEN+1",
-        "LDA RT_TMP", "CPA RT_LEN", "BNC RT_CP_ok",
-        "BNZ RT_CP_trap",
-        "LDA RT_TMP+1", "CPA RT_LEN+1", "BNC RT_CP_ok",
-        "RT_CP_trap:", "HLT",
-        "RT_CP_ok:",
+        ...boundsTrap("RT_CP"),
         ...shiftWord("RT_TMP", 2), ...pushFrom("RT_TMP"),
         ...runtimeCall("ADD16"),
         ...popTo("RT_PTR"),
@@ -5132,12 +5135,12 @@ function runtimeAsm(): Assembly {
     def("ALLOC1", ["ALLOC"], [
         ...pushImm(1), "SJP RT_ALLOC",
     ]);
-    def("CHAR_STR", ["ALLOC"], [
+    def("CHAR_STR", ["ALLOC_BUMP"], [
         // stack addr -> fresh 1-char string pair
         ...popTo("RT_PTR"),
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
         "LDA (Y)", "STA RT_TMP+1",
-        ...pushImm(1), "SJP RT_ALLOC", ...popTo("RT_RES"),
+        ...pushImm(1), "SJP RT_ALLOC_BUMP", ...popTo("RT_RES"),
         "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
         "LDA RT_TMP+1", "STA (Y)",
         ...pushRes, ...pushImm(1),
@@ -5147,13 +5150,13 @@ function runtimeAsm(): Assembly {
         ...popTo("RT_TMP"), ...discardWords(1),
         ...pushFrom("RT_TMP"), "SJP RT_ADD16", "SJP RT_CHAR_STR",
     ]);
-    def("STRJOIN", ["ALLOC"], [
+    def("STRJOIN", ["ALLOC_BUMP"], [
         // laddr,llen,raddr,rlen -> fresh pair
         ...popTo("RT_LEN"), ...popTo("RT_PTR"),
         ...popTo("RT_TMP2"), ...popTo("RT_LFT"),
         "REC", "LDA RT_TMP2+1", "ADC RT_LEN+1", "STA RT_COUNT+1",
         "LDA RT_TMP2", "ADC RT_LEN", "STA RT_COUNT",
-        ...pushFrom("RT_COUNT"), "SJP RT_ALLOC", ...popTo("RT_RES"),
+        ...pushFrom("RT_COUNT"), "SJP RT_ALLOC_BUMP", ...popTo("RT_RES"),
         // copy left
         "LDA RT_LFT", "STA RT_TMP", "LDA RT_LFT+1", "STA RT_TMP+1",
         "LDA RT_RES", "STA RT_RGT", "LDA RT_RES+1", "STA RT_RGT+1",
@@ -5173,8 +5176,10 @@ function runtimeAsm(): Assembly {
     // Compact: ROM SYSMSG_3 ($D049) copies UL bytes
     // (X)->(Y) per call, so chunk at 255; it destroys
     // X, Y and UL (the data-stack low byte), hence
-    // PSH/POP U around each call and src/dst/count
-    // kept in cells. Same semantics, ~60 bytes less.
+    // PSH/POP U around the calls and src/dst/count
+    // kept in cells. A count under 256 is one call
+    // and done; a full 255 chunk leaves count-255,
+    // which is low+1 with high-1 unless low wrapped.
     R["COPY"] = { deps: [], lines: compact ? [
         "RT_COPY:",
         "LDA RT_TMP", "STA XH", "LDA RT_TMP+1", "STA XL",
@@ -5183,12 +5188,11 @@ function runtimeAsm(): Assembly {
         "RT_COPY_loop:",
         "LDA RT_COUNT", "BNZ RT_COPY_full",
         "LDA RT_COUNT+1", "BZ RT_COPY_done",
-        "STA UL", "STA RT_LFT+1", "BRA RT_COPY_go",
-        "RT_COPY_full:", "LDA #$FF", "STA UL", "STA RT_LFT+1",
-        "RT_COPY_go:", "SJP $D049",
-        "SEC", "LDA RT_COUNT+1", "SBC RT_LFT+1", "STA RT_COUNT+1",
-        "LDA RT_COUNT", "SBC #$00", "STA RT_COUNT",
-        "JMP RT_COPY_loop",
+        "STA UL", "SJP $D049", "BRA RT_COPY_done",
+        "RT_COPY_full:", "LDA #$FF", "STA UL", "SJP $D049",
+        "LDA RT_COUNT+1", "INA", "STA RT_COUNT+1",
+        "BZ RT_COPY_loop",
+        "ADM RT_COUNT,#$FF", "BRA RT_COPY_loop",
         "RT_COPY_done:", "POP U", "RTN",
     ] : [
         "RT_COPY:",
@@ -5322,11 +5326,14 @@ function runtimeAsm(): Assembly {
         "LDA (X)+", "LDU X", "VEJ $FF92", "HLT",
     ] };
     def("HEAP_GUARD", ["TRAP"], [
-        `LDA RT_HEAP`, `CPA #$${((heapLimit) >> 8).toString(16).toUpperCase().padStart(2, "0")}`,
-        "BNC RT_HEAP_GUARD_ok", "BNZ RT_HEAP_GUARD_trap",
-        `LDA RT_HEAP+1`, `CPA #$${(heapLimit & 0xff).toString(16).toUpperCase().padStart(2, "0")}`,
-        "BNC RT_HEAP_GUARD_ok", "BZ RT_HEAP_GUARD_ok",
-        "RT_HEAP_GUARD_trap:", ...trap("ERR HEAP"),
+        // limit-1-heap borrows exactly when the bump
+        // passed the declared RAM budget.
+        "REC",
+        `LDA #$${(heapLimit & 0xff).toString(16).toUpperCase().padStart(2, "0")}`,
+        "SBC RT_HEAP+1",
+        `LDA #$${((heapLimit) >> 8).toString(16).toUpperCase().padStart(2, "0")}`,
+        "SBC RT_HEAP", "BC RT_HEAP_GUARD_ok",
+        ...trap("ERR HEAP"),
         "RT_HEAP_GUARD_ok:",
     ]);
     def("STACK_GUARD", ["TRAP"], [
@@ -5358,19 +5365,57 @@ function runtimeAsm(): Assembly {
     // text in the lines, so the graph needs no
     // hand-maintained mirror of them. Scratch cells
     // and internal labels are not in R and drop out.
-    usedRuntime = seeds;
-    const refs = new Map<string, string[]>();
-    for (const [name, routine] of Object.entries(R)) {
-        const found = new Set<string>();
-        for (const line of routine.lines) {
-            for (const m of line.matchAll(/\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
-                if (m[1] !== name && R[m[1]] !== undefined) {
-                    found.add(m[1]);
+    const computeRefs = () => {
+        const map = new Map<string, string[]>();
+        for (const [name, routine] of Object.entries(R)) {
+            const found = new Set<string>();
+            for (const line of routine.lines) {
+                for (const m of line.matchAll(
+                    /\bRT_([A-Z][A-Z0-9_]*)\b/g)) {
+                    if (m[1] !== name && R[m[1]] !== undefined) {
+                        found.add(m[1]);
+                    }
+                }
+            }
+            map.set(name, [...found]);
+        }
+        return map;
+    };
+    // ALLOC and ALLOC_BUMP share the bump: when a
+    // program reaches both, ALLOC rides on the bump
+    // core instead of duplicating it (the address it
+    // pushes is the address ALLOC returns, RT_COUNT
+    // survives it, RT_RES holds it for the
+    // zero-fill). When only ALLOC is reached, its
+    // self-contained body stays: no bump body is
+    // pulled in for nothing.
+    {
+        const refs0 = computeRefs();
+        const reach = new Set(seeds);
+        let grew = true;
+        while (grew) {
+            grew = false;
+            for (const name of [...reach]) {
+                for (const dep of [...(R[name]?.deps ?? []),
+                    ...(refs0.get(name) ?? [])]) {
+                    if (!reach.has(dep)) {
+                        reach.add(dep);
+                        grew = true;
+                    }
                 }
             }
         }
-        refs.set(name, [...found]);
+        if (reach.has("ALLOC") && reach.has("ALLOC_BUMP")) {
+            R["ALLOC"] = { deps: ["ALLOC_BUMP"], lines: [
+                "RT_ALLOC:",
+                ...popTo("RT_COUNT"),
+                "SJP RT_BUMP_CORE",
+                ...allocZero, "RTN",
+            ] };
+        }
     }
+    usedRuntime = seeds;
+    const refs = computeRefs();
     let changed = true;
     while (changed) {
         changed = false;
@@ -5886,7 +5931,23 @@ function wideRuntime(
             ...pushFromWide("RT_PTR"), ...pushFromWide("RT_LEN"),
         ]);
     }
-    def("LOADSLOTWIDE8", [], [
+    // Compact wide slot moves loop over the four
+    // words instead of unrolling them: LOADSLOTWIDE8
+    // 61 -> 42 bytes, POPTOWIDE8 91 -> 43 (it stores
+    // each stack word pair straight into its slot
+    // word, last word first, no scratch round-trip).
+    // Speed keeps the unrolled bodies.
+    def("LOADSLOTWIDE8", [], compact ? [
+        "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
+        "PSH X",
+        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+        "LDA #$04", "STA RT_COUNT+1",
+        "RT_LSW8_loop:",
+        "LDA (Y)+", "STA RT_WTMP+1", "LDA (Y)+",
+        "DEC U", "STA (U)",
+        "DEC U", "LDA RT_WTMP+1", "STA (U)",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_LSW8_loop",
+    ] : [
         "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
         "PSH X",
         "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
@@ -5896,7 +5957,18 @@ function wideRuntime(
             "DEC U", "LDA RT_WTMP+1", "STA (U)",
         ]).flat(),
     ]);
-    def("POPTOWIDE8", [], [
+    def("POPTOWIDE8", [], compact ? [
+        "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
+        "PSH X",
+        "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
+        "LDA #$06", "ADR Y",
+        "LDA #$04", "STA RT_COUNT+1",
+        "RT_PTW8_loop:",
+        "LDA (U)", "STA (Y)+", "INC U",
+        "LDA (U)", "STA (Y)", "INC U",
+        "DEC Y", "DEC Y", "DEC Y",
+        "ADM RT_COUNT+1,#$FF", "BNZ RT_PTW8_loop",
+    ] : [
         "POP X", "LDA (X)+", "STA RT_PTR", "LDA (X)+", "STA RT_PTR+1",
         "PSH X",
         ...popBytes("RT_WCAST", 8),
@@ -5944,11 +6016,7 @@ function wideRuntime(
         "INC U", "INC U",
         ...popBytes("RT_WCAST", 8),
         ...popToWide("RT_WTMP"), ...popToWide("RT_LEN"),
-        "LDA RT_WTMP", "CPA RT_LEN", "BNC RT_CHANGE_WIDE8_ok",
-        "BNZ RT_CHANGE_WIDE8_trap",
-        "LDA RT_WTMP+1", "CPA RT_LEN+1", "BNC RT_CHANGE_WIDE8_ok",
-        "RT_CHANGE_WIDE8_trap:", "HLT",
-        "RT_CHANGE_WIDE8_ok:",
+        ...boundsTrap("RT_CHANGE_WIDE8", "RT_WTMP"),
         ...shiftWord("RT_WTMP", 3),
         ...pushFromWide("RT_WTMP"),
         "SJP RT_ADD16",
@@ -6049,11 +6117,11 @@ function wideRuntime(
                     "LD YH,#$7B", "LD YL,#$60",
                     "JMP RT_PRINT_CORE",
                 ]);
-                def("NUM2STR_W2S", ["ALLOC"], [
+                def("NUM2STR_W2S", ["ALLOC_BUMP"], [
                     ...convS("RT_NW2S"),
                     "LDA RT_LEN", "STA RT_TMP2",
                     "LDA RT_LEN+1", "STA RT_TMP2+1",
-                    ...pushFromWide("RT_TMP2"), "SJP RT_ALLOC",
+                    ...pushFromWide("RT_TMP2"), "SJP RT_ALLOC_BUMP",
                     ...popToWide("RT_RES"),
                     `LD XH,#$7B`, "LD XL,#$60",
                     "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
@@ -6084,7 +6152,7 @@ function wideRuntime(
                 `${printTag}_done:`,
             ]);
             const strTag = `RT_NUM2STR_W${n}${sign}`;
-            def(`NUM2STR_W${n}${sign}`, ["ALLOC", `WCONVERT${n}${sign}`], [
+            def(`NUM2STR_W${n}${sign}`, ["ALLOC_BUMP", `WCONVERT${n}${sign}`], [
                 `SJP RT_WCONVERT${n}${sign}`,
                 // length = digits + sign
                 "REC", "LDA RT_WCNT+1", "ADC RT_WSIGN", "STA YL",
@@ -6092,7 +6160,7 @@ function wideRuntime(
                 "LDA #$00", "STA YH",
                 "DEC U", "LDA YL", "STA (U)",
                 "DEC U", "LDA YH", "STA (U)",
-                "SJP RT_ALLOC",
+                "SJP RT_ALLOC_BUMP",
                 "LDA (U)", "STA RT_PTR", "INC U",
                 "LDA (U)", "STA RT_PTR+1", "INC U",
                 "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
@@ -6396,14 +6464,14 @@ function lcdRuntime(
         // the $7B60 buffer, then an exact-size heap
         // string copied from it: no DIVMOD, no digit
         // reversal of ours.
-        def("NUM2STR", ["ALLOC"], [
+        def("NUM2STR", ["ALLOC_BUMP"], [
             ...POP_Y, "PSH U",
             "LDA YH", "STA UH", "LDA YL", "STA UL",
             "LD YH,#$7B", "LD YL,#$60",
             "VEJ $FF10", "DB $40",
             "LDA YL", "SEC", "SBC #$60", "STA RT_TMP2+1",
             "LDA #$00", "STA RT_TMP2", "POP U",
-            ...pushFrom("RT_TMP2"), "SJP RT_ALLOC",
+            ...pushFrom("RT_TMP2"), "SJP RT_ALLOC_BUMP",
             ...popTo("RT_RES"),
             "LD XH,#$7B", "LD XL,#$60",
             "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
@@ -6413,16 +6481,16 @@ function lcdRuntime(
             ...pushFrom("RT_RES"), ...pushFrom("RT_TMP2"),
         ]);
     }
-    def("BOOL2STR", ["ALLOC"], [
+    def("BOOL2STR", ["ALLOC_BUMP"], [
         ...popTo("RT_TMP"),
         "LDA RT_TMP", "ORA RT_TMP+1", "BZ RT_BS_false",
-        ...pushImm(4), "SJP RT_ALLOC", ...popTo("RT_RES"),
+        ...pushImm(4), "SJP RT_ALLOC_BUMP", ...popTo("RT_RES"),
         "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
         "LDA #$74", "STA (Y)+", "LDA #$72", "STA (Y)+",
         "LDA #$75", "STA (Y)+", "LDA #$65", "STA (Y)",
         ...pushFrom("RT_RES"), ...pushImm(4), "RTN",
         "RT_BS_false:",
-        ...pushImm(5), "SJP RT_ALLOC", ...popTo("RT_RES"),
+        ...pushImm(5), "SJP RT_ALLOC_BUMP", ...popTo("RT_RES"),
         "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
         "LDA #$66", "STA (Y)+", "LDA #$61", "STA (Y)+",
         "LDA #$6C", "STA (Y)+", "LDA #$73", "STA (Y)+",
