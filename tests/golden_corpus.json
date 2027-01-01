@@ -9,8 +9,8 @@
     "example:amiga:ok": 62,
     "example:c64-zp:error": 11,
     "example:c64-zp:ok": 196,
-    "example:freebsd:error": 14,
-    "example:freebsd:ok": 61,
+    "example:freebsd:error": 8,
+    "example:freebsd:ok": 69,
     "example:linux:error": 9,
     "example:linux:ok": 71,
     "example:vcs:ok": 5,
@@ -21,7 +21,7 @@
     "probe:vcs:error": 1,
     "sim:sim:error": 7,
     "sim:sim:ok": 33,
-    "total": 668,
+    "total": 670,
     "variant:c64-zp-alloc-report:ok": 12,
     "variant:c64-zp-fallback-report:ok": 12,
     "variant:c64-zp-no-inline:ok": 12,
@@ -4802,7 +4802,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 514729,
-      "asmSha256": "3b2534cf881f21103c20664a44870f80823a623c787e661ba7f83b3e073402ca"
+      "asmSha256": "db88e71240d1b1ec1452bbbed640c2cef4afc3b97190692277b1d0de0bb7d3ba"
+    },
+    {
+      "id": "example:x86/219_X11_window.cazz:freebsd",
+      "kind": "example",
+      "mode": "freebsd",
+      "status": "ok",
+      "asmLength": 515784,
+      "asmSha256": "14ad6e8525681bd7687293900d03a68212f57fcd9cbbbdac05155b52ee0abdb6"
     },
     {
       "id": "example:x86/220_retro_balls.cazz:linux",
@@ -4810,7 +4818,7 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 1055561,
-      "asmSha256": "24fd66c58e72e11946498275e563d85c49234a4471f67e1a74ade9d43d419a58"
+      "asmSha256": "0b3656216a29ab3f0f239f1e57608880549e48ae2d64cc383ca35da5fee92314"
     },
     {
       "id": "example:x86/221_retro_sprites.cazz:linux",
@@ -4818,7 +4826,7 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 1000494,
-      "asmSha256": "8fd6d0aa6c9c6e8b4cf5cbdd4c3d345cc77b198edf5f18a0b77edcb3019ef7b0"
+      "asmSha256": "13f9500df64b933e61e46b749abce8929330e6ea7348b92ad9c927ba2e488443"
     },
     {
       "id": "example:x86/222_retro_patterns.cazz:linux",
@@ -4826,7 +4834,7 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 1177634,
-      "asmSha256": "232883df7f40057c56992892aa03c56e22b7d7a4bae46d19d327280158a600b1"
+      "asmSha256": "ccd5716b9ea01bbd516ec5cf5ae4e78eb213e10e2c8e951ef73a896c86b4502f"
     },
     {
       "id": "example:x86/223_native_interface.cazz:linux",
@@ -4834,7 +4842,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 673395,
-      "asmSha256": "26a31df85c66c83d0c8154d343d6644907cacc60bb9d2c89657a87449f97ab4e"
+      "asmSha256": "08d5d35dcbe6749d4e9e7cbda571effdf36b3679258bb2d53743a2dfaa637fcd"
+    },
+    {
+      "id": "example:x86/223_native_interface.cazz:freebsd",
+      "kind": "example",
+      "mode": "freebsd",
+      "status": "ok",
+      "asmLength": 674450,
+      "asmSha256": "b9f51721bc0b0660edd5533d4919ae3bf53ac66fa5e534fd12c8fe7a21c3a525"
     },
     {
       "id": "example:x86/24_freebsd_gol.cazz:linux",
@@ -4857,7 +4873,7 @@
       "mode": "freebsd",
       "status": "ok",
       "asmLength": 72975,
-      "asmSha256": "1a9c3bf4fc9dc372e7d1a971016d29975e6ea443b2ca2c8423683506b5c85345"
+      "asmSha256": "3b93a95ac3d03e5622693da126b86bad0b96eae34e23af7272dbcc3d635048ac"
     },
     {
       "id": "example:x86/args.cazz:linux",
@@ -4865,22 +4881,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 67694,
-      "asmSha256": "bdf21ba1980d34e855fb305295a3a44c7d0524ac0976bd746437a7bfffe308f4"
+      "asmSha256": "b6c3bdc93ee19917bd871e9d5cc9cf3cb4cf40e93f9205db0c4d8b52a4007b53"
     },
     {
       "id": "example:x86/args.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 8,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 68055,
+      "asmSha256": "d28523de0faa65417c55c00828fe2d85e197b14f06bae0b83adfa1f5546c9b6a"
     },
     {
       "id": "example:x86/clock.cazz:linux",
@@ -4888,22 +4897,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 87532,
-      "asmSha256": "aec52e561dd2c58903757bc43c1dc574c353534c153efe486a7fbfc8144cae6d"
+      "asmSha256": "f2216996ac2331248bee5c069518d61ccd523c92ffd6642e0a4a67749d52858f"
     },
     {
       "id": "example:x86/clock.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 9,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 88014,
+      "asmSha256": "b4a6d883f1e649cfe46d6a75a630440d52e5a1637665d042f9874d88af01b390"
     },
     {
       "id": "example:x86/dirs.cazz:linux",
@@ -4911,22 +4913,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 110800,
-      "asmSha256": "5413d9546b5d783012efbd49a342566f68ddbd5b94a6bb78c0812cd432559661"
+      "asmSha256": "6022c5ab340692141dda768291b75a4b19e9b030a62af01bbeb6fb2ae8ec43ba"
     },
     {
       "id": "example:x86/dirs.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 8,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 111545,
+      "asmSha256": "be6f861b097d5bafefaceb4ad770d82d94dc73a21cfe0ed906f5587c9e77a8c2"
     },
     {
       "id": "example:x86/editor.cazz:linux",
@@ -4964,22 +4959,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 125840,
-      "asmSha256": "be840d8d73a5270ccc3738e07cb5f2f00065753d36ea3da8a92c8ef761b55259"
+      "asmSha256": "e96f76fc1c52d88f4f606d75a6bd5ddc26e220538aaf56e284ece1e15c0e24be"
     },
     {
       "id": "example:x86/file.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 7,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 126443,
+      "asmSha256": "fc4687e4635d02f3832dc6ef79cbce8ef2de643da3bd88273c7e741546b2322c"
     },
     {
       "id": "example:x86/input.cazz:linux",
@@ -4987,22 +4975,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 74108,
-      "asmSha256": "540a7918a22880d66240355177ac0c5636451ea017f2198f6613f9462e14cf57"
+      "asmSha256": "b12d2fbfd33da8dfc574d92cab92163049a6ec3ab654c1f75a7bf36058e0d218"
     },
     {
       "id": "example:x86/input.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 13,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 74519,
+      "asmSha256": "7ee6a3a1d589c18713a303bf14921ed8df1a14c835d22c169e2d20b34aec9813"
     },
     {
       "id": "example:x86/socket.cazz:linux",
@@ -5010,22 +4991,15 @@
       "mode": "linux",
       "status": "ok",
       "asmLength": 150565,
-      "asmSha256": "b88208cd5b7872ef5bc3211aa166df51b493e3ba489885556323130d628bbfd1"
+      "asmSha256": "2752bbb39edb4d1865d38462683fc224e02ed309b59637504b12af8708e6713b"
     },
     {
       "id": "example:x86/socket.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 9,
-          "col": 1,
-          "message": "lib/linux.cazz is for target linux, but the current target is freebsd",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 151435,
+      "asmSha256": "d9b0a912d07726277c41f33a097e353e51b9dc02517a38c7a06a78ad99d66417"
     },
     {
       "id": "variant:c64/72_C64_zp_loop.cazz:c64-zp-no-inline",
@@ -5869,9 +5843,9 @@
       "mode": "sim",
       "status": "error",
       "exitCode": 1,
-      "stdout": "  'delay array [0 1000000 * msec]\n                  ^ (row: 71 col: 19)\n",
-      "stdoutSha256": "36980c63a559b54b1e496e7ef7619e5b0ca2ea4704311b085447203fa628863d",
-      "stderr": "(<repo>/lib/freebsd.cazz:71:19) ERROR: the literal 1000000 does not fit in a 16-bit unsigned Number (0..65535); write 1000000 !l for a Long literal, negative literals are modulo notation down to -65535\n"
+      "stdout": "  'delay array [0 1000000 * msec]\n                  ^ (row: 73 col: 19)\n",
+      "stdoutSha256": "bdd1a610d55b212fb35995743088fbc8a0cd591a55b66a294ac0d65a51aa3c1c",
+      "stderr": "(<repo>/lib/freebsd.cazz:73:19) ERROR: the literal 1000000 does not fit in a 16-bit unsigned Number (0..65535); write 1000000 !l for a Long literal, negative literals are modulo notation down to -65535\n"
     },
     {
       "id": "sim:core/native_replacement.cazz",
