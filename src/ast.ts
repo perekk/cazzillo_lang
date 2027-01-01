@@ -290,6 +290,14 @@ export type Token = {
     parent?: Token | undefined,
     sibling?: Token | undefined,
     auxSimValue?: number | [number, number] | undefined, // used by "either" and "while"
+    // DCE plan build stamp: definition token -> node index
+    // in the plan build named by dceNodeEpoch. Builds are
+    // sequential and the epoch is checked, so a stamp from
+    // another template's plan is never read. This replaces
+    // a Map<Token, node> probed for every token the
+    // reference walk enters and exits.
+    dceNodeEpoch?: number,
+    dceNodeIndex?: number,
     parameterReversed?: boolean,
     functionSignature?: FunctionSignature,
     foreachInfo?: ForeachInfo,
@@ -461,6 +469,10 @@ export type VarDefinitionBase = {
     // It keeps its registry entry (the simulator resolves
     // it) but gets no codegen address and no DCE removal.
     simOnly?: boolean,
+    // DCE plan build stamp, as on Token: spec -> spec id
+    // in the plan build named by dceSpecEpoch.
+    dceSpecEpoch?: number,
+    dceSpecId?: number,
     global: boolean
 }
 
@@ -687,7 +699,16 @@ export type Context = {
     element: Token | undefined,
     varsDefinition: Record<string, VarDefinitionSpec>,
     parent: Context | undefined,
-    level: number
+    level: number,
+    // DCE occurrence stamp: this context's integer id in
+    // the clone plan of the template whose DCE build
+    // named dceContextEpoch. Resolution checks the epoch
+    // against the occurrence side table and falls back
+    // to the plan's contextIds Map on mismatch (a nested
+    // build overwrote the stamp), so it is a cache, never
+    // a second source of truth.
+    dceContextEpoch?: number,
+    dceContextId?: number,
     //size: number,
 }
 
@@ -1487,15 +1508,31 @@ export type ExpansionDceNode = {
     // instead of discover copying an ancestors array for
     // every definition node of every template.
     parentNode: ExpansionDceNode | undefined,
-    children: ExpansionDceNode[],
-    // Spec ids this definition references (deduplicated).
-    edges: number[],
+    // Nested definition nodes as a linked list by index
+    // (firstChild/nextSibling, -1 ends), and this node's
+    // deduplicated referenced spec ids as a slice of the
+    // plan's flat edges array. The array-per-node form
+    // allocated three arrays per definition node per
+    // template (children, edges, nodesBySpec entry:
+    // roughly 700k arrays over the 384 plans of the x11
+    // compile) for lists a handful of entries long, and
+    // GC was the largest single self-time slice.
+    firstChild: number,
+    nextSibling: number,
+    edgeStart: number,
+    edgeCount: number,
 };
 export type ExpansionDcePlan = {
     nodes: ExpansionDceNode[],
     specs: VarDefinitionSpec[],
-    specIds: Map<VarDefinitionSpec, number>,
-    nodesBySpec: ExpansionDceNode[][],
+    // Flat deduplicated edges: node i references
+    // edges[edgeStart .. edgeStart+edgeCount).
+    edges: Int32Array,
+    // Definition nodes by spec id as linked lists by node
+    // index: specNodeHead[specId] -> node index, then
+    // nodeNextBySpec[nodeIndex], -1 ends.
+    specNodeHead: Int32Array,
+    nodeNextBySpec: Int32Array,
     // Reference counts per spec id from every template
     // owner plus the template root references.
     baseCounts: Int32Array,

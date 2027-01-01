@@ -4218,6 +4218,10 @@ function cloneExpansionProgram(
 const expansionOccurrences = new WeakMap<Token, {
     plan: ExpansionClonePlan,
     contexts: Array<Context | undefined>,
+    // Epoch of the last DCE plan build for this template:
+    // contexts of the ancestor clone plan carry their
+    // integer id stamped under this epoch.
+    dceEpoch?: number,
 }>();
 
 // The occurrence context of one shared token in this
@@ -4234,7 +4238,10 @@ function occurrenceContextOf(
     if (context === undefined) return undefined;
     const occurrence = expansionOccurrences.get(root);
     if (occurrence === undefined) return context;
-    const id = occurrence.plan.contextIds.get(context);
+    const id = context.dceContextEpoch === occurrence.dceEpoch
+        && occurrence.dceEpoch !== undefined
+        ? context.dceContextId
+        : occurrence.plan.contextIds.get(context);
     return id !== undefined ? occurrence.contexts[id] : context;
 }
 
@@ -4247,7 +4254,10 @@ function resolveOccurrenceDefinition(
     }
     for (let context = token.context; context !== undefined;
         context = context.parent) {
-        const id = occurrence.plan.contextIds.get(context);
+        const id = context.dceContextEpoch === occurrence.dceEpoch
+            && occurrence.dceEpoch !== undefined
+            ? context.dceContextId
+            : occurrence.plan.contextIds.get(context);
         const occurrenceContext = id !== undefined
             ? occurrence.contexts[id] : undefined;
         // This scope's table first: an appended overload
@@ -13840,19 +13850,57 @@ export function checkForUnusedCode(ast: Token) {
 // stays, as the iterative removal leaves it.
 // ---------------------------------------------------------------------------
 
+let dcePlanEpoch = 0;
+
+// Deriving a descendant template's plan from its
+// ancestor's was measured before being attempted
+// (x11 compile): 384 plans, 236584 definition nodes;
+// the ancestor plan was already built in 255 cases
+// covering 147376 nodes, but appended names collided
+// with a name the ancestor plan references in 122 of
+// those, leaving 52026 nodes (22%) derivable by the
+// simple no-collision condition. Even those need the
+// exact registered-name diff (a macro inside an
+// appended definition can register an overload whose
+// name is not in the appended batch), union spec
+// copies remapped, and definition parents that are
+// root/level containers remapped to this occurrence's
+// shells. That is not a clean slice yet; the flat
+// integer representation below is the GC lever taken
+// first, and reference records keyed by (context id,
+// name) are the shape that would make invalidation
+// exact instead of name-global.
+
 function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
+    const epoch = ++dcePlanEpoch;
+    // Stamp ancestor contexts with their integer id in
+    // this occurrence, so resolution during the build
+    // (and until a nested build overwrites the stamps)
+    // reads a field instead of probing contextIds per
+    // context level per reference.
+    const occurrence = expansionOccurrences.get(astProgram);
+    if (occurrence !== undefined) {
+        occurrence.dceEpoch = epoch;
+        const planContexts = occurrence.plan.contexts;
+        for (let i = 0; i < planContexts.length; i++) {
+            planContexts[i].dceContextEpoch = epoch;
+            planContexts[i].dceContextId = i;
+        }
+    }
     const nodes: ExpansionDceNode[] = [];
-    const nodeByToken = new Map<Token, ExpansionDceNode>();
     const specs: VarDefinitionSpec[] = [];
-    const specIds = new Map<VarDefinitionSpec, number>();
+    // Spec ids by epoch stamp on the spec itself, not a
+    // Map probed per reference and retained per plan
+    // (227k Map entries over the 384 plans of the x11
+    // compile). Builds are sequential; a stamp from an
+    // earlier build fails the epoch check and is replaced.
     const specId = (spec: VarDefinitionSpec): number => {
-        let id = specIds.get(spec);
-        if (id === undefined) {
-            id = specs.length;
-            specIds.set(spec, id);
+        if (spec.dceSpecEpoch !== epoch) {
+            spec.dceSpecEpoch = epoch;
+            spec.dceSpecId = specs.length;
             specs.push(spec);
         }
-        return id;
+        return spec.dceSpecId!;
     };
     let invalid = false;
 
@@ -13896,12 +13944,15 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
                     parameter,
                     inNaked,
                     parentNode,
-                    children: [],
-                    edges: [],
+                    firstChild: -1,
+                    nextSibling: parentNode?.firstChild ?? -1,
+                    edgeStart: 0,
+                    edgeCount: 0,
                 };
+                if (parentNode !== undefined) parentNode.firstChild = node.index;
+                child.dceNodeEpoch = epoch;
+                child.dceNodeIndex = node.index;
                 nodes.push(node);
-                nodeByToken.set(child, node);
-                parentNode?.children.push(node);
                 discover(child, node,
                     inNaked || naked, inCastSyntax);
             } else {
@@ -13916,11 +13967,11 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
 
     // Attribute every counted reference to the nearest
     // enclosing definition, or to the template root.
-    // Edge lists as plain arrays with includes-dedupe:
-    // a Set per definition node was 236k Set allocations
-    // across the 384 DCE plans of the x11 compile, for
-    // edge lists that are a handful of spec ids long.
-    const edgeLists: number[][] = nodes.map(() => []);
+    // Temporary edge lists only for owners that actually
+    // reference something, flattened into one Int32Array
+    // below: the retained plan holds no per-node arrays.
+    const edgeLists: Array<number[] | undefined> =
+        new Array(nodes.length);
     const rootEdges: number[] = [];
     const simFunctionRefs: ExpansionDcePlan["simFunctionRefs"] = [];
     const ownerStack: Array<ExpansionDceNode | undefined> = [undefined];
@@ -13930,8 +13981,12 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
         reference: (def) => {
             const owner = ownerStack.at(-1);
             const id = specId(def);
-            const edges = owner === undefined
-                ? rootEdges : edgeLists[owner.index];
+            let edges: number[];
+            if (owner === undefined) {
+                edges = rootEdges;
+            } else {
+                edges = edgeLists[owner.index] ??= [];
+            }
             if (!edges.includes(id)) edges.push(id);
         },
         simReference: (def) => {
@@ -13940,24 +13995,47 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
                 simFunctionRefs.push({ owner: ownerStack.at(-1), spec: def });
             }
         },
+        // Owner by epoch stamp on the token, not a Map
+        // probed on every token entered and exited.
         enter: (token) => {
-            const node = nodeByToken.get(token);
-            if (node !== undefined) ownerStack.push(node);
+            if (token.dceNodeEpoch === epoch) {
+                ownerStack.push(nodes[token.dceNodeIndex!]);
+            }
         },
         exit: (token) => {
-            if (nodeByToken.has(token)) ownerStack.pop();
+            if (token.dceNodeEpoch === epoch) ownerStack.pop();
         },
     });
 
+    let edgeTotal = 0;
+    for (const list of edgeLists) {
+        if (list !== undefined) edgeTotal += list.length;
+    }
+    const edges = new Int32Array(edgeTotal);
     const baseCounts = new Int32Array(specs.length);
     for (const id of rootEdges) baseCounts[id]++;
-    nodes.forEach((node, i) => {
-        node.edges = edgeLists[i];
-        for (const id of node.edges) baseCounts[id]++;
-    });
-    const nodesBySpec: ExpansionDceNode[][] = specs.map(() => []);
-    for (const node of nodes) nodesBySpec[node.specId].push(node);
-    return { nodes, specs, specIds, nodesBySpec, baseCounts, simFunctionRefs };
+    let edgeCursor = 0;
+    for (let i = 0; i < nodes.length; i++) {
+        const list = edgeLists[i];
+        if (list === undefined) continue;
+        const node = nodes[i];
+        node.edgeStart = edgeCursor;
+        node.edgeCount = list.length;
+        for (const id of list) {
+            edges[edgeCursor++] = id;
+            baseCounts[id]++;
+        }
+    }
+    const specNodeHead = new Int32Array(specs.length).fill(-1);
+    const nodeNextBySpec = new Int32Array(nodes.length);
+    for (const node of nodes) {
+        nodeNextBySpec[node.index] = specNodeHead[node.specId];
+        specNodeHead[node.specId] = node.index;
+    }
+    return {
+        nodes, specs, edges, specNodeHead, nodeNextBySpec,
+        baseCounts, simFunctionRefs,
+    };
 }
 
 function prepareExpansionProgram(
@@ -14008,9 +14086,20 @@ function prepareExpansionProgram(
     });
 
     const counts = plan.baseCounts.slice();
+    // Call spec -> plan spec id: the build stamp when it
+    // still points at this spec in this plan, else a
+    // linear scan (a .caxx-restored plan carries no live
+    // stamps; call specs are a handful).
+    const planSpecId = (spec: VarDefinitionSpec): number => {
+        const stamped = spec.dceSpecId;
+        if (stamped !== undefined && plan.specs[stamped] === spec) {
+            return stamped;
+        }
+        return plan.specs.indexOf(spec);
+    };
     for (const spec of callSpecs) {
-        const id = plan.specIds.get(spec);
-        if (id !== undefined) counts[id]++;
+        const id = planSpecId(spec);
+        if (id >= 0) counts[id]++;
     }
 
     // Greatest fixpoint, as the iterative removal computes:
@@ -14027,13 +14116,22 @@ function prepareExpansionProgram(
     const deactivate = (node: ExpansionDceNode) => {
         if (!active[node.index]) return;
         active[node.index] = 0;
-        for (const id of node.edges) {
+        for (let e = node.edgeStart;
+            e < node.edgeStart + node.edgeCount; e++) {
+            const id = plan.edges[e];
             counts[id]--;
             if (counts[id] === 0) {
-                for (const candidate of plan.nodesBySpec[id]) enqueueIfDead(candidate);
+                for (let candidate = plan.specNodeHead[id];
+                    candidate >= 0;
+                    candidate = plan.nodeNextBySpec[candidate]) {
+                    enqueueIfDead(plan.nodes[candidate]);
+                }
             }
         }
-        for (const child of node.children) deactivate(child);
+        for (let child = node.firstChild; child >= 0;
+            child = plan.nodes[child].nextSibling) {
+            deactivate(plan.nodes[child]);
+        }
     };
     while (queue.length > 0) deactivate(queue.pop()!);
 
@@ -14051,8 +14149,8 @@ function prepareExpansionProgram(
     for (const { owner, spec } of plan.simFunctionRefs) {
         if (owner !== undefined && !active[owner.index]) continue;
         if (callSpecs.has(spec)) continue;
-        const id = plan.specIds.get(spec);
-        if (id !== undefined && counts[id] === 0) spec.simOnly = true;
+        const id = planSpecId(spec);
+        if (id >= 0 && counts[id] === 0) spec.simOnly = true;
     }
 
     // Splice dead statements out of live parents and append
