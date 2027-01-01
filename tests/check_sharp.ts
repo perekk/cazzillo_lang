@@ -378,6 +378,27 @@ prin key_scan 254 !<
     }
 }
 
+// Graphic columns through the ROM calls: gcursor,
+// gprint, point read back, both modes, display text
+// checked against the simulator. The full column
+// map, bounds and DCE are in tests/sharp_gfx_probe.ts.
+for (const compact of [false, true]) {
+    await runCheck(`lib gfx${compact ? " compact" : ""}`,
+        `include "lib/sharp.cazz"
+cls
+gcursor 0
+gprint 127
+gprint 65
+gcursor 78
+gprint 255
+'a point 0
+'b point 1
+'c point 78
+cls
+prin a prin " " prin b prin " " prin c
+`, 10000, undefined, compact);
+}
+
 // ROM library words: key_ascii with "2" held reads
 // its code, beep returns. Both modes.
 for (const compact of [false, true]) {

@@ -336,3 +336,150 @@ def input-newline [emit 10 !<]
   sim '[ ] ]
 
 'input-erase :[input_erase]
+; Graphic columns, the BASIC GCURSOR/GPRINT/POINT
+; surface: 156 dot columns, one byte pattern per
+; column, bit 0 the top dot, bit 6 the bottom dot,
+; bit 7 has no dot (seven rows); the ROM
+; stores it in the high-half columns, so point can
+; read it back there, exactly as BASIC POINT does. These call
+; the ROM, they do not reimplement the nibble layout:
+; gcursor writes the ROM cursor state ($7875 column,
+; $7874 bit 0 cursor enabled, as BASIC GCURSOR does),
+; gprint stages the pattern in A and calls ROM
+; GPRINT_OUT ($EDEF, pattern at the cursor column)
+; then ROM MTRX_INC ($EDB1, cursor + 1 clamped at
+; 156), point stages the column in A and calls ROM
+; XREG_2_MATRIX_COL_1 ($EE22, X = matrix address)
+; and reads the two nibbles back. Contracts verified
+; in the emulator (tests/sharp_gfx_probe.ts); the
+; addresses are the declared ROM revision's.
+;
+; Bounds, declared: BASIC errors outside 0-155, here
+; the column clamps to 155 (gcursor, point). gprint
+; past the last column is a no-op and the cursor
+; stays at 156, as in BASIC, until gcursor moves it.
+; The simulator keeps the same cursor and display
+; RAM cells, so point reads back what gprint wrote.
+def GFX_COLS 156
+def GFX_CURSOR 30837
+def GFX_CURSOR_ENA 30836
+
+; Simulator display address of a clamped column:
+; quarters of 39 columns alternate the two display
+; pages, the second half of the columns lives in the
+; high nibbles. Only the sim bodies use this; the
+; target asks the ROM for the address.
+'gfx-addr :['n Number
+  'q n / 39
+  'base either [q % 2] < 1 [30208] [30464]
+  base + [n % 39] * 2
+]
+'gfx-clamp :['n Number either n > 155 [155] [n]]
+
+'gfx-cursor-sim :['n Byte
+  poke GFX_CURSOR [gfx-clamp [n] !n] !<
+  poke GFX_CURSOR_ENA [peek GFX_CURSOR_ENA] bor 1 !<
+]
+'gfx-print-sim :['pattern Byte
+  'c peek GFX_CURSOR
+  'a gfx-addr [gfx-clamp [c] !n] !n
+  'p pattern
+  if [c] !n < 156 [
+    if [c] !n < 78 [
+      poke a [[peek a] band 240] bor [p band 15]
+      poke a + 1 [[peek a + 1] band 240] bor [[p band 112] shr 4]
+    ]
+    if [c] !n > 77 [
+      poke a [[peek a] band 15] bor [[p band 15] shl 4]
+      poke a + 1 [[peek a + 1] band 15] bor [p band 240]
+    ]
+    poke GFX_CURSOR c + 1 !<
+  ]
+]
+'gfx-point-sim :['n Byte
+  'c gfx-clamp [n] !n
+  'a gfx-addr [c] !n
+  'r either [c] !n < 78 [
+    [[peek a] band 15] bor [[peek a + 1] band 15] shl 4] [
+    [[peek a] shr 4] bor [[peek a + 1] band 240]
+  ]
+  r !<
+]
+
+'gcursor :[ naked 'n Byte
+  asm [
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "CPA #$9C"
+    "BNC gfx_cursor_ok"
+    "LDA #$9B"
+    "gfx_cursor_ok:"
+    "STA $7875"
+    "LDA $7874"
+    "ORA #$01"
+    "STA $7874"
+    "RTN"
+  ]
+  sim '[ gfx-cursor-sim n ] ]
+
+'gprint :[ naked 'pattern Byte
+  asm [
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "STA XL"
+    "LDA $7875"
+    "CPA #$9C"
+    "BC gfx_print_done"
+    "LDA XL"
+    "PSH U"
+    "SJP $EDEF"
+    "POP U"
+    "SJP $EDB1"
+    "gfx_print_done:"
+    "RTN"
+  ]
+  sim '[ gfx-print-sim pattern ] ]
+
+'point :[ naked 'n Byte
+  asm Byte [
+    "INC U"
+    "LDA (U)"
+    "INC U"
+    "CPA #$9C"
+    "BNC gfx_point_ok"
+    "LDA #$9B"
+    "gfx_point_ok:"
+    "PSH U"
+    "SJP $EE22"
+    "CPA XH,#$76"
+    "BC gfx_point_high"
+    "LDA (X)+"
+    "AND #$0F"
+    "STA YL"
+    "LDA (X)"
+    "AND #$0F"
+    "AEX"
+    "REC"
+    "ADC YL"
+    "BRA gfx_point_done"
+    "gfx_point_high:"
+    "LDA (X)+"
+    "AND #$F0"
+    "AEX"
+    "STA YL"
+    "LDA (X)"
+    "AND #$F0"
+    "REC"
+    "ADC YL"
+    "gfx_point_done:"
+    "POP U"
+    "DEC U"
+    "STA (U)"
+    "DEC U"
+    "LDA #$00"
+    "STA (U)"
+    "RTN"
+  ]
+  sim '[ gfx-point-sim n ] ]

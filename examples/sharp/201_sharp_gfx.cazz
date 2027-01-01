@@ -1,0 +1,19 @@
+; Sharp PC-1500 graphic columns: GCURSOR, GPRINT and
+; POINT from BASIC, through the ROM calls. A column
+; is one byte pattern, bit 0 the top dot, bit 6 the
+; bottom dot, bit 7 lost. Draw a diagonal staircase,
+; then read one column back with point and invert
+; the whole line, as the BASIC manual does.
+; Compact this fits the base 1792 bytes.
+include "lib/sharp.cazz"
+
+cls
+loop i 156 [
+  gcursor i !<
+  gprint [1 shl [i % 7]] !<
+]
+prin point 10
+loop i 156 [
+  gcursor i !<
+  gprint 127 - point i !< !<
+]
