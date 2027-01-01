@@ -11,8 +11,8 @@
     "example:c64-zp:ok": 196,
     "example:freebsd:error": 8,
     "example:freebsd:ok": 69,
-    "example:linux:error": 9,
-    "example:linux:ok": 71,
+    "example:linux:error": 8,
+    "example:linux:ok": 72,
     "example:vcs:ok": 5,
     "example:vic20-16k:error": 7,
     "example:vic20-16k:ok": 61,
@@ -4856,24 +4856,17 @@
       "id": "example:x86/24_freebsd_gol.cazz:linux",
       "kind": "example",
       "mode": "linux",
-      "status": "error",
-      "diagnostics": [
-        {
-          "filename": "/main.cazz",
-          "row": 2,
-          "col": 1,
-          "message": "lib/freebsd.cazz is for target freebsd, but the current target is linux",
-          "warning": false
-        }
-      ]
+      "status": "ok",
+      "asmLength": 73271,
+      "asmSha256": "b1ea0f688fab6d473add563ddc179a3b20d7448beafd35029af3822a1a31a8fb"
     },
     {
       "id": "example:x86/24_freebsd_gol.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
       "status": "ok",
-      "asmLength": 72975,
-      "asmSha256": "3b93a95ac3d03e5622693da126b86bad0b96eae34e23af7272dbcc3d635048ac"
+      "asmLength": 73658,
+      "asmSha256": "08b247a41c03a508add52c24352f394a5428e05f0f2561cc52d11104de582207"
     },
     {
       "id": "example:x86/args.cazz:linux",
@@ -5843,9 +5836,9 @@
       "mode": "sim",
       "status": "error",
       "exitCode": 1,
-      "stdout": "  'delay array [0 1000000 * msec]\n                  ^ (row: 73 col: 19)\n",
-      "stdoutSha256": "bdd1a610d55b212fb35995743088fbc8a0cd591a55b66a294ac0d65a51aa3c1c",
-      "stderr": "(<repo>/lib/freebsd.cazz:73:19) ERROR: the literal 1000000 does not fit in a 16-bit unsigned Number (0..65535); write 1000000 !l for a Long literal, negative literals are modulo notation down to -65535\n"
+      "stdout": "loop 10 do \n     ^ (row: 6 col: 6)\n",
+      "stdoutSha256": "116f153e46a66df0ee21d209000b521c6ca2c3d8cf7bbcb91f43f1953ce2be04",
+      "stderr": "(<repo>/examples/x86/editor.cazz:6:6) ERROR: macro 'loop' parameter 1 expects a word name, but got '10'\n"
     },
     {
       "id": "sim:core/native_replacement.cazz",

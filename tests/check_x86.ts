@@ -1729,18 +1729,40 @@ print SYS_openat
 }
 
 // nanosleep and the Termios surface kept from the old
-// lib file still compile on the variant.
+// lib file still compile on the variant. The
+// nanosecond scale folds to one imul by 1000000
+// after the modulo, in the asm.
 {
     const { asm } = await compileFreeBsd(`
 include "lib/freebsd.cazz"
-nanosleep 1
+nanosleep 1100
 'tio new Termios []
 'r syscall4 SYS_ioctl 0 9999 [tio !addr]
 print r
 `);
     check("freebsd nanosleep and Termios compile",
-        asm.includes("240"));
+        asm.includes("# NUMBER 240")
+        && asm.includes("imul rax, rax, 1000000"));
 }
+
+// nanosleep is the same word in both twin
+// libraries (Ottavio, 2027-01-01): it existed
+// only on FreeBSD, so a program including only
+// lib/{target}.cazz and calling it (the Game of
+// Life example) did not port. And the old body
+// folded msec into the timespec nanosecond
+// field, EINVAL at msec >= 1000 on both kernels:
+// 1100 ms must really elapse on Linux here; the
+// FreeBSD form is the same split, compile-only
+// above, run natively only on azucena.
+await checkExpected("linux nanosleep over one second", `
+include "lib/std.cazz"
+include "lib/{target}.cazz"
+include "lib/os.cazz"
+'t0 now-ms
+nanosleep 1100
+print [now-ms - t0 >= 1000]
+`, "Y\n");
 
 // Refusals name the same reasons on freebsd.
 await checkRefusal("freebsd gensym refused (compile-time)", `
@@ -1964,6 +1986,7 @@ print SYS_write
         "(SYS_write 1 on linux, 4 on freebsd, same source)");
 }
 for (const program of [
+    "tests/x11_probe.cazz",
     "tests/retro_probe.cazz",
     "tests/native_probe.cazz",
     "tests/retro_sound_probe.cazz",

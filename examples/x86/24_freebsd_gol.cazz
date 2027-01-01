@@ -1,5 +1,9 @@
+; Game of Life, same source on Linux and FreeBSD:
+; the {target} include picks the twin library and
+; nanosleep is the same word in both. The file
+; name keeps its FreeBSD origin.
 include "lib/std.cazz"
-include "lib/freebsd.cazz"
+include "lib/{target}.cazz"
 
 'W :[20]
 'H :[10]

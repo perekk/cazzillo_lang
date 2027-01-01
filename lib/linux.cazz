@@ -415,3 +415,21 @@ include "lib/core.cazz"
 'os-shmctl :['id Number 'cmd Number 'buf Number
   syscall4 SYS_shmctl id cmd buf
 ]
+
+; Sleep for the given milliseconds, twin of the
+; FreeBSD word of the same name and signature, so
+; a program including only lib/{target}.cazz (the
+; Game of Life example) ports with no source edit.
+; Seconds and nanoseconds are split: a timespec
+; nanosecond field at or above 1000000000 is
+; EINVAL on both kernels, so msec >= 1000 must
+; not be folded into it. lib/os.cazz sleep-ms is
+; the restarting form; this is the raw one-shot.
+; The nanoseconds are * 1000 * 1000, not a
+; 1000000 literal: this file is also parsed by
+; the 16-bit simulator, which refuses that
+; literal even in a word it never calls.
+'nanosleep :['msec Number
+  'delay array [msec / 1000 [msec % 1000] * 1000 * 1000]
+  drop syscall3 SYS_nanosleep delay !addr 0
+]

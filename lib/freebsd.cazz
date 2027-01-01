@@ -65,12 +65,12 @@ include "lib/core.cazz"
 'SYS_mmap :[ '[477] ]
 'SYS_openat :[ '[499] ]
 
-; Sleep for the given milliseconds. The timespec is a
-; two-qword array (seconds, nanoseconds) on the arena;
-; the second syscall argument is the remainder pointer,
-; unused here.
+; Sleep msec, twin of the Linux word. Timespec
+; split sec/nsec (nsec >= 1e9 is EINVAL, so the
+; old fold slept not at all at msec >= 1000);
+; * 1000 * 1000 for the 16-bit simulator parser.
 'nanosleep :['msec Number
-  'delay array [0 1000000 * msec]
+  'delay array [msec / 1000 [msec % 1000] * 1000 * 1000]
   drop syscall3 SYS_nanosleep delay !addr 0
 ]
 

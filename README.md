@@ -799,7 +799,18 @@ the same way.
 deno run --allow-all cazz.ts linux compile examples/core/18_func.cazz
 deno run --allow-all cazz.ts linux run examples/core/18_func.cazz
 deno run --allow-all cazz.ts freebsd compile examples/x86/24_freebsd_gol.cazz
+deno run --allow-all cazz.ts linux compile examples/x86/24_freebsd_gol.cazz
 ```
+
+Portable x86 programs write `include "lib/{target}.cazz"` once and
+the compiler picks the Linux or FreeBSD twin library, so the same
+source (the Game of Life above, the X11/retro/native demos
+219-223) compiles for both with no include to change; the graphics
+libraries `lib/x11.cazz`, `lib/retro.cazz`, `lib/native.cazz` and
+`lib/retro-sound.cazz` are one identical text for both systems.
+Running the FreeBSD form is the native test on a FreeBSD machine
+(`bench/os-lib/AZUCENA.md`); here it is cross-compiled and the ELF
+brand inspected, never claimed as run.
 
 Forms outside the covered set — 6502 naked/inline asm, hardware
 `poke`/`peek` below 64 KiB, indirect calls — are refused with a clear

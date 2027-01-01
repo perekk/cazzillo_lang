@@ -1,8 +1,13 @@
 # OS base library probes on azucena (FreeBSD)
 
 FreeBSD was declared verified on 2026-12-31, when
-all five groups below ran natively on azucena at
-main e288c7f and printed ALL OK. Before that run
+the first five groups below ran natively on azucena
+at main e288c7f and printed ALL OK. Groups 6-9
+(Unix sockets, X11, retro, native and sound) are
+written the same way but are not verified until
+they run natively on azucena: cross-compiling and
+inspecting the asm here never claims that run.
+Before that run
 each probe was only cross-compiled for the freebsd
 target and the generated asm inspected (syscall
 numbers, flag values, struct offsets, carry-flag
@@ -298,6 +303,9 @@ echo $status
 ./examples/x86/221_retro_sprites
 ./cazz freebsd compile examples/x86/222_retro_patterns.cazz
 ./examples/x86/222_retro_patterns
+# optional measuring instrument, same source:
+./cazz freebsd compile tests/retro_present_bench.cazz
+./tests/retro_present_bench
 ```
 
 Expected: the probe ends with
@@ -339,12 +347,20 @@ cd ~/src/mio_linguaggio_cazzillo
 echo $status
 ./cazz freebsd compile tests/retro_sound_probe.cazz
 ./tests/retro_sound_probe
+echo $status
 ./cazz freebsd compile examples/x86/223_native_interface.cazz
 ./examples/x86/223_native_interface
+# optional measuring instruments, same source:
+./cazz freebsd compile tests/native_present_rects_bench.cazz
+./tests/native_present_rects_bench
+./cazz freebsd compile tests/x11_request_storm_bench.cazz
+./tests/x11_request_storm_bench
 ```
 
 Expected: `NATIVE PROBE ALL OK` and
 `RETRO SOUND PROBE ALL OK`, exit status 0.
+The optional benches print their timings; the
+storm bench ends with `STORM DONE`.
 The demo shows a panel and button at the real
 window size, redraws on resize, counts button
 clicks, closes on key or window-manager close.
