@@ -1354,22 +1354,46 @@ export type ExpansionScopeNode = {
 };
 
 // Precomputed clone plan for a template: flat token/context
-// lists with index links, so cloning is loops over arrays
-// instead of recursive walks with identity maps (a naive
-// deep clone of a library-sized template measured ~6.6 ms,
-// most of it context/spec remapping). Definition specs are
-// shared between template and clone: checkForUnusedCode
-// resets spec.reference on every use, the simulator
-// rewrites spec/signature addresses when a definition
-// executes, and registering a definition replaces an entry
-// in the clone's copied definition table. The one mutation
-// that must not leak back is appending an overload
-// signature, handled in buildExpansionScopeTemplate.
+// lists with integer index links -- the occurrence side
+// table of the immutable-AST design. A template token is a
+// shared immutable node; one occurrence of it in a
+// descendant scope is the integer index into these arrays
+// (child links, context link), not a copied shell. Cloning
+// a template for a descendant scope therefore materialises
+// only the root and the expansion level containers, the
+// tokens whose child list, loc and context are occurrence
+// state (definitions append into them); every definition
+// subtree is shared with the ancestor template. The
+// mutable stamps a run writes on shared tokens
+// (parent/sibling/index, functionIndex, auxSimValue,
+// ref_block parameter reversal, DCE child-list splices)
+// are exactly the ones the expansion undo/snapshot already
+// restores or relink resets before the next run, and runs
+// are sequential. What must not leak back is scope state:
+// appended definitions and overload copies register in the
+// descendant occurrence contexts (cloned here, tables
+// copy-on-write), and definition resolution for DCE goes
+// through the occurrence contexts by integer context id
+// (contextIds), so an existing statement and a reference
+// in an appended definition meet on the same spec copy.
+// Definition specs are shared between template and clone:
+// checkForUnusedCode resets spec.reference on every use,
+// the simulator rewrites spec/signature addresses when a
+// definition executes, and registering a definition
+// replaces an entry in the clone's copied definition
+// table. The one mutation that must not leak back is
+// appending an overload signature, handled in
+// buildExpansionScopeTemplate.
 export type ExpansionClonePlan = {
     tokens: Token[],
     childIndices: number[][],
     tokenContextIndex: number[],
     contexts: Context[],
+    // Integer occurrence id of each template context:
+    // ancestor context -> index into contexts, so a
+    // descendant occurrence context is contexts[id] in
+    // the clone's parallel array.
+    contextIds: Map<Context, number>,
     contextParentIndex: number[],
     contextElementIndex: number[],
     // Token indices whose child list the clone must

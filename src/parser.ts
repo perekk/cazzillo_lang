@@ -4066,6 +4066,7 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
         childIndices,
         tokenContextIndex,
         contexts,
+        contextIds: contextIndex,
         contextParentIndex: contexts.map(c => indexContext(c.parent)),
         contextElementIndex: contexts.map(c =>
             c.element === undefined ? -1 : tokenIndex.get(c.element) ?? -1),
@@ -4102,33 +4103,107 @@ function cloneExpansionProgram(
         const aliases = S.contextAliasNames.get(plan.contexts[i]);
         if (aliases !== undefined) S.contextAliasNames.set(contexts[i], new Set(aliases));
     }
-    const tokens: Token[] = new Array(plan.tokens.length);
-    for (let i = 0; i < tokens.length; i++) {
+    // Occurrence materialisation (immutable AST, integer
+    // side table): every template token is a shared node;
+    // this descendant occurrence is its plan index. Only
+    // the root and the expansion level containers get a
+    // fresh shell, because their child list (definitions
+    // append into it), loc and context are occurrence
+    // state. Definition subtrees are shared with the
+    // ancestor template: the stamps a run writes on them
+    // are restored by the expansion undo/snapshot or reset
+    // by relink, and scope resolution goes through the
+    // occurrence contexts below, keyed by integer context
+    // id. This is what removes the quadratic term: a
+    // descendant template used to copy every shell of the
+    // ancestor (1.75M shells over 393 clones on the x11
+    // compile), now it copies one shell per level.
+    const tokens: Token[] = plan.tokens.slice();
+    const materialise = (i: number) => {
         const source = plan.tokens[i];
         const cloned = cloneTokenShellCore(source);
         const mask = plan.coldMasks[i];
         if (mask !== 0) copyColdFields(source, cloned, mask);
         const contextIndex = plan.tokenContextIndex[i];
         cloned.context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
+        cloned.loc = loc;
         tokens[i] = cloned;
-    }
-    for (const i of plan.childListIndices) {
+    };
+    materialise(0);
+    for (const i of plan.levelBlockIndices) materialise(i);
+    // Fresh child lists for the materialised containers,
+    // with nested level containers pointing at their own
+    // occurrence shell; shared children stay shared.
+    const relinkContainer = (i: number) => {
         const childIndices = plan.childIndices[i];
         const childs: Token[] = new Array(childIndices.length);
         for (let j = 0; j < childIndices.length; j++) {
             childs[j] = tokens[childIndices[j]];
         }
         tokens[i].childs = childs;
-    }
-    for (const i of plan.levelBlockIndices) {
-        tokens[i].loc = loc;
-    }
+    };
+    relinkContainer(0);
+    for (const i of plan.levelBlockIndices) relinkContainer(i);
     for (let i = 0; i < contexts.length; i++) {
         const elementIndex = plan.contextElementIndex[i];
         if (elementIndex >= 0) contexts[i].element = tokens[elementIndex];
     }
-    tokens[0].loc = loc;
     return { prog: tokens[0], tokens, contexts };
+}
+
+// Occurrence side table of a descendant template: the
+// ancestor clone plan (integer token/context ids) plus
+// this occurrence's cloned contexts, parallel to
+// plan.contexts. Shared definition tokens still carry
+// their ancestor context; resolution that must see this
+// scope's appended definitions and overload copies goes
+// through here, mapping each ancestor context in the
+// token's chain to its occurrence context by integer id.
+// A template restored from a .caxx snapshot has no entry:
+// its tokens carry their own descendant contexts already,
+// and the resolver falls back to them.
+const expansionOccurrences = new WeakMap<Token, {
+    plan: ExpansionClonePlan,
+    contexts: Context[],
+}>();
+
+// The occurrence context of one shared token in this
+// template: its ancestor context mapped by integer id,
+// or the context it carries when there is no occurrence
+// side table (root template, .caxx restore, new tokens).
+function occurrenceContextOf(
+    root: Token, context: Context | undefined,
+): Context | undefined {
+    if (context === undefined) return undefined;
+    const occurrence = expansionOccurrences.get(root);
+    if (occurrence === undefined) return context;
+    const id = occurrence.plan.contextIds.get(context);
+    return id !== undefined ? occurrence.contexts[id] : context;
+}
+
+function resolveOccurrenceDefinition(
+    root: Token, token: Token, name: string,
+): VarDefinitionSpec | undefined {
+    const occurrence = expansionOccurrences.get(root);
+    if (occurrence === undefined) {
+        return getWordDefinition(token.context, name);
+    }
+    for (let context = token.context; context !== undefined;
+        context = context.parent) {
+        const id = occurrence.plan.contextIds.get(context);
+        const occurrenceContext = id !== undefined
+            ? occurrence.contexts[id] : undefined;
+        // This scope's table first: an appended overload
+        // copy or a definition appended at this level
+        // shadows the ancestor entry of the same name.
+        // The ancestor table second: an alias placeholder
+        // registered there after this occurrence's table
+        // copied on write is still visible.
+        const spec = occurrenceContext?.varsDefinition[name]
+            ?? context.varsDefinition[name];
+        if (spec !== undefined) return spec;
+    }
+    return undefined;
 }
 
 type ExpansionProgramSnapshot = {
@@ -4156,6 +4231,19 @@ function snapshotExpansionProgram(astProgram: Token): ExpansionProgramSnapshot {
             token.childs.forEach(walk);
         };
         walk(astProgram);
+        // Occurrence contexts too: checkForUnusedCode
+        // filters their tables, and the restore must put
+        // them back even though no shared token carries
+        // them as its context.
+        const occurrence = expansionOccurrences.get(astProgram);
+        if (occurrence !== undefined) {
+            for (const context of occurrence.contexts) {
+                if (!seenContexts.has(context)) {
+                    seenContexts.add(context);
+                    contexts.push(context);
+                }
+            }
+        }
         plan = { tokens, contexts };
         S.expansionSnapshotPlans.set(astProgram, plan);
     }
@@ -4250,6 +4338,10 @@ function buildExpansionScopeTemplate(
     }
     const cloned = cloneExpansionProgram(ancestor, loc);
     const astProgram = cloned.prog;
+    expansionOccurrences.set(astProgram, {
+        plan: ancestor.clonePlan!,
+        contexts: cloned.contexts,
+    });
 
     // Function specs are shared with the ancestor
     // template (macro step 5): appending an overload
@@ -13261,13 +13353,19 @@ type ReferenceHooks = {
     context?: (context: Context) => void,
     enter?: (token: Token) => void,
     exit?: (token: Token) => void,
+    // Definition resolution for one reference token: the
+    // expansion DCE passes the occurrence resolver, so a
+    // shared template token resolves in the descendant
+    // scope (appended definitions, overload copies)
+    // instead of the ancestor context it carries.
+    resolve?: (token: Token, name: string) => VarDefinitionSpec | undefined,
 };
 
 function scanSimReferences(token: Token, hooks: ReferenceHooks, visited: Set<VarDefinitionSpec>) {
     if (token.type === "word_block" || token.type === "syntax_block") return;
     if (token.type === "word" || token.type === "set_word"
         || (token.type === "literal" && token.out?.[0] === "word")) {
-        const def = getWordDefinition(token.context, token.txt);
+        const def = (hooks.resolve?.(token, token.txt) ?? getWordDefinition(token.context, token.txt));
         if (def && !visited.has(def)) {
             visited.add(def);
             hooks.simReference?.(def, token);
@@ -13346,7 +13444,7 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                 || child.type === "set_word"
                 || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
             )) {
-                const def = getWordDefinition(child.context, child.txt);
+                const def = (hooks.resolve?.(child, child.txt) ?? getWordDefinition(child.context, child.txt));
                 if (def) hooks.reference(def, child);
             }
 
@@ -13357,7 +13455,7 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                     if (varNames.length > 0) {
                         for (let j = 0; j < varNames.length; j++) {
                             const varName = varNames[j];
-                            const varDef = getWordDefinition(child.context, varName);
+                            const varDef = (hooks.resolve?.(child, varName) ?? getWordDefinition(child.context, varName));
                             if (varDef) hooks.reference(varDef, wordToken);
                         }
                     }
@@ -13368,7 +13466,7 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                         const result = regex.exec(wordToken.txt);
                         if (result) {
                             const varName = result[1];
-                            const varDef = getWordDefinition(child.context, varName);
+                            const varDef = (hooks.resolve?.(child, varName) ?? getWordDefinition(child.context, varName));
                             if (varDef) hooks.reference(varDef, child);
                         }
                     }
@@ -13395,11 +13493,11 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                 const scanTemplate = (node: Token) => {
                     if (node.type === "word" || node.type === "lit_word"
                         || node.type === "set_word") {
-                        const def = getWordDefinition(child.context, node.txt);
+                        const def = (hooks.resolve?.(node, node.txt) ?? getWordDefinition(child.context, node.txt));
                         if (def) hooks.reference(def, node);
                     }
                     for (const name of getVarNamesInText(node.txt)) {
-                        const def = getWordDefinition(child.context, name);
+                        const def = (hooks.resolve?.(node, name) ?? getWordDefinition(child.context, name));
                         if (def) hooks.reference(def, node);
                     }
                     for (const element of node.childs) scanTemplate(element);
@@ -13412,8 +13510,8 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                             const varNames = wordToken.txt.includes("{")
                                 ? getVarNamesInText(wordToken.txt) : [];
                             for (const varName of varNames) {
-                                const varDef = getWordDefinition(
-                                    node.context, varName);
+                                const varDef = hooks.resolve?.(node, varName)
+                                    ?? getWordDefinition(node.context, varName);
                                 if (varDef) hooks.reference(varDef, wordToken);
                             }
                         }
@@ -13434,6 +13532,11 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
 }
 
 export function checkForUnusedCode(ast: Token) {
+    // Shared template nodes resolve in this occurrence's
+    // scope (appended definitions, overload copies), not
+    // in the ancestor context they carry.
+    const resolve = (token: Token, name: string) =>
+        resolveOccurrenceDefinition(ast, token, name);
     // Naked definitions are exempt from removal here: their
     // liveness is decided after code generation, by scanning
     // the generated asm for calls to their labels (see
@@ -13468,6 +13571,7 @@ export function checkForUnusedCode(ast: Token) {
         const resetSpecs = new Set<VarDefinitionSpec>();
         countReferences(token, {
             reference: (def, refToken) => { def.reference.push(refToken); },
+            resolve,
             simVisited: simReferencedDefs,
             context: (context) => {
                 for (const def of Object.values(context.varsDefinition)) {
@@ -13515,7 +13619,7 @@ export function checkForUnusedCode(ast: Token) {
                 // (the plasma band does exactly that), so
                 // the declaration is a root.
                 if (child.childs[0]?.type === "rom_array" && romArrayAsmUsed(child.txt)) continue;
-                const def = getWordDefinition(child.context, child.txt);
+                const def = resolve(child, child.txt);
                 if (def === undefined) {
                     logError(child.loc, `cannot find the definition of word '${child.txt}'`);
                     exit();
@@ -13549,7 +13653,7 @@ export function checkForUnusedCode(ast: Token) {
             }
             if (child.type === "struct") {
                 const structName = child.childs[0].txt;
-                const def = getWordDefinition(child.context, structName);
+                const def = resolve(child, structName);
                 if (def === undefined) {
                     logError(child.loc, `cannot find the definition of struct '${structName}'`);
                     exit();
@@ -13577,7 +13681,11 @@ export function checkForUnusedCode(ast: Token) {
         // expansion then reported them unknown.
         const ownsContext = token.type === "prog" || token.type === "block"
             || token.type === "ref_block" || token.type === "array_block";
-        const context = token.context;
+        // A shared template node carries its ancestor
+        // context; the table this pass may filter is the
+        // occurrence context of this scope, whose entries
+        // are the specs references were counted on.
+        const context = occurrenceContextOf(ast, token.context);
         if (ownsContext && !context) {
             logError(token.loc, `'${token.txt}' does not have a context`);
             exit();
@@ -13702,9 +13810,9 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
                 // counted as a template reference, not as a
                 // statement the graph can splice: fall back.
                 if (inCastSyntax) { invalid = true; return; }
-                const spec = child.type === "lit_word"
-                    ? getWordDefinition(child.context, child.txt)
-                    : getWordDefinition(child.context, child.childs[0]?.txt ?? "");
+                const spec = resolveOccurrenceDefinition(astProgram, child,
+                    child.type === "lit_word"
+                        ? child.txt : child.childs[0]?.txt ?? "");
                 if (spec === undefined) { invalid = true; return; }
                 const grab = child.type === "lit_word"
                     && child.childs.length === 1 && child.childs[0].grabFromStack;
@@ -13753,6 +13861,8 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     const simFunctionRefs: ExpansionDcePlan["simFunctionRefs"] = [];
     const ownerStack: Array<ExpansionDceNode | undefined> = [undefined];
     countReferences(astProgram, {
+        resolve: (token, name) =>
+            resolveOccurrenceDefinition(astProgram, token, name),
         reference: (def) => {
             const owner = ownerStack.at(-1);
             const id = specId(def);
@@ -13828,6 +13938,8 @@ function prepareExpansionProgram(
         context: block.context,
     } as Token;
     countReferences(callWrapper, {
+        resolve: (token, name) =>
+            resolveOccurrenceDefinition(astProgram, token, name),
         reference: (def) => { callSpecs.add(def); },
     });
 
