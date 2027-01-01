@@ -7,11 +7,19 @@ each probe was only cross-compiled for the freebsd
 target and the generated asm inspected (syscall
 numbers, flag values, struct offsets, carry-flag
 error shim, static ELF branded for FreeBSD 10.0). The portable
-libraries `lib/os.cazz` and `lib/file.cazz` are
-byte-identical for both systems; each
-`bench/os-lib/*_freebsd.cazz` is the matching
-`tests/os_*_probe.cazz` with the one include line
-changed from `lib/linux.cazz` to `lib/freebsd.cazz`.
+libraries `lib/os.cazz`, `lib/file.cazz`,
+`lib/x11.cazz`, `lib/retro.cazz`, `lib/native.cazz`
+and `lib/retro-sound.cazz` are byte-identical for
+both systems, and so is every probe and demo below:
+each one writes `include "lib/{target}.cazz"` once
+and the compiler picks `lib/linux.cazz` for target
+linux, `lib/freebsd.cazz` for target freebsd. There
+is no include to change and no FreeBSD twin copy to
+drift (the old `bench/os-lib/*_freebsd.cazz` copies
+are gone; the retro and x11 ones had already fallen
+62 and 40 lines behind their Linux probes). On
+azucena the only difference from Linux is the word
+`freebsd` in the compile command.
 
 On azucena, in the repo, with fish:
 
@@ -36,8 +44,8 @@ Linux stores rsp instead, the declared entry
 difference.
 
 ```fish
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd.cazz
-env CAZZILLO_PROBE=valore ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_args_probe_freebsd uno "due tre"
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_args_probe.cazz
+env CAZZILLO_PROBE=valore ~/src/mio_linguaggio_cazzillo/tests/os_args_probe uno "due tre"
 echo $status
 ```
 
@@ -62,8 +70,8 @@ termios raw mode (declared in lib/os.cazz): the
 terminal stays canonical with echo.
 
 ```fish
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd.cazz
-printf 'prima riga\n\nseconda\r\nX' | ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_stdin_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_stdin_probe.cazz
+printf 'prima riga\n\nseconda\r\nX' | ~/src/mio_linguaggio_cazzillo/tests/os_stdin_probe
 echo $status
 ```
 
@@ -98,8 +106,8 @@ kernel they return ENOSYS through file-error, a
 clean errno, not a crash.
 
 ```fish
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd.cazz
-~/src/mio_linguaggio_cazzillo/bench/os-lib/os_fs_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_fs_probe.cazz
+~/src/mio_linguaggio_cazzillo/tests/os_fs_probe
 echo $status
 ls
 ```
@@ -147,6 +155,24 @@ ok dir gone
 OS FS PROBE ALL OK
 ```
 
+The file library probe is the same source too
+(it writes and removes its own files in the
+current directory, hence /tmp/os-probe):
+
+```fish
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/file_lib_probe.cazz
+~/src/mio_linguaggio_cazzillo/tests/file_lib_probe
+echo $status
+ls
+```
+
+Expected: one `ok` line per comparison ending
+with `FILE PROBE ALL OK`, exit status 0, and the
+temporary directory empty afterwards. Asm
+inspected: openat 499, read 3, write 4, close 6,
+lseek 478, open-write flags 1537, open-append
+flags 521, carry-flag shim present.
+
 ## Group 4: exit code, sleep, date and time
 
 Asm inspected: exit 1, clock_gettime 232 with
@@ -155,11 +181,11 @@ present. Date/time is UTC, declared: no timezone
 database, no local time.
 
 ```fish
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd.cazz
-~/src/mio_linguaggio_cazzillo/bench/os-lib/os_time_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_time_probe.cazz
+~/src/mio_linguaggio_cazzillo/tests/os_time_probe
 echo $status
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd.cazz
-~/src/mio_linguaggio_cazzillo/bench/os-lib/os_exit_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_exit_probe.cazz
+~/src/mio_linguaggio_cazzillo/tests/os_exit_probe
 echo $status
 ```
 
@@ -182,8 +208,8 @@ present, including the new syscall6 word. IPv4
 dotted-quad only, no DNS: declared in lib/os.cazz.
 
 ```fish
-~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd.cazz
-~/src/mio_linguaggio_cazzillo/bench/os-lib/os_socket_probe_freebsd
+~/src/mio_linguaggio_cazzillo/cazz freebsd compile ~/src/mio_linguaggio_cazzillo/tests/os_socket_probe.cazz
+~/src/mio_linguaggio_cazzillo/tests/os_socket_probe
 echo $status
 ```
 
@@ -205,9 +231,9 @@ Filesystem paths only, no abstract namespace.
 
 ```fish
 cd ~/src/mio_linguaggio_cazzillo
-./cazz freebsd compile bench/os-lib/os_unix_probe_freebsd.cazz
+./cazz freebsd compile tests/os_unix_probe.cazz
 cd /tmp/os-probe
-~/src/mio_linguaggio_cazzillo/bench/os-lib/os_unix_probe_freebsd
+~/src/mio_linguaggio_cazzillo/tests/os_unix_probe
 echo $status
 ls
 ```
@@ -231,8 +257,8 @@ back with GetImage and waits for Expose.
 
 ```fish
 cd ~/src/mio_linguaggio_cazzillo
-./cazz freebsd compile bench/os-lib/x11_probe_freebsd.cazz
-./bench/os-lib/x11_probe_freebsd
+./cazz freebsd compile tests/x11_probe.cazz
+./tests/x11_probe
 echo $status
 ./cazz freebsd compile examples/x86/219_X11_window.cazz
 ./examples/x86/219_X11_window
@@ -262,14 +288,16 @@ back with GetImage.
 
 ```fish
 cd ~/src/mio_linguaggio_cazzillo
-./cazz freebsd compile bench/os-lib/retro_probe_freebsd.cazz
-./bench/os-lib/retro_probe_freebsd
+./cazz freebsd compile tests/retro_probe.cazz
+./tests/retro_probe
 echo $status
-./bench/os-lib/retro_probe_freebsd timing
+./tests/retro_probe timing
 ./cazz freebsd compile examples/x86/220_retro_balls.cazz
 ./examples/x86/220_retro_balls
 ./cazz freebsd compile examples/x86/221_retro_sprites.cazz
 ./examples/x86/221_retro_sprites
+./cazz freebsd compile examples/x86/222_retro_patterns.cazz
+./examples/x86/222_retro_patterns
 ```
 
 Expected: the probe ends with
@@ -277,12 +305,12 @@ Expected: the probe ends with
 prints present ms/frame at 1280x800, 1000x700
 and 777x555. The probe also covers software sprites (wrap,
 priority, collisions, instance 255). The demos
-show bouncing balls and 64 orbiting sprites in
+show bouncing balls, 64 orbiting sprites and
+fill/line patterns with zonal color-box in
 the retro framebuffer, survive i3 tiling
 resizes, and closes on any key, click or
-window-manager close. Note: the demos include
-lib/linux.cazz; change that one include to
-lib/freebsd.cazz before compiling on azucena.
+window-manager close. Same source as on Linux:
+nothing to change before compiling.
 
 ## Group 9: native graphics and sound
 
@@ -291,9 +319,9 @@ resolution RGB24 immediate drawing over X11,
 core-font text, resize through ConfigureNotify,
 explicit double buffering with partial and
 dirty-list present, pixmap surfaces blitted to
-the window or composed into the buffer. The
-FreeBSD probe is the full native probe with
-only the twin include swapped.
+the window or composed into the buffer. The probe
+is the same tests/native_probe.cazz that runs
+against Xvfb on Linux.
 Sound (lib/retro-sound.cazz): sid-audio-open
 tries OSS /dev/dsp first (native here), then
 ALSA hw ioctls (Linux-only, absent path here
@@ -306,11 +334,11 @@ runs natively in the i3 session on azucena.
 
 ```fish
 cd ~/src/mio_linguaggio_cazzillo
-./cazz freebsd compile bench/os-lib/native_probe_freebsd.cazz
-./bench/os-lib/native_probe_freebsd
+./cazz freebsd compile tests/native_probe.cazz
+./tests/native_probe
 echo $status
-./cazz freebsd compile bench/os-lib/retro_sound_probe_freebsd.cazz
-./bench/os-lib/retro_sound_probe_freebsd
+./cazz freebsd compile tests/retro_sound_probe.cazz
+./tests/retro_sound_probe
 ./cazz freebsd compile examples/x86/223_native_interface.cazz
 ./examples/x86/223_native_interface
 ```
@@ -320,6 +348,4 @@ Expected: `NATIVE PROBE ALL OK` and
 The demo shows a panel and button at the real
 window size, redraws on resize, counts button
 clicks, closes on key or window-manager close.
-Note: the demo includes lib/linux.cazz; change
-that one include to lib/freebsd.cazz before
-compiling on azucena.
+Same source as on Linux: nothing to change.

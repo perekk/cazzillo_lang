@@ -1,11 +1,11 @@
 ; Directory example: where we are and what is in
-; it. For FreeBSD change the first include to
-; lib/freebsd.cazz; nothing else changes,
-; lib/file.cazz is identical for both systems.
+; it. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library. lib/file.cazz is
+; identical for both systems.
 ; Run: deno run --allow-all cazz.ts linux compile examples/x86/dirs.cazz
 ; then: examples/x86/dirs
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/file.cazz"
 
 prin "cartella: " print current-dir

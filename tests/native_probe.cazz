@@ -5,7 +5,7 @@
 ; compared with what was asked; resize truth
 ; arrives as ConfigureNotify.
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

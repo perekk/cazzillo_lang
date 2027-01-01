@@ -2,7 +2,7 @@
 ; Portable operating-system library (Teresa,
 ; 2026-12-30, overnight delegation from Perekk).
 ; Include the OS library first, then this file:
-;   include "lib/linux.cazz"    ; or lib/freebsd.cazz
+;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/os.cazz"
 ; and, for the filesystem words, lib/file.cazz as
 ; well (order between file and os does not matter).

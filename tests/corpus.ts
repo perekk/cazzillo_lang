@@ -287,16 +287,22 @@ async function mapPool<T, R>(items: T[], jobs: number, fn: (item: T) => Promise<
 }
 
 const EXAMPLE_CLASSES = ["core", "c64", "vic20", "vcs", "amiga", "sharp", "x86"];
-// GUI demos whose OS include is written for Linux
-// (the header says to swap it for lib/freebsd.cazz on
-// FreeBSD): golden-compiled for Linux only, the
-// FreeBSD form is the AZUCENA manual check.
+// GUI demos write include "lib/{target}.cazz" once,
+// like every portable x86 program, so 219 and 223
+// are golden-compiled for freebsd too. The retro
+// demos 220-222 stay linux-only in the corpus for
+// one declared reason: a cold retro-prefix compile
+// exceeds the 60s per-entry budget (measured
+// 2027-01-01, load ~0), so a freebsd entry would
+// register timeout, not truth. Their freebsd form
+// is proven by the CLI compiles in check_x86 and
+// run natively from bench/os-lib/AZUCENA.md; when
+// retro compile time fits the budget, delete this
+// set and register the three entries.
 const LINUX_ONLY_EXAMPLES = new Set([
-    "x86/219_X11_window.cazz",
     "x86/220_retro_balls.cazz",
     "x86/221_retro_sprites.cazz",
     "x86/222_retro_patterns.cazz",
-    "x86/223_native_interface.cazz",
 ]);
 const CLASS_MODES: Record<string, string[]> = {
     core: ["c64-zp", "vic20-16k", "linux", "freebsd", "amiga", "amiga-dos"],

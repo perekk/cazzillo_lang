@@ -5,7 +5,9 @@
 ; syscall numbers below and the syscall3/syscall4
 ; words. It is the FreeBSD twin of lib/linux.cazz:
 ; same names and signatures, so a program using them
-; ports by changing the include (and the numbers).
+; ports by writing include "lib/{target}.cazz" once:
+; the compiler picks this file for freebsd and its
+; twin for linux, no source edit.
 ;
 ; The syscall words are asm macros in the register
 ; convention of src/x86.ts: the arguments arrive in

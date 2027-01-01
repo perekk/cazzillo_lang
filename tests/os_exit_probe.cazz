@@ -1,10 +1,10 @@
 ; Exit-code probe (Valentina, 2026-12-30): prints
 ; one line, exits with code 7, never prints the
-; second line. Linux here; for FreeBSD change the
-; include to lib/freebsd.cazz (see
-; bench/os-lib/AZUCENA.md).
+; second line. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 
 print "before exit"

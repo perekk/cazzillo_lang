@@ -7,7 +7,7 @@
 ; file speaks it directly, so the binary stays
 ; static no-libc and keeps working indefinitely.
 ; Include order:
-;   include "lib/linux.cazz"   ; or lib/freebsd.cazz
+;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/os.cazz"
 ;   include "lib/file.cazz"    ; for ~/.Xauthority
 ;   include "lib/x11.cazz"

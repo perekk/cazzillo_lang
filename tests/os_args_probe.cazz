@@ -1,11 +1,11 @@
 ; Arguments/environment probe (Teresa, 2026-12-30).
 ; Run it with two arguments and one declared variable:
 ;   CAZZILLO_PROBE=valore ./os_args_probe uno "due tre"
-; Linux here; for FreeBSD change the include to
-; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md) --
-; everything else, and lib/os.cazz, is identical.
+; Same source on Linux and FreeBSD: the
+; {target} include picks the twin library. Everything else,
+; and lib/os.cazz, is identical (bench/os-lib/AZUCENA.md).
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 
 'fails 0

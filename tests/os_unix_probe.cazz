@@ -3,10 +3,11 @@
 ; filesystem socket in the current directory,
 ; real comparisons both ways, refused connect,
 ; overlong path refused before any syscall.
-; Linux here; for FreeBSD change the include to
-; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+; Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 

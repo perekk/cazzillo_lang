@@ -502,6 +502,29 @@ export function absoluteFileName(path: string): string {
     return "/" + parts.join("/");
 }
 
+// The {target} placeholder in an include path expands
+// to the current target name (amiga-dos under
+// --amiga-dos, matching the targets header), so one
+// portable program text includes the twin library of
+// whichever target it is compiled for:
+//   include "lib/{target}.cazz"
+// reads lib/linux.cazz for target linux and
+// lib/freebsd.cazz for target freebsd, with no source
+// edit and no duplicated twin program to drift. The
+// mechanism is generic -- the compiler substitutes a
+// name it already knows and learns nothing about any
+// library -- and the .caxx snapshot header already
+// carries the target, so a cached prefix is never
+// shared across the twins. On the simulator there is
+// no lib/sim.cazz, so the include fails naming the
+// expanded path: a program that needs a platform
+// library is not a simulator program.
+export function expandIncludeTarget(include: string): string {
+    const target = S.compileTarget === "amiga" && S.amigaDos
+        ? "amiga-dos" : S.compileTarget;
+    return include.replaceAll("{target}", target);
+}
+
 // Resolve an include path. A relative include is tried
 // against the working directory first (the historical
 // behaviour, so compiling from the repo root resolves
@@ -541,7 +564,7 @@ export function resolveIncludeFile(
     include: string,
     fromFile: string,
 ): string {
-    const trimmed = include.trim();
+    const trimmed = expandIncludeTarget(include.trim());
     if (trimmed.startsWith("/")) return absoluteFileName(trimmed);
     const candidates = [absoluteFileName(trimmed)];
     const fromAbs = absoluteFileName(fromFile);
@@ -1630,7 +1653,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
                     if (!includedFiles.has(includedPath)) {
                         includedFiles.add(includedPath);
                         const source = readFile(includedPath);
-                        checkTargetsHeader(source, currentToken.txt, previousToken.loc);
+                        checkTargetsHeader(source, expandIncludeTarget(currentToken.txt), previousToken.loc);
                         const included = tokenizer(source, includedPath, vocabulary, false, includedFiles);
                         ret = ret.concat(included);
                     }

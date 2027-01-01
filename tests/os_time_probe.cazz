@@ -3,10 +3,11 @@
 ; known epoch seconds, the live clock in range,
 ; sleep measured on the monotonic clock. Exit code
 ; has its own probe (tests/os_exit_probe.cazz).
-; Linux here; for FreeBSD change the include to
-; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+; Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 
 'fails 0

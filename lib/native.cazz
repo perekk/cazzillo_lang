@@ -3,7 +3,7 @@
 ; of Perekk's two graphics modes, system
 ; resolution for interfaces, standing on
 ; lib/x11.cazz beside lib/retro.cazz. Include:
-;   include "lib/linux.cazz"   ; or freebsd
+;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/os.cazz"
 ;   include "lib/file.cazz"
 ;   include "lib/x11.cazz"

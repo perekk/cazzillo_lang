@@ -2,11 +2,11 @@
 ; directory listing, mkdir/rmdir, delete, rename,
 ; current directory, with real comparisons. Run in
 ; a temporary directory; it creates probe-dir and
-; removes everything it made. Linux here; for
-; FreeBSD change the include to lib/freebsd.cazz
-; (see bench/os-lib/AZUCENA.md).
+; removes everything it made. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/file.cazz"
 
 'fails 0

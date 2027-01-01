@@ -7,7 +7,7 @@
 ; With argument "timing" also measures present
 ; cost at 1280x800 and a tiling-like 1000x700.
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

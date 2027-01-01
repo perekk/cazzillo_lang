@@ -8,7 +8,7 @@
 ; are in scan order, the shape a dirty list
 ; from widgets or text cells arrives in.
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

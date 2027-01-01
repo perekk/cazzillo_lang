@@ -234,7 +234,7 @@ async function checkExpected(name: string, source: string, expected: string,
 }
 {
     const { asm } = await compileFreeBsd(
-        read("bench/os-lib/x11_probe_freebsd.cazz"));
+        read("tests/x11_probe.cazz"));
     check("freebsd x11 unix socket foundation",
         asm.includes("# NUMBER 97") && asm.includes("cmp rax, 103")
         && asm.includes("neg rax"),
@@ -1844,7 +1844,7 @@ print read-key
 }
 {
     const { asm } = await compileFreeBsd(
-        read("bench/os-lib/os_fs_probe_freebsd.cazz"));
+        read("tests/os_fs_probe.cazz"));
     const numbers = [552, 554, 136, 137, 10, 128, 326, 12];
     check("freebsd os filesystem syscall numbers",
         numbers.every(n => asm.includes(`# NUMBER ${n}`)),
@@ -1874,12 +1874,12 @@ print read-key
 }
 {
     const { asm } = await compileFreeBsd(
-        read("bench/os-lib/os_time_probe_freebsd.cazz"));
+        read("tests/os_time_probe.cazz"));
     check("freebsd os time syscall numbers",
         asm.includes("# NUMBER 232") && asm.includes("# NUMBER 240")
         && asm.includes("neg rax"));
     const exitAsm = (await compileFreeBsd(
-        read("bench/os-lib/os_exit_probe_freebsd.cazz"))).asm;
+        read("tests/os_exit_probe.cazz"))).asm;
     check("freebsd os exit syscall number",
         exitAsm.includes("# NUMBER 1"));
 }
@@ -1898,7 +1898,7 @@ print read-key
 }
 {
     const { asm } = await compileFreeBsd(
-        read("bench/os-lib/os_socket_probe_freebsd.cazz"));
+        read("tests/os_socket_probe.cazz"));
     const numbers = [30, 32, 97, 98, 104, 105, 106, 209, 65535];
     check("freebsd os socket syscall numbers",
         numbers.every(n => asm.includes(`# NUMBER ${n}`))
@@ -1926,11 +1926,67 @@ print read-key
 }
 {
     const { asm } = await compileFreeBsd(
-        read("bench/os-lib/os_unix_probe_freebsd.cazz"));
+        read("tests/os_unix_probe.cazz"));
     check("freebsd os unix socket numbers",
         asm.includes("# NUMBER 97") && asm.includes("cmp rax, 103")
         && asm.includes("neg rax"),
         "(socket 97, sun_path capacity 103)");
+}
+
+// Same source, both systems (Carlo, 2027-01-01):
+// portable programs write include "lib/{target}.cazz"
+// once and the compiler picks the linux or freebsd
+// twin library, so there is no include to change on
+// azucena and no twin copy to drift (the old
+// bench/os-lib/*_freebsd.cazz copies had fallen
+// behind: retro 62 lines, x11 40). The small program
+// proves the substitution picks different syscall
+// numbers from one text; the graphics probes and
+// demos 219-223 then cross-compile for freebsd
+// through the CLI, exactly the command AZUCENA.md
+// gives Perekk, in a fresh process for the same
+// .caxx/OOM reason as the Xvfb groups. Running them
+// is the native test on azucena, never claimed here.
+{
+    const source = `
+include "lib/{target}.cazz"
+print SYS_write
+`;
+    const linux = await compileCazzillo({
+        files: { ...libFiles, "/main.cazz": source },
+        entry: "/main.cazz", target: "linux", logLevel: "quiet",
+    });
+    const freebsd = await compileFreeBsd(source);
+    check("{target} include picks the twin library",
+        linux.asm.includes("# NUMBER 1")
+        && freebsd.asm.includes("# NUMBER 4")
+        && freebsd.asm.includes('.asciz "FreeBSD"'),
+        "(SYS_write 1 on linux, 4 on freebsd, same source)");
+}
+for (const program of [
+    "tests/retro_probe.cazz",
+    "tests/native_probe.cazz",
+    "tests/retro_sound_probe.cazz",
+    "examples/x86/219_X11_window.cazz",
+    "examples/x86/220_retro_balls.cazz",
+    "examples/x86/221_retro_sprites.cazz",
+    "examples/x86/222_retro_patterns.cazz",
+    "examples/x86/223_native_interface.cazz",
+]) {
+    const built = await runCommand(Deno.execPath(),
+        ["run", "--allow-all", root + "cazz.ts",
+         "freebsd", "compile", program], root);
+    const binary = root + program.replace(/\.cazz$/, "");
+    let branded = false;
+    try {
+        branded = Deno.readTextFileSync(binary + ".asm")
+            .includes('.asciz "FreeBSD"');
+    } catch { /* compile failed, reported below */ }
+    check(`freebsd same-source compile ${program}`,
+        built.success && branded,
+        built.success ? "" : `(CLI compile failed: ${built.stderr})`);
+    try { Deno.removeSync(binary); } catch { /* gone */ }
+    try { Deno.removeSync(binary + ".asm"); } catch { /* gone */ }
 }
 
 console.log(failures === 0

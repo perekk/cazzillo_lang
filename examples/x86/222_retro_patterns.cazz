@@ -3,8 +3,9 @@
 ; vocabulary unchanged. Resize freely; key,
 ; click or close exits.
 ; Run: cazz linux compile examples/x86/222_retro_patterns.cazz
+;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

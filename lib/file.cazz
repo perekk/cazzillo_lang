@@ -2,7 +2,7 @@
 ; Portable file library (Rosa, 2026-12-30, design
 ; approved by Perekk). Include the OS library first,
 ; then this file:
-;   include "lib/linux.cazz"    ; or lib/freebsd.cazz
+;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/file.cazz"
 ; This text is totally identical for Linux and
 ; FreeBSD: every OS difference (syscall numbers, open

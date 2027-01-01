@@ -5,10 +5,11 @@
 ; a red rectangle, reads the pixel back with
 ; GetImage and compares it with the colour asked
 ; for, waits for Expose, interns WM_DELETE_WINDOW.
-; Linux here; for FreeBSD change the include to
-; lib/freebsd.cazz (see bench/os-lib/AZUCENA.md).
+; Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

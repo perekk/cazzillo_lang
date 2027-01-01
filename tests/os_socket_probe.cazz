@@ -2,11 +2,11 @@
 ; one process, loopback client and server on an
 ; ephemeral port, real comparisons both ways, poll
 ; timeout, end-of-stream, refused and malformed
-; connects. Linux here; for FreeBSD change the
-; include to lib/freebsd.cazz (see
-; bench/os-lib/AZUCENA.md).
+; connects. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
+; (See bench/os-lib/AZUCENA.md.)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 
 'fails 0

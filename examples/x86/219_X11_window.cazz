@@ -5,12 +5,13 @@
 ; constant of the library -- with coloured
 ; rectangles, redrawn on Expose, closing on any
 ; key, click or window-manager close.
-; For FreeBSD change the first OS include to
-; lib/freebsd.cazz; nothing else changes.
+; Same source on Linux and FreeBSD: the
+; {target} include picks the twin library.
 ; Run: cazz linux compile examples/x86/219_X11_window.cazz
+;   (or cazz freebsd compile, same source)
 ; then: examples/x86/219_X11_window
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

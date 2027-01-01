@@ -7,8 +7,9 @@
 ; Resize freely, tiling included; key, click or
 ; window-manager close exits.
 ; Run: cazz linux compile examples/x86/220_retro_balls.cazz
+;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

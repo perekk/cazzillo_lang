@@ -5,7 +5,7 @@
 ; check_x86: a measuring instrument, run by hand
 ; against Xvfb with DISPLAY set.
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

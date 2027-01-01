@@ -1,16 +1,15 @@
 ; Standard input example: read lines with the
 ; essential input function until an empty
 ; line, an ESC cancel (which also returns the
-; empty string), or the end of input. For FreeBSD
-; change the first include to lib/freebsd.cazz;
-; nothing else changes. Declared: no raw terminal
+; empty string), or the end of input. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library. Declared: no raw terminal
 ; mode, the terminal stays canonical with echo, so
 ; input is line by line and the terminal owns the
 ; cursor and the erase (see lib/os.cazz).
 ; Run: deno run --allow-all cazz.ts linux compile examples/x86/input.cazz
 ; then: examples/x86/input
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/input.cazz"
 

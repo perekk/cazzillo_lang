@@ -1,12 +1,11 @@
 ; TCP socket example: a loopback client and server
-; in one process, talking to each other. For
-; FreeBSD change the first include to
-; lib/freebsd.cazz; nothing else changes,
-; lib/os.cazz is identical for both systems.
+; in one process, talking to each other. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library. lib/os.cazz is
+; identical for both systems.
 ; Run: deno run --allow-all cazz.ts linux compile examples/x86/socket.cazz
 ; then: examples/x86/socket
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 
 'server tcp-listen 0

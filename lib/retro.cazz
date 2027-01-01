@@ -15,7 +15,8 @@
 ; shows at the next present without redrawing.
 ; The native system-resolution mode is the other
 ; graphics mode and does not live here.
-; Include order: std, linux/freebsd, os, file,
+; Include order: std, {target} (the linux/freebsd
+; twin), os, file,
 ; x11, then this file.
 ;
 ;   'r retro-open "gioco" 960 600

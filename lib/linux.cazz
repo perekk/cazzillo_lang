@@ -14,7 +14,9 @@
 ; raw kernel return: a negative value in the unsigned
 ; Number sense is -errno. Same names and signatures as
 ; lib/freebsd.cazz, so a program using them ports by
-; changing the include (and the numbers). The FreeBSD
+; writing include "lib/{target}.cazz" once: the
+; compiler picks this file for linux and its twin
+; for freebsd, no source edit. The FreeBSD
 ; file was rewritten to this convention in stage 4;
 ; its syscall words also normalise the FreeBSD
 ; carry-flag error return to the -errno shape below.

@@ -9,7 +9,7 @@
 ; Include the target library first, then this file:
 ;   Sharp:  include "lib/sharp.cazz"
 ;   C64:    include "lib/c64.cazz"
-;   x86:    include "lib/linux.cazz"  (or freebsd)
+;   x86:    include "lib/{target}.cazz"  (linux/freebsd twin)
 ;           include "lib/os.cazz"
 ;   then:   include "lib/input.cazz"
 ; A retro program includes lib/os.cazz as usual, so

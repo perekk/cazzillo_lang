@@ -1,10 +1,10 @@
 ; File library example: whole-file words and the fine
-; descriptor level. For FreeBSD change the first
-; include to lib/freebsd.cazz; nothing else changes,
-; lib/file.cazz is identical for both systems.
+; descriptor level. Same source on Linux and FreeBSD: the
+; {target} include picks the twin library. lib/file.cazz is
+; identical for both systems.
 ; Run: deno run --allow-all cazz.ts linux run examples/x86/file.cazz
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/file.cazz"
 
 either write-file "cazzillo-note.txt" "prima riga" [

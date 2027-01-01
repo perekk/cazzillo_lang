@@ -4,10 +4,10 @@
 ; a button and text redrawn on Expose and on
 ; every resize at the real window size; click
 ; the button to count, key or close exits.
-; Run: cazz linux compile
-;   examples/x86/223_native_interface.cazz
+; Run: cazz linux compile examples/x86/223_native_interface.cazz
+;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"

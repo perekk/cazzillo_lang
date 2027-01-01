@@ -4,7 +4,7 @@
 ; from retro_probe so the graphics probe keeps
 ; its warm .caxx snapshot; run by hand.
 include "lib/std.cazz"
-include "lib/linux.cazz"
+include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/retro-sound.cazz"
 

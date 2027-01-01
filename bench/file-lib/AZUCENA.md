@@ -1,28 +1,30 @@
 # File library probe on azucena (FreeBSD)
 
-FreeBSD is **not** declared verified until this runs
-natively on azucena. Here the same probe was only
-cross-compiled for the freebsd target and the
-generated asm inspected: openat 499, read 3, write 4,
-close 6, lseek 478, open-write flags 1537
+The probe is one source for both systems:
+`tests/file_lib_probe.cazz` writes
+`include "lib/{target}.cazz"` and the compiler
+picks the linux or freebsd twin library, so on
+azucena there is no include to change and no twin
+copy (the old file_lib_probe_freebsd.cazz is gone).
+This group is also group 3 of
+bench/os-lib/AZUCENA.md; the asm-inspected notes
+and the expected output below stay as the record.
+Cross-compiled asm inspected: openat 499, read 3,
+write 4, close 6, lseek 478, open-write flags 1537
 (O_WRONLY 1 | O_CREAT 512 | O_TRUNC 1024),
 open-append flags 521 (1 | 512 | O_APPEND 8),
 carry-flag error shim present, static ELF branded
-for FreeBSD 10.0. `lib/file.cazz` is byte-identical
-for both systems; only the include line differs
-(`bench/file-lib/file_lib_probe_freebsd.cazz` is
-`tests/file_lib_probe.cazz` with that one line
-changed).
+for FreeBSD 10.0.
 
 On azucena, in the repo, with fish:
 
 ```fish
-cd ~/mio_linguaggio_cazzillo
+cd ~/src/mio_linguaggio_cazzillo
 git pull
 mkdir -p /tmp/file-probe
-./cazz freebsd compile bench/file-lib/file_lib_probe_freebsd.cazz
+./cazz freebsd compile tests/file_lib_probe.cazz
 cd /tmp/file-probe
-~/mio_linguaggio_cazzillo/bench/file-lib/file_lib_probe_freebsd
+~/src/mio_linguaggio_cazzillo/tests/file_lib_probe
 echo $status
 ```
 
