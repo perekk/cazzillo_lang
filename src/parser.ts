@@ -746,6 +746,29 @@ const pendingUnionDefinitions = new WeakMap<Token, UnionDefinitionInfo>();
 // .caxx snapshots reach exactly the combinations used.
 const unionPendingDefinitions: { token: Token, after: Token }[] = [];
 
+// Anchor parents per program root, from earlier flush
+// scans: null means the anchor is not in this root.
+// Most pending combinations belong to another program
+// and stay queued across flushes (x11 compile: 817
+// flushes, 6689 pending entries, 261 inserted, 6428
+// remaining, 4.21M tokens visited rescanning whole
+// templates for anchors that are not there). A cached
+// parent is used only while it still holds the anchor,
+// so a dead-code splice or an inserted combination
+// removed after its expansion falls back to the scan.
+// The negative entry is recorded only for a descendant
+// expansion template (an occurrence root): its tree is
+// fixed once built, apart from the transient inserted
+// combinations and dead splices a flush/expansion pair
+// restores, and growing a template deletes its entry
+// (buildExpansionScopeTemplate, beside the alias
+// level-context cache) because an appended definition
+// could hold an anchor an earlier scan did not find.
+// The main program grows between flushes, so its
+// anchors are never negative-cached.
+const unionAnchorParents =
+    new WeakMap<Token, Map<Token, Token | null>>();
+
 function strictTypesEqual(a: ValueType, b: ValueType): boolean {
     if (typeof a === "string" || typeof b === "string") return a === b;
     return a[0] === b[0]
@@ -1133,6 +1156,21 @@ function flushUnionPendingDefinitions(
     // insertion points do not change and no whole-program
     // map is allocated.
     const parentOf = new Map<Token, Token>();
+    let anchorParents = unionAnchorParents.get(astProgram);
+    if (anchorParents === undefined) {
+        anchorParents = new Map();
+        unionAnchorParents.set(astProgram, anchorParents);
+    }
+    const needed = new Set<Token>();
+    for (const entry of unionPendingDefinitions) {
+        const cached = anchorParents.get(entry.after);
+        if (cached === null) continue;
+        if (cached !== undefined && cached.childs.includes(entry.after)) {
+            parentOf.set(entry.after, cached);
+        } else {
+            needed.add(entry.after);
+        }
+    }
     const findParents = (root: Token, needed: Set<Token>) => {
         const visit = (token: Token): boolean => {
             for (const child of token.childs) {
@@ -1149,8 +1187,19 @@ function flushUnionPendingDefinitions(
         };
         visit(root);
     };
-    findParents(astProgram,
-        new Set(unionPendingDefinitions.map(entry => entry.after)));
+    if (needed.size > 0) {
+        const sought = [...needed];
+        findParents(astProgram, needed);
+        const negative = expansionOccurrences.has(astProgram);
+        for (const anchor of sought) {
+            const parent = parentOf.get(anchor);
+            if (parent !== undefined) {
+                anchorParents.set(anchor, parent);
+            } else if (negative) {
+                anchorParents.set(anchor, null);
+            }
+        }
+    }
     for (const entry of unionPendingDefinitions) {
         // An instantiation belongs to the program holding
         // its template definition: the main program, or
@@ -4592,6 +4641,7 @@ function buildExpansionScopeTemplate(
         // The template grew: cached alias level contexts
         // may no longer be the first of their level.
         aliasLevelContextCache.delete(astProgram);
+        unionAnchorParents.delete(astProgram);
     }
     // Deepest container first: a container's type is its
     // last child's, and the nested level block is that child.
