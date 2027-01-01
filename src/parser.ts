@@ -2155,11 +2155,9 @@ function buildCaxxSnapshotGraph(
     let completeCode: Token[] = [];
     captureCaxxDiagnostics(diagnostics, () =>
         captureCaxxOutput(output, () => {
-            completeCode = expansionCompleteCode(prefixStatements);
-            substituteExpansionDefaults(
-                completeCode, new Set(), new Map(), vocabulary,
-                expansionScopeFacts(expansionScopeNodeFor(completeCode))
-                    .definedNames);
+            completeCode = applyExpansionSubstitutePlan(
+                expansionScopeCacheFor(prefixStatements).cache,
+                new Set(), new Map(), vocabulary).completeCode;
         }));
 
     // Library-end state: what a compilation without the
@@ -6223,120 +6221,435 @@ const initializerFactsCache = new WeakMap<Token, {
     specCounts: SpecCounts,
 }>();
 
-// Replace, in place, the completeCode definitions the
-// expansion program cannot execute as written with
-// default declarations carrying only name and type:
-// parameters, definitions whose initializer depends on
-// target assembler, and definitions only captured by
-// name whose initializer calls a user function. Each
-// replacement is marked unknown for the guard, and the
-// default declaration is cached per definition token so
+// Does an initializer touch a runtime value (peek/poke/
+// asm, a naked or asm-macro call, a free parameter, or a
+// pure function that does any of those)? Reads of value
+// definitions land in deps; function specs read record
+// their signature count for cache validation.
+function analyzeInitializerToken(
+    token: Token, boundParams: Set<string>, visited: Set<Token>,
+    deps: Set<string>, specCounts: SpecCounts,
+): boolean {
+    if (token.type === "syntax_block") return false;
+    if (token.type === "cast_syntax") {
+        // A !syntax initializer is compile-time known
+        // only when every hole it splices is.
+        let runtime = false;
+        for (const child of token.childs[0]?.childs ?? []) {
+            for (const name of getVarNamesInText(child.txt)) {
+                const spec = getWordDefinition(child.context, name);
+                if (spec?.type === "value") {
+                    const key = definitionKey(spec.token);
+                    deps.add(key);
+                    if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
+                }
+            }
+        }
+        return runtime;
+    }
+    if (token.type === "word_block" || token.type === "ref_block") return false;
+    if (token.type === "asm") return true;
+    if (token.type === "peek" || token.type === "poke") {
+        const compileTimeAddress = (t: Token): boolean =>
+            t.type === "addr" || t.childs.some(compileTimeAddress);
+        if (!compileTimeAddress(token.childs[0])) return true;
+    }
+    let runtime = false;
+    if (token.type === "word") {
+        const spec = getWordDefinition(token.context, token.txt);
+        if (spec?.type === "value") {
+            const key = definitionKey(spec.token);
+            deps.add(key);
+            if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
+        } else if (spec?.type === "function") {
+            specCounts.set(spec, spec.signatures.length);
+            // Per signature: a mixed name's macro
+            // signature expands (nothing runtime to
+            // analyze), its function signature is a
+            // call whose body may touch runtime
+            // values, an asm macro signature is
+            // target code. With no signature selected
+            // yet, every function signature is a
+            // candidate body.
+            const signature = token.functionSignature
+                ?? findSuitableSignature(token.childs, spec.signatures);
+            if (spec.naked || signature?.asmMacro) {
+                runtime = true;
+            } else {
+                const candidates = signature !== undefined
+                    ? [signature]
+                    : spec.signatures;
+                for (const candidate of candidates) {
+                    if (candidate.asmMacro) runtime = true;
+                    if (isMacroSignature(candidate)) continue;
+                    const body = candidate.token.childs[0];
+                    if (body !== undefined && !visited.has(body)) {
+                        visited.add(body);
+                        const bound = new Set(boundParams);
+                        body.childs.filter(isParameter).forEach(param =>
+                            bound.add(definitionKey(param)));
+                        if (analyzeInitializerToken(body, bound, visited, deps, specCounts)) {
+                            runtime = true;
+                        }
+                        visited.delete(body);
+                    }
+                }
+            }
+        }
+    }
+    for (const child of token.childs) {
+        if (analyzeInitializerToken(child, boundParams, visited, deps, specCounts)) runtime = true;
+    }
+    return runtime;
+}
+
+// Expansion scope cache: everything one macro expansion
+// used to recompute from the whole visible definition
+// prefix, computed once per scope snapshot and reused by
+// every expansion against that snapshot.
+//
+// The key is the scope-trie node for the exact
+// definition prefix: appending a definition is a child
+// node, so a cached entry is invalidated exactly by the
+// appended name, while statements accumulating after
+// the definitions (the sequence grouping hands down
+// grows with every expansion result) keep hitting the
+// same entry. Assignments in those extra statement
+// tokens are not part of the cached entry: the caller
+// scans only the non-definition tokens of its sequence
+// per expansion. What can still change
+// under an unchanged snapshot is an overload appended to
+// a function spec the cached facts read (a union
+// combination instantiated, a macro inside an appended
+// definition registering an overload): every such spec
+// records its signature count and the entry is rebuilt
+// when a count moved, the same validation the
+// per-definition initializer caches already use.
+//
+// Per expansion the work left is proportional to what
+// the call itself touches: the transported map copy
+// (value definitions only), assignment/runtime unknown
+// entries, captured-name candidates, and the parameter
+// actions -- not to every visible definition. The
+// interaction term Renato measured (getWordDefinition
+// about 2.2 calls per definition x expansion pair, from
+// isParameter reclassifying every definition in
+// substituteExpansionDefaults at every expansion) is
+// classified once here, in the substitute plan.
+type ExpansionScopeCache = {
+    completeCode: Token[],
+    transportedKeys: Set<string>,
+    scopeFacts: NonNullable<ExpansionScopeNode["scopeFacts"]>,
+    // Transported definitions assigned inside the
+    // definition prefix itself: unknown-guard entries.
+    // Assignments in statement tokens after the prefix
+    // are scanned per expansion by the caller.
+    assignmentUnknown: Array<{ key: string, name: string }>,
+    // Transported definitions with an initializer, in
+    // completeCode order, with their transported deps.
+    initializer: Array<{
+        key: string, name: string, deps: Set<string>, runtime: boolean,
+    }>,
+    dependencies: Map<string, Set<string>>,
+    // Substitute plan: definitions replaced by a default
+    // declaration because the initializer depends on
+    // target assembler (always), because the name is
+    // captured by a Word parameter and the initializer
+    // calls a user function (per captured name), and
+    // parameters in reverse completeCode order with
+    // their splice/default action already decided.
+    asmDefaults: Array<{ index: number, token: Token }>,
+    capturedDefaults: Map<string, Array<{ index: number, token: Token }>>,
+    parameters: Array<{ index: number, token: Token, splice: boolean }>,
+    specCounts: SpecCounts,
+    // Substituted completeCode variants by the captured
+    // names that actually hit a candidate: the template
+    // scope node for each variant, so neither the
+    // substitution nor the scope-trie walk repeats.
+    variants: Map<string, { completeCode: Token[], scopeNode: ExpansionScopeNode }>,
+};
+
+const expansionScopeCaches = new WeakMap<ExpansionScopeNode, ExpansionScopeCache>();
+
+// Last completeCode seen, for the common run of
+// expansions against one definition prefix while
+// statements accumulate after it: identity comparison
+// of the definition tokens is cheaper than the
+// scope-trie walk (a WeakMap probe per definition).
+let lastScopeCompleteCode: Token[] | undefined;
+let lastScopeCache: ExpansionScopeCache | undefined;
+// The scope-trie root of the compilation the last entry
+// belongs to: resetCompilerState replaces it per
+// compilation, and a variant's default tokens bake in
+// compilation-wide switches, so a root change misses.
+let lastScopeRoot: ExpansionScopeNode | undefined;
+
+function expansionScopeCacheFor(sequence: AST): {
+    cache: ExpansionScopeCache, extraTokens: Token[],
+} {
+    const completeCode: Token[] = [];
+    const extraTokens: Token[] = [];
+    for (const token of sequence) {
+        if ((token.type === "lit_word" || token.type === "struct"
+            || token.type === "derive")
+            && (!token.txt.startsWith("__g")
+                || token.childs[0]?.type === "ref_block")) {
+            completeCode.push(token);
+        } else {
+            extraTokens.push(token);
+        }
+    }
+    if (lastScopeCache !== undefined
+        && lastScopeRoot === S.expansionScopeRoot
+        && lastScopeCompleteCode !== undefined
+        && lastScopeCompleteCode.length === completeCode.length
+        && lastScopeCompleteCode.every((token, i) => token === completeCode[i])
+        && specCountsCurrent(lastScopeCache.specCounts)) {
+        return { cache: lastScopeCache, extraTokens };
+    }
+    const node = expansionScopeNodeFor(completeCode);
+    const cached = expansionScopeCaches.get(node);
+    if (cached !== undefined && specCountsCurrent(cached.specCounts)) {
+        lastScopeCompleteCode = completeCode;
+        lastScopeCache = cached;
+        lastScopeRoot = S.expansionScopeRoot;
+        return { cache: cached, extraTokens };
+    }
+
+    const scopeFacts = expansionScopeFacts(node);
+    const transported = new Map(scopeFacts.transportedEntries);
+    const specCounts: SpecCounts = new Map();
+    const collectCounts = (counts: SpecCounts) => {
+        for (const [spec, count] of counts) specCounts.set(spec, count);
+    };
+
+    const assignmentUnknown: ExpansionScopeCache["assignmentUnknown"] = [];
+    const assignmentSeen = new Set<string>();
+    for (const token of completeCode) {
+        for (const key of assignmentKeysIn(token)) {
+            if (transported.has(key) && !assignmentSeen.has(key)) {
+                assignmentSeen.add(key);
+                assignmentUnknown.push({
+                    key, name: transported.get(key)!.name,
+                });
+            }
+        }
+    }
+
+    const initializer: ExpansionScopeCache["initializer"] = [];
+    const dependencies = new Map<string, Set<string>>();
+    for (const token of completeCode) {
+        const key = definitionKey(token);
+        if (!transported.has(key) || token.childs[0] === undefined) continue;
+        let facts = initializerFactsCache.get(token);
+        if (facts === undefined || !specCountsCurrent(facts.specCounts)) {
+            const reads = new Set<string>();
+            const counts: SpecCounts = new Map();
+            const runtime = analyzeInitializerToken(
+                token.childs[0], new Set(), new Set(), reads, counts);
+            facts = { reads, runtime, specCounts: counts };
+            initializerFactsCache.set(token, facts);
+        }
+        collectCounts(facts.specCounts);
+        const deps = new Set([...facts.reads]
+            .filter(read => transported.has(read)));
+        deps.delete(key);
+        if (deps.size > 0) dependencies.set(key, deps);
+        initializer.push({ key, name: token.txt, deps, runtime: facts.runtime });
+    }
+
+    // Substitute plan. A variable definition carried into
+    // the expansion program is executed by the simulator
+    // there; an initializer that calls an asm macro or a
+    // naked routine has no simulator body to run, and a
+    // bare word captured by a Word parameter is quoted
+    // data whose initializer must not run either when it
+    // calls a user function. Those definitions only need
+    // name and type in scope: a default declaration.
+    const asmDefaults: ExpansionScopeCache["asmDefaults"] = [];
+    const capturedDefaults: ExpansionScopeCache["capturedDefaults"] = new Map();
+    const parameterIndices: number[] = [];
+    for (let i = 0; i < completeCode.length; i++) {
+        const token = completeCode[i];
+        if (token.type !== "lit_word") continue;
+        if (isParameter(token)) {
+            parameterIndices.push(i);
+            continue;
+        }
+        if (token.childs[0]?.type === "ref_block"
+            || token.childs[0] === undefined) continue;
+        const klass = initializerClass(token);
+        const klassCached = initializerClassCache.get(token);
+        if (klassCached !== undefined) collectCounts(klassCached.specCounts);
+        if (klass.asmDependent) {
+            asmDefaults.push({ index: i, token });
+        } else if (klass.callsUserFunction) {
+            let candidates = capturedDefaults.get(token.txt);
+            if (candidates === undefined) {
+                candidates = [];
+                capturedDefaults.set(token.txt, candidates);
+            }
+            candidates.push({ index: i, token });
+        }
+    }
+
+    // Parameters: a parameter whose name is already
+    // defined by an earlier definition in the expansion
+    // program gets no default declaration (redefinition
+    // error, and the default is irrelevant because
+    // captured/quoted arguments are not executed there).
+    // A set_word is not a definition and must not
+    // suppress the default: scopeFacts.definedNames
+    // already excludes it. Reverse order, as the
+    // substitution walked: a later parameter of the same
+    // name takes the default, the earlier one splices.
+    const definedNames = new Set(scopeFacts.definedNames);
+    const parameters: ExpansionScopeCache["parameters"] = [];
+    for (let j = parameterIndices.length - 1; j >= 0; j--) {
+        const index = parameterIndices[j];
+        const token = completeCode[index];
+        const splice = definedNames.has(token.txt);
+        if (!splice) definedNames.add(token.txt);
+        parameters.push({ index, token, splice });
+    }
+
+    const cache: ExpansionScopeCache = {
+        completeCode,
+        transportedKeys: new Set(transported.keys()),
+        scopeFacts,
+        assignmentUnknown,
+        initializer,
+        dependencies,
+        asmDefaults,
+        capturedDefaults,
+        parameters,
+        specCounts,
+        variants: new Map(),
+    };
+    expansionScopeCaches.set(node, cache);
+    lastScopeCompleteCode = completeCode;
+    lastScopeCache = cache;
+    lastScopeRoot = S.expansionScopeRoot;
+    return { cache, extraTokens };
+}
+
+// The default declaration replacing a definition in the
+// expansion program, cached per definition token so
 // completeCode token identity is stable for the
 // expansion-scope trie.
-function substituteExpansionDefaults(
-    completeCode: Token[],
+function expansionDefaultDefinition(
+    token: Token, vocabulary: Vocabulary, parameter: boolean,
+): Token {
+    let defaultDefinition = S.parameterDefaultCache.get(token);
+    if (defaultDefinition === undefined) {
+        const declareCode = parameter
+            ? typeToDefaultValueCode(token.txt,
+                getReturnTypeOfAWord(token.childs[0]))
+            : (() => {
+                const childType = getReturnTypeOfAWord(token.childs[0]);
+                const type = childType !== undefined && childType !== "void"
+                    ? childType : token.out;
+                return type === "addr"
+                    ? `'${token.txt} 0`
+                    : typeToDefaultValueCode(token.txt, type!);
+            })();
+        const tokens = tokenizer(declareCode, token.loc.filename,
+            vocabulary, token.txt.startsWith("__"));
+        tokens.forEach(t => {
+            t.loc = token.loc;
+            if (t.type === "cast_derived") {
+                t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
+            }
+        });
+        // Group the default declaration in a child of the
+        // definition's context: a default that names a user
+        // type ('arr array 0 Point) must resolve that type
+        // where the definition was declared, or any macro
+        // in the function body fails with unknown word
+        // 'Point'. The child context keeps the synthetic
+        // definition out of the definition's own context.
+        const definition = groupSequence(token.loc.filename, tokens, vocabulary,
+            token.context ? createNewContext(token.context) : undefined);
+        groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
+        definition.childs[0].context = token.context;
+        defaultDefinition = definition.childs[0];
+        S.parameterDefaultCache.set(token, defaultDefinition);
+    }
+    return defaultDefinition;
+}
+
+// Apply the substitute plan for one expansion: unknown
+// entries in the order the uncached substitution
+// inserted them (asm/captured defaults in completeCode
+// order, then parameters in reverse order), and the
+// substituted completeCode variant with its scope node,
+// built once per captured-name set that hits.
+function applyExpansionSubstitutePlan(
+    cache: ExpansionScopeCache,
     capturedNames: Set<string>,
     unknown: Map<string, { name: string, reason: string }>,
     vocabulary: Vocabulary,
-    scopeDefinedNames: string[],
-) {
-    // A variable definition carried into the expansion
-    // program is executed by the simulator there. That is
-    // fine for a pure initializer, but an initializer that
-    // calls an asm macro or a naked routine has no simulator
-    // body to run: 'i heap_start inside dump_heap made every
-    // later macro expansion in that body (prin, now a core
-    // macro) die with a stack underflow in the expansion
-    // program. Such a definition only needs its name and
-    // type in scope for the expansion, exactly like a
-    // parameter.
-    // A bare word captured by a Word parameter is quoted
-    // data: the macro splices the name, it does not read
-    // the value. But the definition is carried into the
-    // expansion program and, being referenced by the
-    // capture, kept and executed there: prin pts ran the
-    // user function that built pts at expansion time, in
-    // a scope where its locals have no slots, and died.
-    // For exactly those definitions, when the initializer
-    // calls a user function, name and type in scope are
-    // enough, as with the asm-dependent case.
-    const defaultFor = (token: Token, declareCode: () => string): Token => {
-        let defaultDefinition = S.parameterDefaultCache.get(token);
-        if (defaultDefinition === undefined) {
-            const tokens = tokenizer(declareCode(), token.loc.filename, vocabulary, token.txt.startsWith("__"));
-            tokens.forEach(t => {
-                t.loc = token.loc;
-                if (t.type === "cast_derived") {
-                    t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
-                }
-            });
-            // Group the default declaration in a child of the
-            // definition's context: a default that names a user
-            // type ('arr array 0 Point) must resolve that type
-            // where the definition was declared, or any macro
-            // in the function body fails with unknown word
-            // 'Point'. The child context keeps the synthetic
-            // definition out of the definition's own context.
-            const definition = groupSequence(token.loc.filename, tokens, vocabulary,
-                token.context ? createNewContext(token.context) : undefined);
-            groupByExpectedArityOutZero(definition.childs, vocabulary, [], false);
-            definition.childs[0].context = token.context;
-            defaultDefinition = definition.childs[0];
-            S.parameterDefaultCache.set(token, defaultDefinition);
+): { completeCode: Token[], scopeNode: ExpansionScopeNode } {
+    const captured: Array<{ index: number, token: Token }> = [];
+    const hitNames: string[] = [];
+    for (const name of capturedNames) {
+        const candidates = cache.capturedDefaults.get(name);
+        if (candidates !== undefined) {
+            hitNames.push(name);
+            captured.push(...candidates);
         }
-        return defaultDefinition;
-    };
-    for (let i = 0; i < completeCode.length; i++) {
-        const token = completeCode[i];
-        if (token.type !== "lit_word" || isParameter(token)
-            || token.childs[0]?.type === "ref_block"
-            || token.childs[0] === undefined
-            || !(initializerClass(token).asmDependent
-                || (capturedNames.has(token.txt)
-                    && initializerClass(token).callsUserFunction))) continue;
-        unknown.set(definitionKey(token), {
-            name: token.txt,
-            reason: initializerClass(token).asmDependent
+    }
+    captured.sort((a, b) => a.index - b.index);
+
+    let a = 0;
+    let c = 0;
+    while (a < cache.asmDefaults.length || c < captured.length) {
+        const takeAsm = c >= captured.length
+            || (a < cache.asmDefaults.length
+                && cache.asmDefaults[a].index < captured[c].index);
+        const entry = takeAsm ? cache.asmDefaults[a++] : captured[c++];
+        unknown.set(definitionKey(entry.token), {
+            name: entry.token.txt,
+            reason: takeAsm
                 ? "depends on target assembler and has no compile-time value"
                 : "is only captured by name here, its value is not evaluated at compile time",
         });
-        const childType = getReturnTypeOfAWord(token.childs[0]);
-        const type = childType !== undefined && childType !== "void"
-            ? childType : token.out;
-        completeCode[i] = defaultFor(token, () => type === "addr"
-            ? `'${token.txt} 0`
-            : typeToDefaultValueCode(token.txt, type!));
+    }
+    for (const parameter of cache.parameters) {
+        unknown.set(definitionKey(parameter.token), {
+            name: parameter.token.txt, reason: "is a function parameter",
+        });
     }
 
-    // Parameters: a parameter whose name is already defined
-    // by an earlier definition in the expansion program
-    // (e.g. a function parameter shadowing a global) gets no
-    // default declaration: emitting one would be a
-    // redefinition error, and the default value is irrelevant
-    // because captured/quoted arguments are not executed in
-    // the expansion program. A set_word is not a definition,
-    // though: it assigns to a variable declared elsewhere, so
-    // it must not suppress the parameter's default
-    // declaration. Counting it did exactly that, and the
-    // assignment carried into the expansion program then
-    // referenced a name that was never declared there (Life:
-    // parameter assigned, then a comparison macro).
-    const definedNames = new Set(scopeDefinedNames);
-    for (let i = completeCode.length - 1; i >= 0; i--) {
-        const token = completeCode[i];
-        if (isParameter(token)) {
-            unknown.set(definitionKey(token), {
-                name: token.txt, reason: "is a function parameter",
-            });
-            if (definedNames.has(token.txt)) {
-                completeCode.splice(i, 1);
-                continue;
-            }
-            definedNames.add(token.txt);
-            completeCode[i] = defaultFor(token, () =>
-                typeToDefaultValueCode(token.txt, getReturnTypeOfAWord(token.childs[0])));
+    const variantKey = hitNames.sort().join("\0");
+    let variant = cache.variants.get(variantKey);
+    if (variant === undefined) {
+        const completeCode = [...cache.completeCode];
+        for (const entry of cache.asmDefaults) {
+            completeCode[entry.index] = expansionDefaultDefinition(
+                entry.token, vocabulary, false);
         }
+        for (const entry of captured) {
+            completeCode[entry.index] = expansionDefaultDefinition(
+                entry.token, vocabulary, false);
+        }
+        // Parameters are in reverse index order, so
+        // splices do not shift the indices still to come.
+        for (const parameter of cache.parameters) {
+            if (parameter.splice) {
+                completeCode.splice(parameter.index, 1);
+            } else {
+                completeCode[parameter.index] = expansionDefaultDefinition(
+                    parameter.token, vocabulary, true);
+            }
+        }
+        variant = {
+            completeCode,
+            scopeNode: expansionScopeNodeFor(completeCode),
+        };
+        cache.variants.set(variantKey, variant);
     }
+    return variant;
 }
 
 function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
@@ -6356,12 +6669,22 @@ function doMacro(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
 function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): AST {
 
-    const completeCode = expansionCompleteCode(sequence);
+    // Scope cache for this exact definition prefix:
+    // completeCode, scope facts, assignment/initializer
+    // unknown facts and the substitute plan, computed
+    // once and reused by every expansion against the
+    // prefix (see ExpansionScopeCache). Appending a
+    // definition is a child scope-trie node, a new cache
+    // key: invalidation is exact by appended name, and
+    // overload appends under an unchanged prefix are
+    // caught by signature counts.
+    const { cache: scopeCache, extraTokens } =
+        expansionScopeCacheFor(sequence);
 
     // Names captured by a Word parameter: their
-    // definitions become default declarations in
-    // substituteExpansionDefaults below when the
-    // initializer calls a user function.
+    // definitions become default declarations in the
+    // substitute plan below when the initializer calls
+    // a user function.
     const capturedNames = new Set<string>();
     const macroDef = getWordDefinition(macroCall.context, macroCall.txt);
 
@@ -6369,19 +6692,26 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // fabricated values below are marked unknown, and
     // reading one while this call evaluates is an error.
     const unknown = new Map<string, { name: string, reason: string }>();
-    // Scope facts for this exact definition prefix,
-    // computed once per scope-trie node from the parent
-    // delta (macro step 2); the guard mutates its
-    // transported map, so it gets a copy of the entries.
-    const scopeFacts = expansionScopeFacts(expansionScopeNodeFor(completeCode));
-    const transported = new Map(scopeFacts.transportedEntries);
+    // The guard mutates its transported map (a write in
+    // the expansion program deletes the entry), so it
+    // gets a copy of the cached entries.
+    const transported = new Map(scopeCache.scopeFacts.transportedEntries);
     // Assignments already parsed: a transported definition
     // assigned anywhere in scope (a function body defined
     // above, a statement before the call) carries only its
     // initializer into the expansion, not its runtime value.
-    for (const token of sequence) {
+    for (const entry of scopeCache.assignmentUnknown) {
+        unknown.set(entry.key, {
+            name: entry.name,
+            reason: "is assigned at runtime, so its compile-time value is only its initializer",
+        });
+    }
+    // Assignments in statement tokens after the
+    // definition prefix (acc: ... between expansions):
+    // not cached, they accumulate as grouping proceeds.
+    for (const token of extraTokens) {
         for (const key of assignmentKeysIn(token)) {
-            if (transported.has(key) && !unknown.has(key)) {
+            if (scopeCache.transportedKeys.has(key) && !unknown.has(key)) {
                 unknown.set(key, {
                     name: transported.get(key)!.name,
                     reason: "is assigned at runtime, so its compile-time value is only its initializer",
@@ -6391,109 +6721,19 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     }
 
     // A transported definition whose initializer touches a
-    // runtime value (peek/poke/asm, a naked or asm-macro
-    // call, a free parameter, an already-unknown name, or a
-    // pure function that does any of those) holds a
-    // fabricated value in the expansion program, however
-    // pure it looks. Its initializer's transported reads
-    // are recorded as dependencies for the deferred check.
-    const dependencies = new Map<string, Set<string>>();
-    const analyzeInitializer = (
-        token: Token, boundParams: Set<string>, visited: Set<Token>,
-        deps: Set<string>, specCounts: SpecCounts,
-    ): boolean => {
-        if (token.type === "syntax_block") return false;
-        if (token.type === "cast_syntax") {
-            // A !syntax initializer is compile-time known
-            // only when every hole it splices is.
-            let runtime = false;
-            for (const child of token.childs[0]?.childs ?? []) {
-                for (const name of getVarNamesInText(child.txt)) {
-                    const spec = getWordDefinition(child.context, name);
-                    if (spec?.type === "value") {
-                        const key = definitionKey(spec.token);
-                        deps.add(key);
-                        if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
-                    }
-                }
-            }
-            return runtime;
-        }
-        if (token.type === "word_block" || token.type === "ref_block") return false;
-        if (token.type === "asm") return true;
-        if (token.type === "peek" || token.type === "poke") {
-            const compileTimeAddress = (t: Token): boolean =>
-                t.type === "addr" || t.childs.some(compileTimeAddress);
-            if (!compileTimeAddress(token.childs[0])) return true;
-        }
-        let runtime = false;
-        if (token.type === "word") {
-            const spec = getWordDefinition(token.context, token.txt);
-            if (spec?.type === "value") {
-                const key = definitionKey(spec.token);
-                deps.add(key);
-                if (isParameter(spec.token) && !boundParams.has(key)) runtime = true;
-            } else if (spec?.type === "function") {
-                specCounts.set(spec, spec.signatures.length);
-                // Per signature: a mixed name's macro
-                // signature expands (nothing runtime to
-                // analyze), its function signature is a
-                // call whose body may touch runtime
-                // values, an asm macro signature is
-                // target code. With no signature selected
-                // yet, every function signature is a
-                // candidate body.
-                const signature = token.functionSignature
-                    ?? findSuitableSignature(token.childs, spec.signatures);
-                if (spec.naked || signature?.asmMacro) {
-                    runtime = true;
-                } else {
-                    const candidates = signature !== undefined
-                        ? [signature]
-                        : spec.signatures;
-                    for (const candidate of candidates) {
-                        if (candidate.asmMacro) runtime = true;
-                        if (isMacroSignature(candidate)) continue;
-                        const body = candidate.token.childs[0];
-                        if (body !== undefined && !visited.has(body)) {
-                            visited.add(body);
-                            const bound = new Set(boundParams);
-                            body.childs.filter(isParameter).forEach(param =>
-                                bound.add(definitionKey(param)));
-                            if (analyzeInitializer(body, bound, visited, deps, specCounts)) {
-                                runtime = true;
-                            }
-                            visited.delete(body);
-                        }
-                    }
-                }
-            }
-        }
-        for (const child of token.childs) {
-            if (analyzeInitializer(child, boundParams, visited, deps, specCounts)) runtime = true;
-        }
-        return runtime;
-    };
-    for (const token of completeCode) {
-        if (!transported.has(definitionKey(token)) || token.childs[0] === undefined) continue;
-        let facts = initializerFactsCache.get(token);
-        if (facts === undefined || !specCountsCurrent(facts.specCounts)) {
-            const reads = new Set<string>();
-            const specCounts: SpecCounts = new Map();
-            const runtime = analyzeInitializer(
-                token.childs[0], new Set(), new Set(), reads, specCounts);
-            facts = { reads, runtime, specCounts };
-            initializerFactsCache.set(token, facts);
-        }
-        const deps = new Set([...facts.reads]
-            .filter(key => transported.has(key)));
-        deps.delete(definitionKey(token));
-        const runtime = facts.runtime
-            || [...deps].some(key => unknown.has(key));
-        if (deps.size > 0) dependencies.set(definitionKey(token), deps);
-        if (runtime && !unknown.has(definitionKey(token))) {
-            unknown.set(definitionKey(token), {
-                name: token.txt,
+    // runtime value holds a fabricated value in the
+    // expansion program, however pure it looks. Its
+    // initializer's transported reads are the cached
+    // dependencies for the deferred check; whether a dep
+    // is already unknown is per-expansion state, applied
+    // here in completeCode order as before.
+    const dependencies = scopeCache.dependencies;
+    for (const entry of scopeCache.initializer) {
+        const runtime = entry.runtime
+            || [...entry.deps].some(key => unknown.has(key));
+        if (runtime && !unknown.has(entry.key)) {
+            unknown.set(entry.key, {
+                name: entry.name,
                 reason: "is initialized from a runtime value, which has no compile-time value",
             });
         }
@@ -6559,7 +6799,8 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             }
         });
     }
-    substituteExpansionDefaults(completeCode, capturedNames, unknown, vocabulary, scopeFacts.definedNames);
+    const scopeVariant = applyExpansionSubstitutePlan(
+        scopeCache, capturedNames, unknown, vocabulary);
 
     // --show-macro-expansion frame (see traceStep above).
     const traceParent = S.macroTraceStack.at(-1);
@@ -6670,8 +6911,8 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
     // their outer expansion.
     const expansionId = ++S.macroExpansionIndex;
     noteMacroExpansion();
-    const scopeNode = expansionScopeNodeFor(completeCode);
-    const astProgram = buildExpansionScopeTemplate(scopeNode, completeCode, vocabulary, macroCall.loc);
+    const astProgram = buildExpansionScopeTemplate(
+        scopeVariant.scopeNode, scopeVariant.completeCode, vocabulary, macroCall.loc);
     astProgram.loc = macroCall.loc;
     registerDefinitionAliasPlaceholders(astProgram);
 
@@ -14509,6 +14750,33 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     };
 }
 
+
+// Prepared dead set for one DCE plan and one set of
+// call-referenced spec ids: the greatest-fixpoint
+// deactivation over every plan node used to run at
+// every expansion against the same template, although
+// the template and the call's referenced specs are
+// usually the same macro name again. The cached entry
+// holds the spliced child list per live parent (with
+// the original list identity it was filtered from, so
+// a template whose child lists changed since -- a
+// union definition inserted and not removed, a restore
+// that landed elsewhere -- misses and recomputes), the
+// unused-parameter warnings to re-emit, and the simOnly
+// specs to re-mark. Applying an entry copies each
+// filtered list, so the simulator run cannot mutate
+// the cached one; the undo restores originals as
+// before.
+type PreparedExpansion = {
+    parents: Array<{ parent: Token, original: Token[], filtered: Token[] }>,
+    warnings: Token[],
+    simOnly: VarDefinitionSpec[],
+};
+const preparedExpansions = new WeakMap<
+    ExpansionDcePlan, Map<string, PreparedExpansion>>();
+const planSpecIds = new WeakMap<
+    ExpansionDcePlan, WeakMap<VarDefinitionSpec, number>>();
+
 function prepareExpansionProgram(
     astProgram: Token,
     block: Token,
@@ -14556,100 +14824,154 @@ function prepareExpansionProgram(
         reference: (def) => { callSpecs.add(def); },
     });
 
-    const counts = plan.baseCounts.slice();
-    // Call spec -> plan spec id: the build stamp when it
-    // still points at this spec in this plan, else a
-    // linear scan (a .caxx-restored plan carries no live
-    // stamps; call specs are a handful).
+    // Call spec -> plan spec id, cached per plan: the
+    // build stamp when it still points at this spec in
+    // this plan, else a linear scan once (a .caxx-restored
+    // plan carries no live stamps, and a nested plan
+    // build overwrites stamps with its own ids).
+    let specIds = planSpecIds.get(plan);
+    if (specIds === undefined) {
+        specIds = new WeakMap();
+        planSpecIds.set(plan, specIds);
+    }
     const planSpecId = (spec: VarDefinitionSpec): number => {
-        const stamped = spec.dceSpecId;
-        if (stamped !== undefined && plan.specs[stamped] === spec) {
-            return stamped;
+        let id = specIds!.get(spec);
+        if (id === undefined) {
+            const stamped = spec.dceSpecId;
+            id = stamped !== undefined && plan.specs[stamped] === spec
+                ? stamped
+                : plan.specs.indexOf(spec);
+            specIds!.set(spec, id);
         }
-        return plan.specs.indexOf(spec);
+        return id;
     };
+    const callIds: number[] = [];
     for (const spec of callSpecs) {
         const id = planSpecId(spec);
-        if (id >= 0) counts[id]++;
+        if (id >= 0) callIds.push(id);
+    }
+    callIds.sort((a, b) => a - b);
+    const preparedKey = callIds.join(",");
+
+    let preparedByKey = preparedExpansions.get(plan);
+    if (preparedByKey === undefined) {
+        preparedByKey = new Map();
+        preparedExpansions.set(plan, preparedByKey);
+    }
+    let prepared = preparedByKey.get(preparedKey);
+    if (prepared !== undefined
+        && prepared.parents.some(entry => entry.parent.childs !== entry.original)) {
+        prepared = undefined;
     }
 
-    // Greatest fixpoint, as the iterative removal computes:
-    // deactivate a removable definition whose spec nobody
-    // live references, which drops its own references and
-    // deactivates everything nested inside it.
-    const active = new Uint8Array(plan.nodes.length).fill(1);
-    const queue: ExpansionDceNode[] = [];
-    const enqueueIfDead = (node: ExpansionDceNode) => {
-        if (active[node.index] && !node.exempt && !node.parameter
-            && counts[node.specId] === 0) queue.push(node);
-    };
-    for (const node of plan.nodes) enqueueIfDead(node);
-    const deactivate = (node: ExpansionDceNode) => {
-        if (!active[node.index]) return;
-        active[node.index] = 0;
-        for (let e = node.edgeStart;
-            e < node.edgeStart + node.edgeCount; e++) {
-            const id = plan.edges[e];
-            counts[id]--;
-            if (counts[id] === 0) {
-                for (let candidate = plan.specNodeHead[id];
-                    candidate >= 0;
-                    candidate = plan.nodeNextBySpec[candidate]) {
-                    enqueueIfDead(plan.nodes[candidate]);
+    if (prepared === undefined) {
+        const counts = plan.baseCounts.slice();
+        for (const id of callIds) counts[id]++;
+
+        // Greatest fixpoint, as the iterative removal
+        // computes: deactivate a removable definition
+        // whose spec nobody live references, which drops
+        // its own references and deactivates everything
+        // nested inside it.
+        const active = new Uint8Array(plan.nodes.length).fill(1);
+        const queue: ExpansionDceNode[] = [];
+        const enqueueIfDead = (node: ExpansionDceNode) => {
+            if (active[node.index] && !node.exempt && !node.parameter
+                && counts[node.specId] === 0) queue.push(node);
+        };
+        for (const node of plan.nodes) enqueueIfDead(node);
+        const deactivate = (node: ExpansionDceNode) => {
+            if (!active[node.index]) return;
+            active[node.index] = 0;
+            for (let e = node.edgeStart;
+                e < node.edgeStart + node.edgeCount; e++) {
+                const id = plan.edges[e];
+                counts[id]--;
+                if (counts[id] === 0) {
+                    for (let candidate = plan.specNodeHead[id];
+                        candidate >= 0;
+                        candidate = plan.nodeNextBySpec[candidate]) {
+                        enqueueIfDead(plan.nodes[candidate]);
+                    }
                 }
             }
-        }
-        for (let child = node.firstChild; child >= 0;
-            child = plan.nodes[child].nextSibling) {
-            deactivate(plan.nodes[child]);
-        }
-    };
-    while (queue.length > 0) deactivate(queue.pop()!);
+            for (let child = node.firstChild; child >= 0;
+                child = plan.nodes[child].nextSibling) {
+                deactivate(plan.nodes[child]);
+            }
+        };
+        while (queue.length > 0) deactivate(queue.pop()!);
 
-    // Unused type-token declarations warn once per expansion
-    // (the iterative pass could warn repeatedly across its
-    // rounds; the warning itself is the same).
-    for (const node of plan.nodes) {
-        if (node.parameter && active[node.index] && !node.inNaked
-            && counts[node.specId] === 0) {
-            logError(node.token.loc, `unused parameter '${node.token.txt}'`, true);
+        const warnings: Token[] = [];
+        for (const node of plan.nodes) {
+            if (node.parameter && active[node.index] && !node.inNaked
+                && counts[node.specId] === 0) {
+                warnings.push(node.token);
+            }
         }
+        const simOnly: VarDefinitionSpec[] = [];
+        for (const { owner, spec } of plan.simFunctionRefs) {
+            if (owner !== undefined && !active[owner.index]) continue;
+            if (callSpecs.has(spec)) continue;
+            const id = planSpecId(spec);
+            if (id >= 0 && counts[id] === 0) simOnly.push(spec);
+        }
+
+        const deadByParent = new Map<Token, Set<Token>>();
+        for (const node of plan.nodes) {
+            if (active[node.index]) continue;
+            // Dead inside a dead definition: the
+            // ancestor's splice already removes this
+            // subtree.
+            let ancestorDead = false;
+            for (let a = node.parentNode; a !== undefined; a = a.parentNode) {
+                if (!active[a.index]) { ancestorDead = true; break; }
+            }
+            if (ancestorDead) continue;
+            let dead = deadByParent.get(node.parent);
+            if (dead === undefined) {
+                dead = new Set();
+                deadByParent.set(node.parent, dead);
+            }
+            dead.add(node.token);
+        }
+        prepared = {
+            parents: [...deadByParent].map(([parent, dead]) => ({
+                parent,
+                original: parent.childs,
+                filtered: parent.childs.filter(child => !dead.has(child)),
+            })),
+            warnings,
+            simOnly,
+        };
+        preparedByKey.set(preparedKey, prepared);
+    }
+
+    // Unused type-token declarations warn once per
+    // expansion, cached entry or not.
+    for (const token of prepared.warnings) {
+        logError(token.loc, `unused parameter '${token.txt}'`, true);
     }
     // A function only a live sim body references gets no
     // codegen address, as in checkForUnusedCode.
-    for (const { owner, spec } of plan.simFunctionRefs) {
-        if (owner !== undefined && !active[owner.index]) continue;
-        if (callSpecs.has(spec)) continue;
-        const id = planSpecId(spec);
-        if (id >= 0 && counts[id] === 0) spec.simOnly = true;
-    }
+    for (const spec of prepared.simOnly) spec.simOnly = true;
 
-    // Splice dead statements out of live parents and append
-    // the call, recording every child list touched.
+    // Splice dead statements out of live parents and
+    // append the call, recording every child list
+    // touched.
     const undoChilds: Array<[Token, Token[]]> = [];
-    const deadByParent = new Map<Token, Set<Token>>();
-    for (const node of plan.nodes) {
-        if (active[node.index]) continue;
-        // Dead inside a dead definition: the ancestor's
-        // splice already removes this subtree.
-        let ancestorDead = false;
-        for (let a = node.parentNode; a !== undefined; a = a.parentNode) {
-            if (!active[a.index]) { ancestorDead = true; break; }
-        }
-        if (ancestorDead) continue;
-        let dead = deadByParent.get(node.parent);
-        if (dead === undefined) {
-            dead = new Set();
-            deadByParent.set(node.parent, dead);
-        }
-        dead.add(node.token);
+    let blockSpliced = false;
+    for (const entry of prepared.parents) {
+        undoChilds.push([entry.parent, entry.parent.childs]);
+        entry.parent.childs = entry.parent === block
+            ? [...entry.filtered, newCall]
+            : [...entry.filtered];
+        if (entry.parent === block) blockSpliced = true;
     }
-    for (const [parent, dead] of deadByParent) {
-        undoChilds.push([parent, parent.childs]);
-        parent.childs = parent.childs.filter(child => !dead.has(child));
+    if (!blockSpliced) {
+        undoChilds.push([block, block.childs]);
+        block.childs = [...block.childs, newCall];
     }
-    if (!deadByParent.has(block)) undoChilds.push([block, block.childs]);
-    block.childs = [...block.childs, newCall];
 
     // Relink and cache-reset the live tree only, reversing
     // ref_block parameters as buildLinks does. Dead subtrees
