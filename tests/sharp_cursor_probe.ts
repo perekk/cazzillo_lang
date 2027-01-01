@@ -323,6 +323,25 @@ prin i
         two.asm.includes("DEC XL")
         && !two.asm.split("counted_body")[1]
             .split("counted_end")[0].includes("SJP"));
+    // Post-inc/dec fold + direct register init:
+    // no cursor cell load/store in the loop init.
+    check(`two-area scroll post fold${tag}`,
+        two.asm.includes("LDA (Y)+")
+        && two.asm.includes("STA (Y)-"));
+    check(`two-area scroll direct init${tag}`,
+        !/STA xslot_\d/.test(two.asm)
+        && two.asm.includes("STA YL"));
+    // Tail nibble swap is AEX, slot peek/poke direct.
+    const tail = await compileSharp(`include "lib/sharp.cazz"
+'s peek 28748
+poke 28672 [[s shl 4] bor [s shr 4]] !<
+poke 28928 s
+s: [[s shl 4] bor [s shr 4]] !<
+prin s
+`, compact);
+    check(`tail nibble AEX${tag}`,
+        (tail.asm.match(/AEX/g) ?? []).length >= 2
+        && !tail.asm.includes("RT_OR16:"));
 }
 
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);

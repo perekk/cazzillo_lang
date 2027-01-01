@@ -1109,6 +1109,100 @@ function fusedSelfAdd(
     return null;
 }
 
+// Nibble swap of a slot byte: [[s shl 4] bor
+// [s shr 4]] is the LH5801 AEX instruction on the
+// slot's low byte, not two shifts, an or and three
+// masks through the stack. The display scroll tail
+// re-inserts the saved edge bytes swapped; any
+// byte/number slot in this shape gets the same
+// two instructions. Returns the slot definition.
+function nibbleSwapSlot(token: Token):
+    VarDefinitionValue | null {
+    let inner = unwrapGroup(token);
+    while (inner.type.startsWith("cast_")) {
+        inner = unwrapGroup(inner.childs[0]);
+    }
+    if (inner.type !== "bor" || inner.childs.length !== 2) {
+        return null;
+    }
+    const shiftOf = (t: Token, kind: string) => {
+        const u = unwrapGroup(t);
+        if (u.type !== kind) return null;
+        const count = literalShiftCount(u.childs[1]);
+        if (count !== 4n) return null;
+        const word = unwrapGroup(u.childs[0]);
+        if (word.type !== "word" || word.childs.length !== 0) {
+            return null;
+        }
+        const def = getWordDefinition(word.context, word.txt);
+        return def?.type === "value"
+            && ((def as VarDefinitionValue).out === "byte"
+                || (def as VarDefinitionValue).out === "number")
+            ? def as VarDefinitionValue : null;
+    };
+    const a = shiftOf(inner.childs[0], "shl");
+    const b = shiftOf(inner.childs[1], "shr");
+    const c = shiftOf(inner.childs[0], "shr");
+    const d = shiftOf(inner.childs[1], "shl");
+    if (a !== null && a === b) return a;
+    if (c !== null && c === d) return c;
+    return null;
+}
+
+// A plain slot byte/number word, for direct
+// slot-to-address and slot-to-slot moves with no
+// stack round trip.
+function slotWordDef(token: Token):
+    VarDefinitionValue | null {
+    const u = unwrapGroup(token);
+    if (u.type !== "word" || u.childs.length !== 0) return null;
+    const def = getWordDefinition(u.context, u.txt);
+    return def?.type === "value"
+        && ((def as VarDefinitionValue).out === "byte"
+            || (def as VarDefinitionValue).out === "number")
+        && def !== registerVar
+        ? def as VarDefinitionValue : null;
+}
+
+// Direct slot store for the shapes a tail/init
+// writes: nibble swap in place, literal peek into
+// a slot, slot-to-slot byte/number copy. No stack
+// round trip, no runtime call to lose its caller.
+function directSlotStore(
+    def: VarDefinitionValue, child: Token,
+): Assembly | null {
+    if (def === registerVar) return null;
+    if (def.out !== "byte" && def.out !== "number") return null;
+    const slot = slotLabel(def);
+    const swap = nibbleSwapSlot(child);
+    if (swap === def) {
+        return [`LDA ${slot}+1`, "AEX", `STA ${slot}+1`,
+            ...(def.out === "number"
+                ? ["LDA #$00", `STA ${slot}`] : [])];
+    }
+    const value = unwrapGroup(child);
+    if (value.type === "peek") {
+        const addr = unwrapGroup(value.childs[0]);
+        if (addr.type === "literal" && addr.out !== "string"
+            && addr.out !== "bool") {
+            const at = `$${(Number(parseLiteralBigInt(addr.txt))
+                & 0xffff).toString(16).toUpperCase()
+                .padStart(4, "0")}`;
+            return [`LDA ${at}`, `STA ${slot}+1`,
+                "LDA #$00", `STA ${slot}`];
+        }
+    }
+    const src = slotWordDef(child);
+    if (src !== null && src !== def) {
+        const from = slotLabel(src);
+        return [`LDA ${from}+1`, `STA ${slot}+1`,
+            ...(def.out === "number" && src.out === "number"
+                ? [`LDA ${from}`, `STA ${slot}`]
+                : ["LDA #$00", `STA ${slot}`])];
+    }
+    return null;
+}
+
 // --- main dispatch ------------------------------------------
 
 function compileBlock(token: Token): Assembly {
@@ -1492,10 +1586,19 @@ function planCursors(
     stepImm: number | null, stepDef: VarDefinitionValue | null,
 ): { sites: Map<Token, CursorSite>, init: Assembly,
     advance: Assembly, cursorAdvance: Assembly,
-    cursorCells: { cell: string, amount: number }[] } | null {
+    cursorCells: { cell: string, amount: number }[],
+    // Per-cell init lines and a direct-to-register
+    // form of the same computation: a resident
+    // cursor never needs its cell initialised, the
+    // register is loaded straight from base +/-
+    // counter, saving the cell store and reload.
+    cellInit: Map<string, { lines: Assembly,
+        reg: (r: string) => Assembly }> } | null {
     const sites = new Map<Token, CursorSite>();
     const byKey = new Map<string, CursorSite>();
     const init: Assembly = [];
+    const cellInit = new Map<string, { lines: Assembly,
+        reg: (r: string) => Assembly }>();
     const advance: Assembly = [];
     const cursorAdvance: Assembly = [];
     const slot = slotLabel(counter);
@@ -1505,17 +1608,18 @@ function planCursors(
     // SUB16 runtime dragged in for the one-off init.
     const initAffine = (cell: string, base: number,
         step: number) => {
-        if (step > 0) {
-            init.push("REC", `LDA ${imm(base)}`,
-                `ADC ${slot}+1`, `STA ${cell}+1`,
-                `LDA ${imm(base >> 8)}`, `ADC ${slot}`,
-                `STA ${cell}`);
-        } else {
-            init.push("SEC", `LDA ${imm(base)}`,
-                `SBC ${slot}+1`, `STA ${cell}+1`,
-                `LDA ${imm(base >> 8)}`, `SBC ${slot}`,
-                `STA ${cell}`);
-        }
+        const op = step > 0 ? "ADC" : "SBC";
+        const lines: Assembly = [
+            step > 0 ? "REC" : "SEC", `LDA ${imm(base)}`,
+            `${op} ${slot}+1`, `STA ${cell}+1`,
+            `LDA ${imm(base >> 8)}`, `${op} ${slot}`,
+            `STA ${cell}`];
+        init.push(...lines);
+        cellInit.set(cell, { lines, reg: (r) => [
+            step > 0 ? "REC" : "SEC", `LDA ${imm(base)}`,
+            `${op} ${slot}+1`, `STA ${r}L`,
+            `LDA ${imm(base >> 8)}`, `${op} ${slot}`,
+            `STA ${r}H`] });
     };
     // Advance a 16-bit cell by coeff * loop-step:
     // coeff is the element size (array cursor), -1
@@ -1655,15 +1759,16 @@ function planCursors(
                     byKey.set(key, site);
                     // cell = addr + counter*size;
                     // cell+2 = remaining = len - counter.
+                    const cellLines: Assembly = [];
                     for (let n = 0; n < size; n++) {
                         if (n === 0) {
-                            init.push("REC", `LDA ${base}+1`,
+                            cellLines.push("REC", `LDA ${base}+1`,
                                 `ADC ${slot}+1`,
                                 `STA ${site.cell}+1`,
                                 `LDA ${base}`, `ADC ${slot}`,
                                 `STA ${site.cell}`);
                         } else {
-                            init.push("REC",
+                            cellLines.push("REC",
                                 `LDA ${site.cell}+1`,
                                 `ADC ${slot}+1`,
                                 `STA ${site.cell}+1`,
@@ -1672,6 +1777,22 @@ function planCursors(
                                 `STA ${site.cell}`);
                         }
                     }
+                    init.push(...cellLines);
+                    cellInit.set(site.cell, {
+                        lines: cellLines, reg: (r) => {
+                            const lines: Assembly = [
+                                "REC", `LDA ${base}+1`,
+                                `ADC ${slot}+1`, `STA ${r}L`,
+                                `LDA ${base}`, `ADC ${slot}`,
+                                `STA ${r}H`];
+                            for (let n = 1; n < size; n++) {
+                                lines.push("REC", `LDA ${r}L`,
+                                    `ADC ${slot}+1`, `STA ${r}L`,
+                                    `LDA ${r}H`, `ADC ${slot}`,
+                                    `STA ${r}H`);
+                            }
+                            return lines;
+                        } });
                     if (stepImm === 1) {
                         init.push("SEC", `LDA ${base}+3`,
                             `SBC ${slot}+1`,
@@ -1725,7 +1846,7 @@ function planCursors(
         cursorCells: stepImm !== null
             ? [...byCell].map(([cell, amount]) =>
                 ({ cell, amount }))
-            : [] };
+            : [], cellInit };
 }
 
 function cursorLoadY(site: CursorSite): Assembly {
@@ -1803,7 +1924,7 @@ function compileCountedWhile(token: Token): Assembly | null {
     // doubt keeps the cell form: Y and U are scratch
     // and stack everywhere else.
     let resident: { init: Assembly, advance: Assembly,
-        restore: Assembly } | null = null;
+        restore: Assembly, skipInit: Assembly[] } | null = null;
     if (cursors !== null
         && cursors.cursorCells.length >= 1
         && cursors.cursorCells.length <= 2
@@ -1858,6 +1979,69 @@ function compileCountedWhile(token: Token): Assembly | null {
                 okResident = false;
                 break;
             }
+            // Post-increment/decrement fold: the
+            // LH5801 load/store through a register can
+            // walk it in the same instruction, the way
+            // the hand scroll copies with (X)-/(Y)-.
+            // LDA (r) / INC r is LDA (r)+, STA (r) /
+            // DEC r is STA (r)-, and the copy shape
+            // DEC r / LDA (r) / INC r / STA (r) (walk
+            // to src, load, walk to dst, store) is
+            // DEC r / LDA (r)+ / STA (r)-, leaving the
+            // register at src so the advance walk to
+            // the next origin is often empty.
+            if (current >= 0
+                && (line === "LDA (Y)" || line === "STA (Y)")
+                && (bodyLines[i + 1] === "INC Y"
+                    || bodyLines[i + 1] === "DEC Y")) {
+                const r = regs[current], p = pos[current];
+                const step = bodyLines[i + 1] === "INC Y" ? 1 : -1;
+                if (line === "LDA (Y)" && step === 1
+                    && bodyLines[i + 2] === "STA (Y)"
+                    && out[out.length - 1] === `DEC ${r}`) {
+                    out.push(`LDA (${r})+`, `STA (${r})-`);
+                    i += 2;
+                    continue;
+                }
+                if (line === "LDA (Y)" && step === -1
+                    && bodyLines[i + 2] === "STA (Y)"
+                    && out[out.length - 1] === `INC ${r}`) {
+                    out.push(`LDA (${r})-`, `STA (${r})`);
+                    p.off--;
+                    i += 2;
+                    continue;
+                }
+                // Page-apart copy: INC rH walked to the
+                // second area's src, the store walks
+                // back a page after it. STA (r)- leaves
+                // src, so the advance walk is empty.
+                if (line === "LDA (Y)" && step === 1
+                    && bodyLines[i + 2] === "STA (Y)"
+                    && bodyLines[i + 3] === "DEC YH"
+                    && out[out.length - 1] === `INC ${r}H`) {
+                    out.push(`LDA (${r})+`, `STA (${r})-`,
+                        `DEC ${r}H`);
+                    p.high--;
+                    i += 3;
+                    continue;
+                }
+                if (line === "LDA (Y)" && step === -1
+                    && bodyLines[i + 2] === "STA (Y)"
+                    && bodyLines[i + 3] === "INC YH"
+                    && out[out.length - 1] === `DEC ${r}H`) {
+                    out.push(`LDA (${r})-`, `STA (${r})`,
+                        `INC ${r}H`);
+                    p.high++;
+                    p.off--;
+                    i += 3;
+                    continue;
+                }
+                out.push(line.replace("(Y)",
+                    `(${r})${step > 0 ? "+" : "-"}`));
+                p.off += step;
+                i += 1;
+                continue;
+            }
             // Cursor-site traffic through the current
             // register: INC/DEC and indirect load/store
             // spelled with Y in the cell form.
@@ -1886,17 +2070,53 @@ function compileCountedWhile(token: Token): Assembly | null {
             const saved = out.length;
             cells.forEach((c, k) => walk(k, 0, c.amount));
             advanceOut.push(...out.splice(saved));
+            // Fold a trailing store/load with the
+            // advance walk across the body boundary:
+            // STA (r) / DEC rH / DEC r is STA (r)- /
+            // DEC rH (the page-apart second copy).
+            const combined = [...out, ...advanceOut];
+            advanceOut.length = 0;
+            for (let i = 0; i + 2 < combined.length; i++) {
+                const m = combined[i].match(
+                    /^(LDA|STA) \(([YU])\)$/);
+                if (m && combined[i + 1]
+                        .match(new RegExp(
+                            `^(INC|DEC) ${m[2]}H$`))
+                    && combined[i + 2]
+                        .match(new RegExp(
+                            `^(INC|DEC) ${m[2]}$`))) {
+                    const sign = combined[i + 2]
+                        .startsWith("INC") ? "+" : "-";
+                    combined.splice(i, 3,
+                        `${m[1]} (${m[2]})${sign}`,
+                        combined[i + 1]);
+                }
+            }
             bodyLines.length = 0;
-            bodyLines.push(...out);
+            bodyLines.push(...combined);
+            // Direct register init: compute base +/-
+            // counter straight into Y/U and skip the
+            // cell init entirely (the cell is never
+            // read while resident). Any cell without a
+            // direct form keeps the load-from-cell.
+            const direct = cells.every(
+                (c) => cursors.cellInit.has(c.cell));
             resident = {
                 init: [
                     ...(cells.length === 2 ? ["PSH U"] : []),
-                    ...cells.flatMap((c, k) => [
-                        `LDA ${c.cell}`, `STA ${regs[k]}H`,
-                        `LDA ${c.cell}+1`, `STA ${regs[k]}L`]),
+                    ...(direct
+                        ? cells.flatMap((c, k) =>
+                            cursors.cellInit.get(c.cell)!
+                                .reg(regs[k]))
+                        : cells.flatMap((c, k) => [
+                            `LDA ${c.cell}`, `STA ${regs[k]}H`,
+                            `LDA ${c.cell}+1`,
+                            `STA ${regs[k]}L`])),
                 ],
                 advance: advanceOut,
                 restore: cells.length === 2 ? ["POP U"] : [],
+                skipInit: direct ? cells.map((c) =>
+                    cursors.cellInit.get(c.cell)!.lines) : [],
             };
         }
     }
@@ -2009,13 +2229,21 @@ function compileCountedWhile(token: Token): Assembly | null {
         && !spilled.some((line) =>
             line === "LDA XH" || line === "LDA XL");
     const done = newLabel("counted_done");
+    // Cursor init minus the cells a resident cursor
+    // initialises straight into its register.
+    const cursorInit: Assembly = [...(cursors?.init ?? [])];
+    for (const skip of resident?.skipInit ?? []) {
+        const at = cursorInit.findIndex((_, i) =>
+            skip.every((line, j) => cursorInit[i + j] === line));
+        if (at >= 0) cursorInit.splice(at, skip.length);
+    }
     return [
         ...(outerSlot !== null
             ? ["; nested-counted-begin",
                 "LDA XH", `STA ${outerSlot}`,
                 "LDA XL", `STA ${outerSlot}+1`, "PSH X"]
             : []),
-        ...(cursors?.init ?? []),
+        ...cursorInit,
         ...(resident?.init ?? []),
         ...(downCount
             ? ["SEC", `LDA ${imm(limitImm!)}`,
@@ -2369,6 +2597,9 @@ function compileNode(token: Token): Assembly {
                 return [];
             }
             if (token.deadInit) return [`; dead initializer of '${token.txt}'`];
+            const direct = directSlotStore(
+                def as VarDefinitionValue, child);
+            if (direct !== null) return direct;
             return [...(def.out === undefined ? compileNode(child)
                 : compileAs(child, def.out)), ...storeVar(def)];
         }
@@ -2378,6 +2609,8 @@ function compileNode(token: Token): Assembly {
             if (fused !== null) return fused;
             const inPlace = selfLiteralOp(def, token.childs[0]);
             if (inPlace !== null) return inPlace;
+            const direct = directSlotStore(def, token.childs[0]);
+            if (direct !== null) return direct;
             return [...(def.out === undefined
                 ? compileNode(token.childs[0])
                 : compileAs(token.childs[0], def.out)),
@@ -2927,6 +3160,16 @@ function compileNode(token: Token): Assembly {
                             .padStart(4, "0")}`,
                         `STA ${at}`,
                     ];
+                }
+                const swap = nibbleSwapSlot(token.childs[1]);
+                if (swap !== null) {
+                    return [`LDA ${slotLabel(swap)}+1`,
+                        "AEX", `STA ${at}`];
+                }
+                const slotWord = slotWordDef(token.childs[1]);
+                if (slotWord !== null) {
+                    return [`LDA ${slotLabel(slotWord)}+1`,
+                        `STA ${at}`];
                 }
                 return [
                     ...compileNode(token.childs[1]),
@@ -5771,6 +6014,17 @@ function peepholeAsm(input: Assembly): Assembly {
             }
             if ((line.startsWith("LDA ") || half !== null)
                 && line === next) {
+                changed = true;
+                continue;
+            }
+            // Same immediate loaded again after a
+            // store: STA leaves A and flags alone.
+            if (/^LDA #\$[0-9A-F]{2}$/.test(line)
+                && /^STA \S+$/.test(next)
+                && next2 === line
+                && /^STA \S+$/.test(next3)) {
+                out.push(line, next, next3);
+                i += 3;
                 changed = true;
                 continue;
             }
