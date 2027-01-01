@@ -351,7 +351,8 @@ prin i
         && two.asm.includes("STA (Y)-"));
     check(`two-area scroll direct init${tag}`,
         !/STA xslot_\d/.test(two.asm)
-        && two.asm.includes("STA YL"));
+        && two.asm.includes("LD YL,#$4D")
+        && two.asm.includes("LD XL,#$4C"));
     // Tail nibble swap is AEX, slot peek/poke direct.
     const tail = await compileSharp(`include "lib/sharp.cazz"
 's peek 28748
@@ -363,6 +364,61 @@ prin s
     check(`tail nibble AEX${tag}`,
         (tail.asm.match(/AEX/g) ?? []).length >= 2
         && !tail.asm.includes("RT_OR16:"));
+}
+
+// Proven counter start: a literal assignment
+// immediately before the loop initialises cursors
+// and the down-count register from constants, a
+// proven zero trip emits no loop at all, and a
+// stackless resident scroll pays no entry stack
+// relocation. Speed keeps page-apart areas in Y+U;
+// compact shares one cursor with a YH walk.
+await runCheck("known start nonzero", `include "lib/std.cazz"
+'a array 50 Byte
+'sum 0
+'i 40
+while i < 50 [change a i i !< i: i + 1]
+loop j 50 [sum: sum + a at j]
+prin sum prin " " prin i
+`);
+await runCheck("known start zero trip", `include "lib/std.cazz"
+'a array 10 Byte
+'i 76
+while i < 76 [change a i 1 !< i: i + 1]
+prin i prin " " prin a at 0
+`);
+await runCheck("direct slot op and identity band", `include "lib/std.cazz"
+'crc 4660
+'mix 0
+'dst 0
+mix: crc band 32768
+crc: crc band 65535
+dst: crc + 3
+prin mix prin " " prin crc prin " " prin dst
+`);
+for (const compact of [false, true]) {
+    const tag = compact ? " compact" : " speed";
+    const scroll = await compileSharp(`include "lib/sharp.cazz"
+'edge1 peek 28748
+'edge2 peek 29004
+'i 0
+while i < 76 [
+  poke 28749 - i peek 28748 - i
+  poke 29005 - i peek 29004 - i
+  i: i + 1
+]
+poke 28672 [[edge1 shl 4] bor [edge1 shr 4]]
+poke 28928 [[edge2 shl 4] bor [edge2 shr 4]]
+`, compact);
+    check(`stackless scroll entry${tag}`,
+        !scroll.asm.includes("LDS #$40BE")
+        && !scroll.asm.includes("LD UH,#$40")
+        && !scroll.asm.includes("LD UL,#$FE")
+        && !scroll.asm.includes("PSH U"));
+    check(`page-apart cursor form${tag}`, compact
+        ? scroll.asm.includes("INC YH")
+        : scroll.asm.includes("LDA (U)+")
+            && !scroll.asm.includes("INC YH"));
 }
 
 console.log(failures === 0 ? "ALL OK" : `${failures} FAILURES`);

@@ -206,8 +206,11 @@ poke 28928 c
 poke 28929 d
 `, compact);
     const userCode = built.asm.split("; --- runtime")[0];
+    // One zero load total: peek inits coalesce, the
+    // counter zero store reuses A, and the proven
+    // down-count completion needs no high-byte zero.
     check(`peek inits coalesced zero load${tag}`,
-        (userCode.match(/LDA #\$00/g) ?? []).length === 2,
+        (userCode.match(/LDA #\$00/g) ?? []).length === 1,
         `(${(userCode.match(/LDA #\$00/g) ?? []).length})`);
     if (compact) {
         check("threaded literal store A-known DCEs helpers",
