@@ -13504,8 +13504,15 @@ type ReferenceHooks = {
     simVisited?: Set<VarDefinitionSpec>,
     // A block-like token's context, for reference resetting.
     context?: (context: Context) => void,
-    enter?: (token: Token) => void,
+    enter?: (token: Token, parent: Token | undefined) => void,
     exit?: (token: Token) => void,
+    // A !syntax template child, before its names are
+    // scanned as references: the expansion DCE plan
+    // build discovers definition statements in the same
+    // walk (see buildExpansionDcePlan), and a definition
+    // inside a template is the one shape that walk does
+    // not enter, so it is reported here instead.
+    castSyntax?: (token: Token) => void,
     // Definition resolution for one reference token: the
     // expansion DCE passes the occurrence resolver, so a
     // shared template token resolves in the descendant
@@ -13538,8 +13545,13 @@ function scanSimReferences(token: Token, hooks: ReferenceHooks, visited: Set<Var
     for (const child of token.childs) scanSimReferences(child, hooks, visited);
 }
 
-function countReferences(token: Token, hooks: ReferenceHooks) {
-    hooks.enter?.(token);
+// A word reference inside an asm block: !name or &name.
+// No global flag, so exec always starts at the beginning
+// and the one compiled pattern serves every scan.
+const ASM_WORD_REFERENCE = /[\!\&](\w+)\b/m;
+
+function countReferences(token: Token, hooks: ReferenceHooks, parent?: Token) {
+    hooks.enter?.(token, parent);
     try {
         if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
         if (token.simBody) {
@@ -13569,8 +13581,11 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             ? token.functionSignature?.ins : undefined;
         const foreachBinderIndices = token.type === "foreach"
             ? 2 : token.type === "foreach_field" ? 3 : -1;
+        const parentIsAsm = token.type === "asm";
+        const parentIsStruct = token.type === "struct";
         for (let i = 0; i < token.childs.length; i++) {
             const child = token.childs[i];
+            const childType = child.type;
             // A bare word captured by a macro Word parameter
             // is quoted data, exactly like the contents of a
             // word_block capture: it must not keep the
@@ -13593,30 +13608,27 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             // definition (and its initializer) alive.
             const isForeachBinder = foreachBinderIndices >= 0
                 && i >= 1 && i <= foreachBinderIndices;
-            if (!isWordCapture && !isForeachBinder && (child.type === "word"
-                || child.type === "set_word"
-                || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
+            if (!isWordCapture && !isForeachBinder && (childType === "word"
+                || childType === "set_word"
+                || (childType === "literal" && child.out?.[0] === "word" && !parentIsStruct)
             )) {
                 const def = (hooks.resolve?.(child, child.txt) ?? getWordDefinition(child.context, child.txt));
                 if (def) hooks.reference(def, child);
             }
 
-            if (child.type === "word_block" || child.type === "array_block") {
+            if (childType === "word_block" || childType === "array_block") {
                 for (let i = 0; i < child.childs.length; i++) {
                     const wordToken = child.childs[i];
-                    const varNames = wordToken.txt.includes("{") ? getVarNamesInText(wordToken.txt) : [];
-                    if (varNames.length > 0) {
-                        for (let j = 0; j < varNames.length; j++) {
-                            const varName = varNames[j];
+                    if (wordToken.txt.includes("{")) {
+                        for (const varName of getVarNamesInText(wordToken.txt)) {
                             const varDef = (hooks.resolve?.(child, varName) ?? getWordDefinition(child.context, varName));
                             if (varDef) hooks.reference(varDef, wordToken);
                         }
                     }
 
                     // in case of asm block check if there is a word reference with ! prefix
-                    if (token.type === "asm" && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
-                        const regex = /[\!\&](\w+)\b/m;
-                        const result = regex.exec(wordToken.txt);
+                    if (parentIsAsm && (wordToken.txt.includes("!") || wordToken.txt.includes("&"))) {
+                        const result = ASM_WORD_REFERENCE.exec(wordToken.txt);
                         if (result) {
                             const varName = result[1];
                             const varDef = (hooks.resolve?.(child, varName) ?? getWordDefinition(child.context, varName));
@@ -13635,7 +13647,8 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             // quoted blocks in its elements count, so a
             // captured body reading {campi} keeps that
             // definition alive for the expansion.
-            if (child.type === "cast_syntax") {
+            if (childType === "cast_syntax") {
+                hooks.castSyntax?.(child);
                 // A !syntax template is grouped during the
                 // expansion, so the names it writes are real
                 // references there: either in cond's template
@@ -13649,20 +13662,21 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                         const def = (hooks.resolve?.(node, node.txt) ?? getWordDefinition(child.context, node.txt));
                         if (def) hooks.reference(def, node);
                     }
-                    for (const name of getVarNamesInText(node.txt)) {
-                        const def = (hooks.resolve?.(node, name) ?? getWordDefinition(child.context, name));
-                        if (def) hooks.reference(def, node);
+                    if (node.txt.includes("{")) {
+                        for (const name of getVarNamesInText(node.txt)) {
+                            const def = (hooks.resolve?.(node, name) ?? getWordDefinition(child.context, name));
+                            if (def) hooks.reference(def, node);
+                        }
                     }
                     for (const element of node.childs) scanTemplate(element);
                 };
                 scanTemplate(child);
-            } else if (child.type === "syntax_block") {
+            } else if (childType === "syntax_block") {
                 const scanInterpolations = (node: Token) => {
                     if (node.type === "word_block") {
                         for (const wordToken of node.childs) {
-                            const varNames = wordToken.txt.includes("{")
-                                ? getVarNamesInText(wordToken.txt) : [];
-                            for (const varName of varNames) {
+                            if (!wordToken.txt.includes("{")) continue;
+                            for (const varName of getVarNamesInText(wordToken.txt)) {
                                 const varDef = hooks.resolve?.(node, varName)
                                     ?? getWordDefinition(node.context, varName);
                                 if (varDef) hooks.reference(varDef, wordToken);
@@ -13675,8 +13689,8 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
                     }
                 };
                 scanInterpolations(child);
-            } else if (child.type !== "word_block") {
-                countReferences(child, hooks);
+            } else if (childType !== "word_block") {
+                countReferences(child, hooks, token);
             }
         }
     } finally {
@@ -13953,7 +13967,13 @@ let dcePlanEpoch = 0;
 // integer representation below is the GC lever taken
 // first, and reference records keyed by (context id,
 // name) are the shape that would make invalidation
-// exact instead of name-global.
+// exact instead of name-global. A per-build resolution
+// cache on that key was measured and rejected: tables
+// do not mutate during a build, so invalidation was
+// exact by construction, but only 21% of reference
+// resolutions (30% counting definition nodes) repeated
+// a (context, name) pair within one build, and the Map
+// entries cost more GC than the saved chain walks.
 
 function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     const epoch = ++dcePlanEpoch;
@@ -13988,69 +14008,39 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     };
     let invalid = false;
 
-    // Discover definition statements exactly where
-    // removeUnusedWord would consider splicing them.
-    const discover = (
-        token: Token,
-        parentNode: ExpansionDceNode | undefined,
-        inNaked: boolean,
-        inCastSyntax: boolean,
-    ) => {
-        if (invalid) return;
-        if (token.type === "record" || token.type === "word_block"
-            || token.type === "syntax_block" || token.simBody
-            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return;
-        for (const child of token.childs) {
-            if (child.type === "lit_word" || child.type === "struct") {
-                // A definition inside a !syntax template is
-                // counted as a template reference, not as a
-                // statement the graph can splice: fall back.
-                if (inCastSyntax) { invalid = true; return; }
-                const spec = resolveOccurrenceDefinition(astProgram, child,
-                    child.type === "lit_word"
-                        ? child.txt : child.childs[0]?.txt ?? "");
-                if (spec === undefined) { invalid = true; return; }
-                const grab = child.type === "lit_word"
-                    && child.childs.length === 1 && child.childs[0].grabFromStack;
-                const naked = nakedDefinitionOf(child) !== undefined;
-                const rom = child.type === "lit_word"
-                    && child.childs[0]?.type === "rom_array";
-                const exempt = !!(grab || naked || rom);
-                const parameter = !exempt && child.type === "lit_word"
-                    && child.childs.length >= 1 && isTypeToken(child.childs[0]);
-                const node: ExpansionDceNode = {
-                    index: nodes.length,
-                    token: child,
-                    parent: token,
-                    spec,
-                    specId: specId(spec),
-                    exempt,
-                    parameter,
-                    inNaked,
-                    parentNode,
-                    firstChild: -1,
-                    nextSibling: parentNode?.firstChild ?? -1,
-                    edgeStart: 0,
-                    edgeCount: 0,
-                };
-                if (parentNode !== undefined) parentNode.firstChild = node.index;
-                child.dceNodeEpoch = epoch;
-                child.dceNodeIndex = node.index;
-                nodes.push(node);
-                discover(child, node,
-                    inNaked || naked, inCastSyntax);
-            } else {
-                discover(child, parentNode, inNaked,
-                    inCastSyntax || child.type === "cast_syntax");
-            }
-            if (invalid) return;
-        }
-    };
-    discover(astProgram, undefined, false, false);
-    if (invalid) return null;
-
-    // Attribute every counted reference to the nearest
-    // enclosing definition, or to the template root.
+    // One walk discovers the definition statements and
+    // counts the references between them. The two walks
+    // this fuses visited the same template tokens in the
+    // same preorder -- 1.7M discover visits over the 386
+    // plans of the x11 compile, on top of the counting
+    // walk -- and their pruning already agreed except in
+    // two places, both kept exact here:
+    //
+    // - a record subtree: discovery pruned it (field
+    //   declarations are not statements the graph can
+    //   splice), counting enters it (field values are
+    //   ordinary references). Node creation is suppressed
+    //   while recordDepth > 0, so references inside still
+    //   attribute to the enclosing definition, as before.
+    // - a !syntax template: counting scans its names as
+    //   references without entering it, discovery entered
+    //   it and fell back on a definition statement inside
+    //   (counted as a template reference, not a statement
+    //   the graph can splice). The castSyntax hook scans
+    //   the template subtree with discovery's pruning for
+    //   exactly that shape -- unless the template sits in
+    //   a record, which discovery pruned whole.
+    //
+    // word_block, syntax_block, sim bodies and word
+    // literals are pruned by both walks. A definition
+    // token is entered before its children are counted,
+    // so the owner stack top at entry is its parentNode
+    // and references in its subtree attribute to it, as
+    // the stamp-based owner lookup did. Node order is
+    // the old discovery preorder. An invalid shape no
+    // longer stops the walk early: the plan is discarded
+    // whole below and the caller runs the historical
+    // path, whose counting walk meets the same template.
     // References land in one flat (owner, spec id) pair
     // list, counting-sorted into the plan's Int32Array
     // below: a temporary edge array per referencing
@@ -14061,15 +14051,38 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     // edges keep first-reference order, and duplicates
     // are compacted out of the flat array in place.
     const pairs: number[] = [];
-    const edgeCounts = new Int32Array(nodes.length);
+    const edgeCounts: number[] = [];
     const rootEdges: number[] = [];
     const simFunctionRefs: ExpansionDcePlan["simFunctionRefs"] = [];
     const ownerStack: Array<ExpansionDceNode | undefined> = [undefined];
+    // What exit must undo per token entered (1 owner
+    // pushed, 2 naked depth, 4 record depth), one number
+    // stack, no frame object per token. The splice parent
+    // comes from the walk: a shared template token's
+    // parent link points at its ancestor occurrence, not
+    // at this occurrence's shell.
+    const frameFlags: number[] = [];
+    let nakedDepth = 0;
+    let recordDepth = 0;
+    const scanCastSyntax = (token: Token) => {
+        if (invalid || token.type === "record"
+            || token.type === "word_block"
+            || token.type === "syntax_block" || token.simBody
+            || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return;
+        for (const child of token.childs) {
+            if (child.type === "lit_word" || child.type === "struct") {
+                invalid = true;
+                return;
+            }
+            scanCastSyntax(child);
+            if (invalid) return;
+        }
+    };
     countReferences(astProgram, {
         resolve: (token, name) =>
             resolveOccurrenceDefinition(astProgram, token, name),
         reference: (def) => {
-            const owner = ownerStack.at(-1);
+            const owner = ownerStack[ownerStack.length - 1];
             const id = specId(def);
             if (owner === undefined) {
                 rootEdges.push(id);
@@ -14081,20 +14094,75 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
         simReference: (def) => {
             specId(def);
             if (def.type === "function") {
-                simFunctionRefs.push({ owner: ownerStack.at(-1), spec: def });
+                simFunctionRefs.push({ owner: ownerStack[ownerStack.length - 1], spec: def });
             }
         },
-        // Owner by epoch stamp on the token, not a Map
-        // probed on every token entered and exited.
-        enter: (token) => {
-            if (token.dceNodeEpoch === epoch) {
-                ownerStack.push(nodes[token.dceNodeIndex!]);
-            }
+        castSyntax: (token) => {
+            if (recordDepth === 0) scanCastSyntax(token);
         },
-        exit: (token) => {
-            if (token.dceNodeEpoch === epoch) ownerStack.pop();
+        enter: (token, parent) => {
+            let flags = 0;
+            if (token.type === "record") {
+                recordDepth++;
+                flags |= 4;
+            } else if (recordDepth === 0 && parent !== undefined
+                && (token.type === "lit_word" || token.type === "struct")) {
+                // Discover a definition statement exactly
+                // where removeUnusedWord would consider
+                // splicing it.
+                const spec = resolveOccurrenceDefinition(astProgram, token,
+                    token.type === "lit_word"
+                        ? token.txt : token.childs[0]?.txt ?? "");
+                if (spec === undefined) {
+                    invalid = true;
+                } else {
+                    const grab = token.type === "lit_word"
+                        && token.childs.length === 1 && token.childs[0].grabFromStack;
+                    const naked = nakedDefinitionOf(token) !== undefined;
+                    const rom = token.type === "lit_word"
+                        && token.childs[0]?.type === "rom_array";
+                    const exempt = !!(grab || naked || rom);
+                    const parameter = !exempt && token.type === "lit_word"
+                        && token.childs.length >= 1 && isTypeToken(token.childs[0]);
+                    const parentNode = ownerStack[ownerStack.length - 1];
+                    const node: ExpansionDceNode = {
+                        index: nodes.length,
+                        token,
+                        parent,
+                        spec,
+                        specId: specId(spec),
+                        exempt,
+                        parameter,
+                        inNaked: nakedDepth > 0,
+                        parentNode,
+                        firstChild: -1,
+                        nextSibling: parentNode?.firstChild ?? -1,
+                        edgeStart: 0,
+                        edgeCount: 0,
+                    };
+                    if (parentNode !== undefined) parentNode.firstChild = node.index;
+                    token.dceNodeEpoch = epoch;
+                    token.dceNodeIndex = node.index;
+                    nodes.push(node);
+                    edgeCounts.push(0);
+                    ownerStack.push(node);
+                    flags |= 1;
+                    if (naked) {
+                        nakedDepth++;
+                        flags |= 2;
+                    }
+                }
+            }
+            frameFlags.push(flags);
+        },
+        exit: () => {
+            const flags = frameFlags.pop()!;
+            if (flags & 1) ownerStack.pop();
+            if (flags & 2) nakedDepth--;
+            if (flags & 4) recordDepth--;
         },
     });
+    if (invalid) return null;
 
     let edgeTotal = 0;
     for (let i = 0; i < nodes.length; i++) {
