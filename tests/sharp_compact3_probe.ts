@@ -109,8 +109,12 @@ async function compileSharp(source: string, compact: boolean) {
     check("tail JMP inlines as a call",
         c.asm.includes("SJP RT_PRINT_CORE")
         && !c.asm.includes("JMP RT_PRINT_CORE"));
-    check("PRINT_STRI falls through into PRINT_CORE",
-        c.asm.includes("PSH X\nRT_PRINT_CORE:"));
+    // Tommaso compact print: the literal site now
+    // loads Y/length directly and calls the byte core;
+    // no threaded PRINT_STRI helper is paid for it.
+    check("literal prin direct byte core, no PRINT_STRI",
+        c.asm.includes("SJP RT_PRINT_CORE_B")
+        && !c.asm.includes("RT_PRINT_STRI:"));
 }
 
 // ROM wrappers: no XL/YL staging, beep count is

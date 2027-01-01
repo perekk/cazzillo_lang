@@ -162,7 +162,7 @@ for (const [name, source, expected] of cases) {
     const beep = await compileSharp(S + `beep`, true);
     check("beep hw-only entry, no LDS", !/^LDS /m.test(beep.asm),
         `(${beep.binary!.length} bytes)`);
-    check("prin keeps relocated stack", /^LDS /m.test(built.asm));
+    check("prin hw-only entry, no LDS", !/^LDS /m.test(built.asm));
     const own = await compileSharp(S +
         `include "lib/sharp-font3x5.cazz"\nprin-3x5 "HELLO"`, true);
     check("3x5 scratch one byte",
