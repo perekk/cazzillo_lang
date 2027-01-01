@@ -6,15 +6,23 @@
 // names in the asm drifted from a fresh process.
 //
 // Usage (from the repository root):
-//   deno run --allow-all tests/recompile_same_process.ts
+//   deno run --allow-all tests/recompile_same_process_probe.ts
+// Named *_probe.ts so tests/run_probes.ts discovers it and it
+// runs in every frequent gate.
 
 import { compileCazzillo } from "../cazz.ts";
 
+// Every lib/*.cazz present on disk goes into the virtual
+// filesystem: a hardcoded name list silently went stale when
+// lib/memset.cazz was extracted and lib/c64.cazz started
+// including it, and this test died before its real checks.
 const files: Record<string, string> = {};
-for (const name of ["core", "std", "c64", "ansi", "freebsd", "runtime"]) {
-    files[`/lib/${name}.cazz`] = await Deno.readTextFile(
-        new URL(`../lib/${name}.cazz`, import.meta.url),
-    );
+for await (const entry of Deno.readDir(new URL("../lib", import.meta.url))) {
+    if (entry.isFile && entry.name.endsWith(".cazz")) {
+        files[`/lib/${entry.name}`] = await Deno.readTextFile(
+            new URL(`../lib/${entry.name}`, import.meta.url),
+        );
+    }
 }
 
 async function compileExample(path: string, zpRegisters: boolean) {

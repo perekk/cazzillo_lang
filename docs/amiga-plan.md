@@ -665,7 +665,7 @@ deno check cazz.ts tests/golden_corpus.ts
 deno run --allow-all tests/golden_corpus.ts --jobs=4
 deno run --allow-all tests/run_tests.ts all --jobs=4
 deno run --allow-all tests/check_vcs.ts
-deno run --allow-all tests/recompile_same_process.ts
+deno run --allow-all tests/recompile_same_process_probe.ts
 cd studio && npm run build && node smoke.mjs && cd ..
 ```
 
