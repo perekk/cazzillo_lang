@@ -286,3 +286,41 @@ def ANN_RUN 64
     "RTN"
   ]
   sim '[ ] ]
+
+; Backend for lib/input.cazz: the ROM keyboard wait
+; is the input routine, decoded and debounced by
+; the ROM (ENTER 13, LEFT 8, CL 24, SPACE 32,
+; SHIFT/SML lowercase). Nothing is reimplemented.
+'input-key :[key_wait]
+'input-echo? :[true]
+'input-eof? :[false]
+; Erase one echoed character: step the ROM cursor
+; pointer back one cell, blank it through CHAR_OUT,
+; step back again, and keep the backend cell count
+; in step. No-op at the line start.
+'input_erase :[ naked
+  asm [
+    "LDA $7875"
+    "BZ input_erase_done"
+    "SEC"
+    "SBC #$06"
+    "STA $7875"
+    "LDA RT_CURSOR+1"
+    "BZ input_erase_blank"
+    "ADM RT_CURSOR+1,#$FF"
+    "input_erase_blank:"
+    "PSH U"
+    "LDA #$20"
+    "SJP $ED4D"
+    "RIE"
+    "POP U"
+    "LDA $7875"
+    "SEC"
+    "SBC #$06"
+    "STA $7875"
+    "input_erase_done:"
+    "RTN"
+  ]
+  sim '[ ] ]
+
+'input-erase :[input_erase]

@@ -1,4 +1,5 @@
-; Standard input example: echo lines until an empty
+; Standard input example: read lines with the
+; essential input function until an empty
 ; line or the end of input. For FreeBSD change the
 ; first include to lib/freebsd.cazz; nothing else
 ; changes. Declared: no raw terminal mode, the
@@ -9,13 +10,14 @@
 include "lib/std.cazz"
 include "lib/linux.cazz"
 include "lib/os.cazz"
+include "lib/input.cazz"
 
 print "scrivi righe, riga vuota per finire"
 'done false
 while done ! [
   prin "> "
-  'line read-line
-  either [line = ""] or stdin-eof? [
+  'line input
+  either [line = ""] or input-eof? [
     done: true
   ] [
     prin "hai scritto: " print line

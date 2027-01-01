@@ -1,0 +1,13 @@
+; Essential BASIC input on the Sharp: input is a
+; simple function returning the typed line, the
+; prompt is a prin before it. Keys are decoded by
+; the ROM keyboard wait; LEFT deletes a character,
+; CL clears the line, ENTER ends it. In the
+; simulator there is no keyboard, so input reads
+; the empty line at once.
+include "lib/sharp.cazz"
+include "lib/input.cazz"
+
+prin "NOME? "
+'nome input
+prin "CIAO " print nome

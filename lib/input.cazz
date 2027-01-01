@@ -1,0 +1,117 @@
+; targets: [sharp c64 linux freebsd]
+; Essential BASIC input (Paolo, 2027-01-01, design by
+; Perekk): one simple function, used as a value.
+;
+;   prin "nome? "
+;   'nome input
+;   prin "ciao " print nome
+;
+; Include the target library first, then this file:
+;   Sharp:  include "lib/sharp.cazz"
+;   C64:    include "lib/c64.cazz"
+;   x86:    include "lib/linux.cazz"  (or freebsd)
+;           include "lib/os.cazz"
+;   then:   include "lib/input.cazz"
+; A retro program includes lib/os.cazz as usual, so
+; input reads its standard input there too; reading
+; the retro window keyboard is not invented here.
+;
+; input returns one line as a String, without the
+; newline. The prompt is the caller's prin before the
+; call, exactly as BASIC INPUT with no prompt text.
+; Declared semantics, identical on every target:
+;   ENTER (13, or LF 10) ends the line; an immediate
+;     ENTER returns the empty string "".
+;   Backspace (8; backends spell their delete key so)
+;     deletes the last character, and does nothing
+;     on an empty line. On the Sharp the LEFT key is
+;     code 8 from the ROM decoder and CL (24) clears
+;     the whole line being typed.
+;   At most 255 characters are kept; further
+;     printable keys are ignored until ENTER or
+;     backspace, never silently wrapped.
+;   Printable codes 32..126 are kept; other control
+;     and cursor codes are ignored.
+;   End of input exists only where the target has
+;     one: on x86 a closed stdin ends the line with
+;     what was typed and input-eof? is true after
+;     the call (so "" with input-eof? true is no
+;     more input, "" with it false is an empty
+;     line); on Sharp and C64 there is no EOF and
+;     input-eof? is always false.
+; Echo is the target's declared business: Sharp and
+; C64 echo each kept character and erase on
+; backspace; x86 leaves echo to the terminal in its
+; canonical mode (a pipe echoes nothing), so the
+; returned string is the same either way.
+;
+; The backend contract is three words from the
+; target library, nothing in the compiler:
+;   input-key    next key as a Byte, waiting;
+;                13 ENTER, 8 backspace, 24 clear,
+;                0 end of input, else the code.
+;                On the Sharp this is the ROM
+;                keyboard wait (WAIT_4_KB), never a
+;                reimplementation.
+;   input-echo?  true when input echoes itself.
+;   input-erase  erase one echoed character.
+;   input-eof?   true after a call that hit EOF.
+; A test can define input-key itself before
+; including this file and drive input with scripted
+; keys; that is the simulator injection point.
+include "lib/std.cazz"
+
+; Internal: a fresh String of n spaces, the packed
+; byte buffer the line is built in (same doubling
+; shape as os-buffer in lib/os.cazz).
+'input-buffer :['n Number
+  's ""
+  'chunk " "
+  'm n
+  while m > 0 [
+    if m % 2 = 1 [ s: s . chunk ]
+    m: m / 2
+    chunk: chunk . chunk
+  ]
+  s
+]
+
+'input :[
+  'buf input-buffer 255
+  'len 0
+  'done false
+  while done ! [
+    'k input-key
+    either [k = 13 !<] or [k = 0 !<] [
+      done: true
+    ] [
+      either k = 8 !< [
+        if len > 0 [
+          dec len
+          if input-echo? [input-erase]
+        ]
+      ] [
+        either k = 24 !< [
+          while len > 0 [
+            dec len
+            if input-echo? [input-erase]
+          ]
+        ] [
+          if [k >= 32 !<] and [k <= 126 !<] and [len < 255] [
+            poke [buf !addr + len] k
+            inc len
+            if input-echo? [emit k]
+          ]
+        ]
+      ]
+    ]
+  ]
+  if input-echo? [emit 10 !<]
+  'out input-buffer len
+  'i 0
+  while i < len [
+    poke [out !addr + i] peek [buf !addr + i]
+    inc i
+  ]
+  out
+]

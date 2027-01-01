@@ -866,3 +866,23 @@ derive Socket SNumber
     inc i
   ]
 ]
+
+; Backend for lib/input.cazz: one byte of standard
+; input, LF spelled as ENTER, end of input as 0
+; (input-eof? then tells it apart from an empty
+; line). A CR ends the line and the LF of a CRLF
+; pair is swallowed by the next call, so CRLF input
+; reads clean. Echo is the terminal's canonical
+; echo, so input itself echoes nothing.
+'os-input-skip-lf false
+'input-key :[
+  'k read-key
+  if os-input-skip-lf and [k = 10] [k: read-key]
+  os-input-skip-lf: k = 13
+  either stdin-eof? [0 !<] [
+    either k = 10 [13 !<] [either k = 127 [8 !<] [k !<]]
+  ]
+]
+'input-echo? :[false]
+'input-eof? :[stdin-eof?]
+'input-erase :[]

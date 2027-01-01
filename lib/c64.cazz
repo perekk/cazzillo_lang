@@ -523,3 +523,32 @@ def SID_NOISE 128
     ; SID control is write-only: gate off is a
     ; plain zero, never a read-modify-write.
     poke 0xd404 + voice * 7 0 !<]]
+
+; Backend for lib/input.cazz. The KERNAL line
+; editor (CHRIN $FFCF, GETIN $FFE4) was evaluated
+; and refused, declared: it needs the KERNAL IRQ
+; keyboard scan and cursor blink alive, its zero
+; page editor state ($C6 keyboard buffer count,
+; $D1 screen line pointer, $D3 cursor column and
+; friends) sits inside the zp pool intervals the
+; backend claims ($94-$D1), and our print is our
+; own screen writer, so the editor cursor and the
+; printed prompt would disagree. A program that
+; installs a raster/sprite IRQ or switches the
+; KERNAL IRQ off would break it silently. Not
+; transparent, so input here is our own library
+; scan, like which-key: wait for a key from
+; the matrix scan, then wait for its release so one
+; press is one character (no auto-repeat, declared;
+; shifted characters are not composed, as in
+; which-key). DELETE is PETSCII 20, which the
+; generic input loop accepts as backspace.
+'input-key :[
+  'k 0 !<
+  while k = 0 !< [k: which-key]
+  while [which-key] = k []
+  either k = 20 !< [8 !<] [k]
+]
+'input-echo? :[true]
+'input-eof? :[false]
+'input-erase :[emit 20 !<]
