@@ -7690,6 +7690,15 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         [body, functions, outlined, runtime] =
             sweepDeadRuntime(
                 [body, functions, outlined, runtime], entryLive);
+        // The sweep is the last transform that splices
+        // the runtime: removing an orphaned span can
+        // leave a jump to the very next label behind
+        // it (PRINT_STRI's tail JMP RT_PRINT_CORE once
+        // the PRINT_STR prologue between them is swept,
+        // 3 dead bytes in every threaded literal prin).
+        // One peephole over the spliced runtime drops
+        // those; the other parts did not move.
+        runtime = peepholeAsm(runtime);
     }
 
     // A resident second cursor saves U only because

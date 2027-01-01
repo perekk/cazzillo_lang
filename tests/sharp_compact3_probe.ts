@@ -97,13 +97,20 @@ async function compileSharp(source: string, compact: boolean) {
 
 // A routine ending in a tail JMP before its RTN
 // (PRINT_W2S into PRINT_CORE) inlines with the JMP
-// turned into a call, so the continuation runs.
+// turned into a call, so the continuation runs. The
+// literal prin " " rides the threaded PRINT_STRI
+// helper, whose own tail JMP RT_PRINT_CORE becomes
+// a fallthrough once the sweep removes the orphaned
+// PRINT_STR prologue between them: no JMP to
+// PRINT_CORE survives either way.
 {
     const src = `include "lib/std.cazz"\n'c 40\nprin -12345 !sn shr c prin " " prin 70000 !l shl c\n`;
     const c = await compileSharp(src, true);
     check("tail JMP inlines as a call",
         c.asm.includes("SJP RT_PRINT_CORE")
         && !c.asm.includes("JMP RT_PRINT_CORE"));
+    check("PRINT_STRI falls through into PRINT_CORE",
+        c.asm.includes("PSH X\nRT_PRINT_CORE:"));
 }
 
 // ROM wrappers: no XL/YL staging, beep count is
