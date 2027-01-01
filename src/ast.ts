@@ -1396,6 +1396,21 @@ export type ExpansionClonePlan = {
     // Token indices carrying a union functionSignature
     // the clone must remap to the copied signature.
     unionSignatureTokenIndices: number[],
+    // Cold token fields actually defined on each template
+    // token, as a bit mask over COLD_TOKEN_FIELDS: the
+    // clone copies only those instead of probing all
+    // thirty-one cold fields on every shell (1.75M
+    // shells on the x11 compile, cold state defined on
+    // a small minority). Presence is part of the
+    // template shape the plan already snapshots (child
+    // lists, contexts, spec entries); values are still
+    // read live from the template token at clone time.
+    // A field-name list with dynamic assignment was
+    // measured worse: cloned[field] proliferates token
+    // shapes and poisons the inline caches, so the
+    // clone assigns explicitly per set bit.
+    // Bit i set when COLD_TOKEN_FIELDS[i] is defined.
+    coldMasks: Uint32Array,
 };
 
 // Which child lists an expansion run can mutate is fixed by
@@ -1442,7 +1457,11 @@ export type ExpansionDceNode = {
     // when unused, never spliced.
     parameter: boolean,
     inNaked: boolean,
-    ancestors: ExpansionDceNode[],
+    // Nearest enclosing definition node, if any: the
+    // prepare pass walks this chain for dead nodes only,
+    // instead of discover copying an ancestors array for
+    // every definition node of every template.
+    parentNode: ExpansionDceNode | undefined,
     children: ExpansionDceNode[],
     // Spec ids this definition references (deduplicated).
     edges: number[],
@@ -3146,30 +3165,38 @@ export function sizeOfRecord(context: Context, target: Target): number {
 
 export function getWordDefinition(context: Context | undefined, variableName: string): VarDefinitionSpec | undefined {
     if (context === undefined) return undefined;
-    // A record context holds field names, not variables:
-    // struct declaration reads its elements straight from
-    // the table, and a construction's field values are
-    // ordinary code in the enclosing scope. Resolving a
-    // name to a field definition made 'w w read a phantom
-    // slot (the record frame has size zero, see
-    // sizeOfContext) instead of the outer w, with later
-    // fields shifted by one; the hygiene pass already
-    // treats field names as non-binders. Skip the record
-    // table so every reference resolves where it was
-    // written, outside the record.
-    const tryDef = context.element?.type === "record"
-        ? undefined
-        : context.varsDefinition[variableName];
-    if (tryDef !== undefined) {
-        //const isGlobalContext = context.parent === undefined;
-        // function cannot refer to a local words in parent context
-        return tryDef;
+    // Iterative chain walk (macro residual colli): this is
+    // called millions of times per large compile (6.9M
+    // calls on the x11 program), most resolving several
+    // contexts up, so the recursive form paid a function
+    // call per level for the same dictionary probes.
+    // A resolution cache keyed by (context, name) with a
+    // global epoch bumped on every definition-table
+    // write was measured worse on the x11 compile:
+    // registrations interleave with lookups during
+    // grouping, so entries rarely survive to a second
+    // hit and the Map upkeep is pure cost.
+    while (true) {
+        // A record context holds field names, not
+        // variables: struct declaration reads its
+        // elements straight from the table, and a
+        // construction's field values are ordinary code
+        // in the enclosing scope. Resolving a name to a
+        // field definition made 'w w read a phantom slot
+        // (the record frame has size zero, see
+        // sizeOfContext) instead of the outer w, with
+        // later fields shifted by one; the hygiene pass
+        // already treats field names as non-binders.
+        // Skip the record table so every reference
+        // resolves where it was written, outside the
+        // record.
+        const tryDef = context.element?.type === "record"
+            ? undefined
+            : context.varsDefinition[variableName];
+        if (tryDef !== undefined) return tryDef;
+        if (context.parent === undefined) return undefined;
+        context = context.parent;
     }
-    if (context.parent !== undefined) {
-        //const isThisARefBlock = context.element?.type === "ref_block";
-        return getWordDefinition(context.parent, variableName);
-    }
-    return undefined;
 }
 
 export function isDefinitionAlias(context: Context, name: string): boolean {

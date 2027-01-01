@@ -3523,6 +3523,7 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
 // array_block) always get a fresh array at clone time:
 // definitions are spliced into them.
 const EMPTY_CHILDS: Token[] = [];
+const EMPTY_INDICES: number[] = [];
 
 function isContainerToken(token: Token): boolean {
     return token.type === "prog" || token.type === "block"
@@ -3562,7 +3563,23 @@ function isContainerToken(token: Token): boolean {
 // ancestor and descendant templates stays blocked by the
 // mutable context/childs/link fields -- that is the
 // linked-occurrence step, not this one.
-function cloneTokenShell(token: Token): Token {
+// The cold fields cloneTokenShell copies only when
+// defined. One list, so the clone plan can precompute
+// a presence mask per template token and the template
+// clone loop probes none of them.
+const COLD_TOKEN_FIELDS = [
+    "internalValueType", "originalOutType", "parameterReversed",
+    "functionSignature", "foreachInfo", "foreachFieldInfo",
+    "zpRangeHi", "zpRangeLo", "expansionLevelBlock", "nakedBody",
+    "structName", "asmIns", "asmOut", "simBody", "preGrouped",
+    "deadInit", "deadStore", "tailCall", "syntaxElements",
+    "syntaxSingle", "syntaxMarker", "bareWordType", "syntaxBinder",
+    "syntaxBinderReference", "syntaxDeferredCapture", "syntaxSplice",
+    "flatSplice", "deferredMacro", "syntaxExpansion", "groupDeferred",
+    "captureFold",
+] as const;
+
+function cloneTokenShellCore(token: Token): Token {
     const cloned: Token = {
         type: token.type,
         txt: token.txt,
@@ -3580,6 +3597,11 @@ function cloneTokenShell(token: Token): Token {
         childs: EMPTY_CHILDS,
         metadata: token.metadata,
     };
+    return cloned;
+}
+
+function cloneTokenShell(token: Token): Token {
+    const cloned = cloneTokenShellCore(token);
     if (token.internalValueType !== undefined) cloned.internalValueType = token.internalValueType;
     if (token.originalOutType !== undefined) cloned.originalOutType = token.originalOutType;
     if (token.parameterReversed !== undefined) cloned.parameterReversed = token.parameterReversed;
@@ -3612,6 +3634,43 @@ function cloneTokenShell(token: Token): Token {
     if (token.groupDeferred !== undefined) cloned.groupDeferred = token.groupDeferred;
     if (token.captureFold !== undefined) cloned.captureFold = token.captureFold;
     return cloned;
+}
+
+// Copy the cold fields a clone plan mask says are
+// defined, assigning explicitly per field (see
+// coldMasks in ast.ts for why not dynamic assignment).
+function copyColdFields(source: Token, cloned: Token, mask: number) {
+    if (mask & 1) cloned.internalValueType = source.internalValueType;
+    if (mask & 2) cloned.originalOutType = source.originalOutType;
+    if (mask & 4) cloned.parameterReversed = source.parameterReversed;
+    if (mask & 8) cloned.functionSignature = source.functionSignature;
+    if (mask & 16) cloned.foreachInfo = source.foreachInfo;
+    if (mask & 32) cloned.foreachFieldInfo = source.foreachFieldInfo;
+    if (mask & 64) cloned.zpRangeHi = source.zpRangeHi;
+    if (mask & 128) cloned.zpRangeLo = source.zpRangeLo;
+    if (mask & 256) cloned.expansionLevelBlock = source.expansionLevelBlock;
+    if (mask & 512) cloned.nakedBody = source.nakedBody;
+    if (mask & 1024) cloned.structName = source.structName;
+    if (mask & 2048) cloned.asmIns = source.asmIns;
+    if (mask & 4096) cloned.asmOut = source.asmOut;
+    if (mask & 8192) cloned.simBody = source.simBody;
+    if (mask & 16384) cloned.preGrouped = source.preGrouped;
+    if (mask & 32768) cloned.deadInit = source.deadInit;
+    if (mask & 65536) cloned.deadStore = source.deadStore;
+    if (mask & 131072) cloned.tailCall = source.tailCall;
+    if (mask & 262144) cloned.syntaxElements = source.syntaxElements;
+    if (mask & 524288) cloned.syntaxSingle = source.syntaxSingle;
+    if (mask & 1048576) cloned.syntaxMarker = source.syntaxMarker;
+    if (mask & 2097152) cloned.bareWordType = source.bareWordType;
+    if (mask & 4194304) cloned.syntaxBinder = source.syntaxBinder;
+    if (mask & 8388608) cloned.syntaxBinderReference = source.syntaxBinderReference;
+    if (mask & 16777216) cloned.syntaxDeferredCapture = source.syntaxDeferredCapture;
+    if (mask & 33554432) cloned.syntaxSplice = source.syntaxSplice;
+    if (mask & 67108864) cloned.flatSplice = source.flatSplice;
+    if (mask & 134217728) cloned.deferredMacro = source.deferredMacro;
+    if (mask & 268435456) cloned.syntaxExpansion = source.syntaxExpansion;
+    if (mask & 536870912) cloned.groupDeferred = source.groupDeferred;
+    if (mask & 1073741824) cloned.captureFold = source.captureFold;
 }
 
 // Deep clone of a token tree for macro expansion input: loc,
@@ -3948,9 +4007,15 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
         const index = tokens.length;
         tokens.push(token);
         tokenIndex.set(token, index);
-        childIndices.push([]);
+        childIndices.push(EMPTY_INDICES);
         tokenContextIndex.push(indexContext(token.context));
-        childIndices[index] = token.childs.map(walk);
+        if (token.childs.length > 0) {
+            const indices = new Array<number>(token.childs.length);
+            for (let i = 0; i < token.childs.length; i++) {
+                indices[i] = walk(token.childs[i]);
+            }
+            childIndices[index] = indices;
+        }
         return index;
     };
     walk(template);
@@ -3961,6 +4026,7 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
     const childListIndices: number[] = [];
     const levelBlockIndices: number[] = [];
     const unionSignatureTokenIndices: number[] = [];
+    const coldMasks = new Uint32Array(tokens.length);
     for (let i = 0; i < tokens.length; i++) {
         if (childIndices[i].length > 0 || isContainerToken(tokens[i])) {
             childListIndices.push(i);
@@ -3972,6 +4038,13 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
                 || signature.instantiatedFrom !== undefined)) {
             unionSignatureTokenIndices.push(i);
         }
+        let mask = 0;
+        for (let f = 0; f < COLD_TOKEN_FIELDS.length; f++) {
+            if (tokens[i][COLD_TOKEN_FIELDS[f]] !== undefined) {
+                mask |= 1 << f;
+            }
+        }
+        coldMasks[i] = mask;
     }
     const functionSpecEntries: ExpansionClonePlan["functionSpecEntries"] = [];
     contexts.forEach((context, contextIndex) => {
@@ -4000,6 +4073,7 @@ function buildExpansionClonePlan(template: Token): ExpansionClonePlan {
         levelBlockIndices,
         functionSpecEntries,
         unionSignatureTokenIndices,
+        coldMasks,
     };
 }
 
@@ -4007,12 +4081,21 @@ function cloneExpansionProgram(
     node: ExpansionScopeNode, loc: Location,
 ): { prog: Token, tokens: Token[], contexts: Context[] } {
     const plan = node.clonePlan!;
-    const contexts: Context[] = plan.contexts.map(context => ({
-        parent: undefined,
-        element: undefined,
-        varsDefinition: shareVarsDefinition(context.varsDefinition),
-        level: context.level,
-    }));
+    // Manual loops over the plan arrays: this runs once
+    // per template clone (393 on the x11 compile) over
+    // library-sized token/context lists, where map
+    // callbacks and per-token cold-field probes were a
+    // measured slice of the clone colli.
+    const contexts: Context[] = new Array(plan.contexts.length);
+    for (let i = 0; i < contexts.length; i++) {
+        const context = plan.contexts[i];
+        contexts[i] = {
+            parent: undefined,
+            element: undefined,
+            varsDefinition: shareVarsDefinition(context.varsDefinition),
+            level: context.level,
+        };
+    }
     for (let i = 0; i < contexts.length; i++) {
         const parentIndex = plan.contextParentIndex[i];
         if (parentIndex >= 0) contexts[i].parent = contexts[parentIndex];
@@ -4021,16 +4104,21 @@ function cloneExpansionProgram(
     }
     const tokens: Token[] = new Array(plan.tokens.length);
     for (let i = 0; i < tokens.length; i++) {
-        const cloned = cloneTokenShell(plan.tokens[i]);
+        const source = plan.tokens[i];
+        const cloned = cloneTokenShellCore(source);
+        const mask = plan.coldMasks[i];
+        if (mask !== 0) copyColdFields(source, cloned, mask);
         const contextIndex = plan.tokenContextIndex[i];
         cloned.context = contextIndex >= 0 ? contexts[contextIndex] : undefined;
         tokens[i] = cloned;
     }
     for (const i of plan.childListIndices) {
         const childIndices = plan.childIndices[i];
-        tokens[i].childs = childIndices.length > 0
-            ? childIndices.map(j => tokens[j])
-            : [];
+        const childs: Token[] = new Array(childIndices.length);
+        for (let j = 0; j < childIndices.length; j++) {
+            childs[j] = tokens[childIndices[j]];
+        }
+        tokens[i].childs = childs;
     }
     for (const i of plan.levelBlockIndices) {
         tokens[i].loc = loc;
@@ -13221,6 +13309,15 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             hooks.context?.(context);
         }
 
+        // Per-token facts hoisted out of the child loop:
+        // this walk runs over every template token for
+        // each DCE plan (384 plans on the x11 compile),
+        // and capture/foreach classification depends only
+        // on the parent token and the child index.
+        const captureIns = token.type === "word"
+            ? token.functionSignature?.ins : undefined;
+        const foreachBinderIndices = token.type === "foreach"
+            ? 2 : token.type === "foreach_field" ? 3 : -1;
         for (let i = 0; i < token.childs.length; i++) {
             const child = token.childs[i];
             // A bare word captured by a macro Word parameter
@@ -13233,9 +13330,7 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             // where its locals have no slots). The name and
             // type stay in scope through the definition
             // registry; only the initializer execution goes.
-            const captureSignature = token.type === "word"
-                ? token.functionSignature : undefined;
-            const captureType = captureSignature?.ins[i];
+            const captureType = captureIns?.[i];
             const isWordCapture = captureType instanceof Array
                 && (captureType[0] === "word"
                     || (captureType[0] === "syntax"
@@ -13245,10 +13340,8 @@ function countReferences(token: Token, hooks: ReferenceHooks) {
             // not a reference to an outer variable of the
             // same name: counting it kept that outer
             // definition (and its initializer) alive.
-            const isForeachBinder = (token.type === "foreach"
-                    && (i === 1 || i === 2))
-                || (token.type === "foreach_field"
-                    && (i === 1 || i === 2 || i === 3));
+            const isForeachBinder = foreachBinderIndices >= 0
+                && i >= 1 && i <= foreachBinderIndices;
             if (!isWordCapture && !isForeachBinder && (child.type === "word"
                 || child.type === "set_word"
                 || (child.type === "literal" && child.out?.[0] === "word" && token.type !== "struct")
@@ -13595,7 +13688,7 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     // removeUnusedWord would consider splicing them.
     const discover = (
         token: Token,
-        ancestors: ExpansionDceNode[],
+        parentNode: ExpansionDceNode | undefined,
         inNaked: boolean,
         inCastSyntax: boolean,
     ) => {
@@ -13630,36 +13723,42 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
                     exempt,
                     parameter,
                     inNaked,
-                    ancestors,
+                    parentNode,
                     children: [],
                     edges: [],
                 };
                 nodes.push(node);
                 nodeByToken.set(child, node);
-                ancestors.at(-1)?.children.push(node);
-                discover(child, [...ancestors, node],
+                parentNode?.children.push(node);
+                discover(child, node,
                     inNaked || naked, inCastSyntax);
             } else {
-                discover(child, ancestors, inNaked,
+                discover(child, parentNode, inNaked,
                     inCastSyntax || child.type === "cast_syntax");
             }
             if (invalid) return;
         }
     };
-    discover(astProgram, [], false, false);
+    discover(astProgram, undefined, false, false);
     if (invalid) return null;
 
     // Attribute every counted reference to the nearest
     // enclosing definition, or to the template root.
-    const edgeSets = nodes.map(() => new Set<number>());
-    const rootEdges = new Set<number>();
+    // Edge lists as plain arrays with includes-dedupe:
+    // a Set per definition node was 236k Set allocations
+    // across the 384 DCE plans of the x11 compile, for
+    // edge lists that are a handful of spec ids long.
+    const edgeLists: number[][] = nodes.map(() => []);
+    const rootEdges: number[] = [];
     const simFunctionRefs: ExpansionDcePlan["simFunctionRefs"] = [];
     const ownerStack: Array<ExpansionDceNode | undefined> = [undefined];
     countReferences(astProgram, {
         reference: (def) => {
             const owner = ownerStack.at(-1);
-            if (owner === undefined) rootEdges.add(specId(def));
-            else edgeSets[owner.index].add(specId(def));
+            const id = specId(def);
+            const edges = owner === undefined
+                ? rootEdges : edgeLists[owner.index];
+            if (!edges.includes(id)) edges.push(id);
         },
         simReference: (def) => {
             specId(def);
@@ -13679,7 +13778,7 @@ function buildExpansionDcePlan(astProgram: Token): ExpansionDcePlan | null {
     const baseCounts = new Int32Array(specs.length);
     for (const id of rootEdges) baseCounts[id]++;
     nodes.forEach((node, i) => {
-        node.edges = [...edgeSets[i]];
+        node.edges = edgeLists[i];
         for (const id of node.edges) baseCounts[id]++;
     });
     const nodesBySpec: ExpansionDceNode[][] = specs.map(() => []);
@@ -13786,7 +13885,13 @@ function prepareExpansionProgram(
     const deadByParent = new Map<Token, Set<Token>>();
     for (const node of plan.nodes) {
         if (active[node.index]) continue;
-        if (node.ancestors.some(ancestor => !active[ancestor.index])) continue;
+        // Dead inside a dead definition: the ancestor's
+        // splice already removes this subtree.
+        let ancestorDead = false;
+        for (let a = node.parentNode; a !== undefined; a = a.parentNode) {
+            if (!active[a.index]) { ancestorDead = true; break; }
+        }
+        if (ancestorDead) continue;
         let dead = deadByParent.get(node.parent);
         if (dead === undefined) {
             dead = new Set();
