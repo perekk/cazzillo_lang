@@ -125,6 +125,11 @@ const cases: [string, string, string][] = [
     ["angle beep", S + `angle_degree beep prin "OK"`, "OK"],
     ["annunciator", S +
         `annunciator 1 !< true annunciator2 2 !< false prin "OK"`, "OK"],
+    ["array number", S +
+        `'a array 10 Number change a 0 42 prin a at 0`, "42"],
+    ["array byte", S +
+        `'a array 10 Byte change a 0 42 !< prin a at 0`, "42"],
+    ["string length", S + `'s "HELLO" prin s #`, "5"],
     ["beep tone wait", S +
         `beep_tone 10 !< 100 wait_ticks 1 prin "OK"`, "OK"],
 ];
@@ -158,6 +163,12 @@ for (const [name, source, expected] of cases) {
     check("beep hw-only entry, no LDS", !/^LDS /m.test(beep.asm),
         `(${beep.binary!.length} bytes)`);
     check("prin keeps relocated stack", /^LDS /m.test(built.asm));
+    const own = await compileSharp(S +
+        `include "lib/sharp-font3x5.cazz"\nprin-3x5 "HELLO"`, true);
+    check("3x5 scratch one byte",
+        /RT_COL: DS 1/.test(own.asm) && /RT_ROW: DS 1/.test(own.asm)
+        && /RT_XPIX: DS 1/.test(own.asm),
+        `(${own.binary!.length} bytes)`);
     const v = await compileSharp(S + `'x 42 prin x`, true);
     check("no dead POPTO in prin var compact",
         !/^RT_POPTO:/m.test(v.asm), `(${v.binary!.length} bytes)`);

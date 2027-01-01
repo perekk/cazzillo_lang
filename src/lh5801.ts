@@ -593,6 +593,9 @@ function literalShiftCount(token: Token): bigint | null {
 // generic routine loses its last caller it leaves
 // the image through DCE.
 let usedConstOps = new Set<string>();
+// Element sizes an ARRAY_NEW site actually used, one
+// specialised routine each (see runtimeAsm).
+let usedArrayNewSizes = new Set<number>();
 
 function nafDigits(value: bigint): number[] {
     const digits: number[] = [];
@@ -3887,10 +3890,10 @@ function compileNode(token: Token): Assembly {
             const type = (token.out as [string, ValueType])[1];
             checkType(token, type);
             const size = elemSize(type);
+            usedArrayNewSizes.add(size);
             return [
                 ...compileNode(token.childs[0]),
-                ...pushImm(size),
-                ...runtimeCall("ARRAY_NEW"),
+                ...runtimeCall(`ARRAY_NEW${size}`),
             ];
         }
         case "array_block": {
@@ -4919,12 +4922,35 @@ function runtimeAsm(): Assembly {
         "SJP RT_HEAP_GUARD",
         ...allocZero, ...pushRes,
     ]);
-    def("ARRAY_NEW", ["MUL16", "ALLOC"], [
-        // stack: len, elemsize -> alloc len*size, push addr,len
-        ...popTo("RT_TMP2"), ...popTo("RT_LEN"),
-        ...pushFrom("RT_LEN"), ...pushFrom("RT_TMP2"),
-        "SJP RT_MUL16", "SJP RT_ALLOC", ...pushFrom("RT_LEN"),
-    ]);
+    // ARRAY_NEW per element size: the size is a
+    // compile-time constant at every site, so a
+    // power-of-two size shifts the length instead of
+    // dragging MUL16 in (a 10-Number array paid the
+    // whole multiply inline in compact). Zero-fill
+    // is ALLOC's, unchanged. stack: len -> addr,len
+    for (const size of [...usedArrayNewSizes].sort((a, b) => a - b)) {
+        const pow2 = size > 0 && (size & (size - 1)) === 0;
+        const lines: Assembly = [...popTo("RT_LEN")];
+        if (size === 1) {
+            lines.push(...pushFrom("RT_LEN"));
+        } else if (pow2) {
+            const k = Math.log2(size);
+            lines.push("LDA RT_LEN+1", "SHL", "STA RT_COUNT+1",
+                "LDA RT_LEN", "ROL", "STA RT_COUNT");
+            for (let i = 1; i < k; i++) {
+                lines.push("LDA RT_COUNT+1", "SHL",
+                    "STA RT_COUNT+1",
+                    "LDA RT_COUNT", "ROL", "STA RT_COUNT");
+            }
+            lines.push(...pushFrom("RT_COUNT"));
+        } else {
+            lines.push(...pushFrom("RT_LEN"), ...pushImm(size),
+                "SJP RT_MUL16");
+        }
+        lines.push("SJP RT_ALLOC", ...pushFrom("RT_LEN"));
+        def(`ARRAY_NEW${size}`,
+            pow2 ? ["ALLOC"] : ["MUL16", "ALLOC"], lines);
+    }
     def("ARRAY_BLOCK", ["ALLOC_BUMP", "MUL16"], [
         // stack: elems..., count, elemsize. Elements are
         // contiguous words on the data stack, last on top,
@@ -6365,12 +6391,12 @@ function lcdRuntime(
             "LDA (X)", "STA RT_GLYPH+2",
         ]),
         // draw columns 0..2 at pixel x = cursor*6+1+col
-        "LDA #$00", "STA RT_COL+1",
+        "LDA #$00", "STA RT_COL",
         "RT_EMIT_col:",
         "REC", "LDA RT_CURSOR", "ADC RT_CURSOR", "ADC RT_CURSOR",
         "ADC RT_CURSOR", "ADC RT_CURSOR", "ADC RT_CURSOR",
-        "ADC #$01", "ADC RT_COL+1", "STA RT_XPIX+1",
-        "LDA #$00", "STA RT_ROW+1",
+        "ADC #$01", "ADC RT_COL", "STA RT_XPIX",
+        "LDA #$00", "STA RT_ROW",
         "RT_EMIT_row:",
         // Glyph byte for this column (compact: the low
         // 5 bits of the packed word), bit for this row.
@@ -6378,21 +6404,21 @@ function lcdRuntime(
             "LDA RT_GLYPH", "STA RT_TMP2+1",
         ] : [
             `LD XH,#RT_GLYPH>>8`, `LD XL,#RT_GLYPH&255`,
-            "LDA RT_COL+1", "ADR X", "LDA (X)", "STA RT_TMP2+1",
+            "LDA RT_COL", "ADR X", "LDA (X)", "STA RT_TMP2+1",
         ]),
         `LD XH,#RT_ROWMASK>>8`, `LD XL,#RT_ROWMASK&255`,
-        "LDA RT_ROW+1", "ADR X", "LDA (X)",
+        "LDA RT_ROW", "ADR X", "LDA (X)",
         "AND RT_TMP2+1", "BZ RT_EMIT_next",
         // LCD address: local = xpix mod 39, page toggles
         "LDA #$00", "STA RT_TMP",
-        "LDA RT_XPIX+1", "STA RT_TMP+1",
+        "LDA RT_XPIX", "STA RT_TMP+1",
         "RT_EMIT_seg:", "LDA RT_TMP+1", "CPA #$27", "BNC RT_EMIT_addr",
         "SEC", "SBC #$27", "STA RT_TMP+1",
         "LDA RT_TMP", "EOR #$01", "STA RT_TMP",
         "JMP RT_EMIT_seg",
         "RT_EMIT_addr:",
         "REC", "LDA RT_TMP+1", "ADC RT_TMP+1", "STA YL",
-        "LDA RT_ROW+1", "CPA #$03", "BNC RT_EMIT_even",
+        "LDA RT_ROW", "CPA #$03", "BNC RT_EMIT_even",
         "INC YL",
         "RT_EMIT_even:",
         "LD YH,#$70",
@@ -6400,24 +6426,24 @@ function lcdRuntime(
         "INC YH",
         "RT_EMIT_page0:",
         `LD XH,#RT_BITMASK>>8`, `LD XL,#RT_BITMASK&255`,
-        "LDA RT_ROW+1", "STA RT_TMP+1",
-        "LDA RT_XPIX+1", "CPA #$4E", "BNC RT_EMIT_bit",
+        "LDA RT_ROW", "STA RT_TMP+1",
+        "LDA RT_XPIX", "CPA #$4E", "BNC RT_EMIT_bit",
         "REC", "LDA RT_TMP+1", "ADC #$05", "STA RT_TMP+1",
         "RT_EMIT_bit:", "LDA RT_TMP+1", "ADR X",
         "LDA (X)", "ORA (Y)", "STA (Y)",
         "RT_EMIT_next:",
-        "LDA RT_ROW+1", "INA", "STA RT_ROW+1",
+        "LDA RT_ROW", "INA", "STA RT_ROW",
         "CPA #$05", "BNC RT_EMIT_row",
         ...(compact ? [
             // packed glyph >>= 5 for the next column
-            "LDA #$05", "STA RT_ROW+1",
+            "LDA #$05", "STA RT_ROW",
             "RT_EMIT_shift:", "REC",
             "LDA RT_GLYPH+1", "ROR", "STA RT_GLYPH+1",
             "LDA RT_GLYPH", "ROR", "STA RT_GLYPH",
-            "LDA RT_ROW+1", "DEA", "STA RT_ROW+1",
+            "LDA RT_ROW", "DEA", "STA RT_ROW",
             "BNZ RT_EMIT_shift",
         ] : []),
-        "LDA RT_COL+1", "INA", "STA RT_COL+1",
+        "LDA RT_COL", "INA", "STA RT_COL",
         "CPA #$03", "BNC RT_EMIT_col",
         "LDA RT_CURSOR", "INA", "STA RT_CURSOR",
         // Keep the ROM pixel cursor in step so base
@@ -7530,6 +7556,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     reachable = new Set();
     usedRuntime = new Set();
     usedConstOps = new Set();
+    usedArrayNewSizes = new Set();
     functionStack = [];
     origin = options.origin;
     heapLimit = options.origin + options.ramBytes;
@@ -7873,9 +7900,9 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         ...RT_SCRATCH.map((name): [string, number] => [name, 2]),
         ["RT_POPDEST", 2], ["RT_LOADTMP", 2],
         ["RT_DIVIDEND", 2], ["RT_DIGCOUNT", 2],
-        ["RT_CH", 2], ["RT_COL", 2], ["RT_ROW", 2],
+        ["RT_CH", 2], ["RT_COL", 1], ["RT_ROW", 1],
         ["RT_PNCNT", 1], ["RT_CURSOR", 1],
-        ["RT_GLYPH", 3], ["RT_XPIX", 2], ["RT_DIGITS", 6],
+        ["RT_GLYPH", 3], ["RT_XPIX", 1], ["RT_DIGITS", 6],
         ["RT_WL", 8], ["RT_WR", 8], ["RT_WRES", 8],
         ["RT_WREM", 8], ["RT_WCAST", 8], ["RT_WCNT", 2],
         ["RT_WSIGN", 2], ["RT_WDIGITS", 20], ["RT_WTMP", 2],
