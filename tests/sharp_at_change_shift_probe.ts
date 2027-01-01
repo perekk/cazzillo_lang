@@ -4,7 +4,10 @@
 // call the 16-iteration generic MUL16. Regression:
 // Non-compact Byte arrays once ran sieve 2.7x slower
 // than compact for this alone; Byte elements are now
-// packed in both modes, word/pair/wide still shift.
+// packed in both modes, word/pair/wide still shift. Each
+// helper is reached from two sites: compact inlines a
+// single-site routine, label and all, which would hide
+// the body this probe inspects.
 import { compileCazzillo } from "../cazz.ts";
 
 const root = new URL("..", import.meta.url).pathname;
@@ -25,17 +28,23 @@ const cases: [string, string, string[]][] = [
     ["word", `include "lib/sharp.cazz"
 'a array 300 Number
 change a 257 1234
-prin [a at 257]`,
+change a 258 1235
+prin [a at 257]
+prin [a at 258]`,
         ["RT_AT_WORD:", "RT_CHANGE_WORD:"]],
     ["byte-packed", `include "lib/sharp.cazz"
 'a array 300 Byte
 change a 257 7 !<
-prin [a at 257]`,
+change a 258 8 !<
+prin [a at 257]
+prin [a at 258]`,
         ["RT_AT_WORD:", "RT_CHANGE_WORD:"]],
     ["wide8", `include "lib/sharp.cazz"
 'a array 4 2Long
 change a 3 123456789 !2l
-prin [a at 3]`,
+change a 2 123456788 !2l
+prin [a at 3]
+prin [a at 2]`,
         ["RT_AT_WIDE8:", "RT_CHANGE_WIDE8:"]],
 ];
 
