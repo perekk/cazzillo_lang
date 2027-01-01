@@ -2,10 +2,12 @@
 ; Sharp PC-1500 library: the 26-character LCD line, its
 ; annunciators, and direct keyboard-matrix polling.
 ;
-; print/prin/emit already write the LCD line directly
-; (runtime EMIT, no ROM call): one line of 26 characters,
-; lowercase folds to uppercase, a newline clears the line
+; print/prin/emit write the LCD line through the ROM
+; CHAR_OUT 5x7 font in both modes: one line of 26
+; characters, true lowercase, a newline clears the line
 ; and homes the cursor because there is only one line.
+; The small 3x5 font is the explicit opt-in accessory
+; lib/sharp-font3x5.cazz, DCE'd when unused.
 ; The words here are the generic machine surface around
 ; that: clear, switch annunciators, scan the keyboard.
 ;

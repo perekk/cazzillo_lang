@@ -36,10 +36,14 @@
 //     array elements are packed bytes in both modes.
 //   - Runtime routines are emitted only when used
 //     (arithmetic, print, LCD, allocation), each a
-//     labelled block after the user code. Print writes
-//     the 26-character LCD line directly through the
-//     LCD driver RAM with an embedded 3x5 font; a
-//     newline clears the line (there is only one).
+//     labelled block after the user code. Print is the
+//     ROM CHAR_OUT 5x7 font in both modes (measured
+//     smaller and several times faster than drawing
+//     our own glyphs, with true lowercase as the
+//     simulator prints); a newline clears the line
+//     (there is only one). The old 3x5 font survives
+//     only as the explicit opt-in library
+//     lib/sharp-font3x5.cazz, DCE'd to zero unused.
 //   - Interrupts are disabled for the program's run
 //     (RIE at entry, SIE before RTN): the ROM timer
 //     handler would clobber U/X/Y under the data stack.
@@ -3567,7 +3571,7 @@ function pushFrom(label: string): Assembly {
     return loadSlotAt(label);
 }
 
-export const SHARP_FONT_3X5: Record<string, string[]> = {
+const SHARP_FONT_3X5: Record<string, string[]> = {
     " ": ["...", "...", "...", "...", "..."],
     "A": [".#.", "#.#", "###", "#.#", "#.#"],
     "B": ["##.", "#.#", "##.", "#.#", "##."],
@@ -4422,7 +4426,7 @@ function runtimeAsm(): Assembly {
 
     // LCD clear + emit + print routines are appended by
     // lcdRuntimeAsm below (font/table data included).
-    lcdRuntime(R, def);
+    lcdRuntime(R, def, seeds);
 
     // Dependency closure over the declared deps (the
     // fallthrough pairs, which no call names) plus
@@ -4463,9 +4467,9 @@ function runtimeAsm(): Assembly {
     for (const name of Object.keys(R)) {
         if (usedRuntime.has(name)) lines.push(...R[name].lines);
     }
-    if (usedRuntime.has("EMIT") && !compact) {
-        // Compact EMIT draws with the ROM font: no font
-        // table, no bit masks in the image at all.
+    if (usedRuntime.has("EMIT_OWN")) {
+        // Only the opt-in 3x5 library word pays the font
+        // table and bit masks; base print is ROM.
         lines.push(...dbLines("RT_FONT", fontBytes()));
         lines.push("RT_BITMASK:", "DB 2,4,8,1,2,32,64,128,16,32");
         lines.push("RT_ROWMASK:", "DB 1,2,4,8,16");
@@ -5090,8 +5094,9 @@ function wideRuntime(
             };
             def(`WCONVERT${n}${sign}`, [],
                 convert(`RT_WCONVERT${n}${sign}`));
-            if (compact && n === 2 && sign === "S") {
-                // Signed 16-bit print/!str through the ROM:
+            if (n === 2 && sign === "S") {
+                // Signed 16-bit print/!str through the ROM
+                // in both modes (base print is ROM):
                 // our sign, TWOSCOMP ($DAA8) magnitude,
                 // CONV_UREG $40 unsigned ASCII into the
                 // $7B60 buffer. Exact for -32768 (magnitude
@@ -5211,8 +5216,9 @@ function pushImmWide(value: number): Assembly {
 function lcdRuntime(
     R: Record<string, { deps: string[], lines: Assembly }>,
     def: (name: string, deps: string[], lines: Assembly) => void,
+    seeds: Set<string>,
 ): void {
-    def("LCD_CLEAR", [], compact ? [
+    def("LCD_CLEAR", [], [
         // ROM LCD_CLR (VEJ $FFF2, one byte): clears both
         // pages, annunciators preserved, X/Y preserved,
         // U destroyed so preserve the data stack.
@@ -5221,19 +5227,15 @@ function lcdRuntime(
         // our character count, so printing after a
         // wrap/newline clear starts at cell zero.
         "LDA #$00", "STA RT_CURSOR+1", "STA $7875",
-    ] : [
-        "LD YH,#$70", "LD YL,#$00", "LD XH,#$00", "LD XL,#$4E",
-        "RT_LCD_CLEAR_a:", "LDA #$00", "STA (Y)+",
-        "DEC X", "LDA XH", "BNZ RT_LCD_CLEAR_a", "LDA XL", "BNZ RT_LCD_CLEAR_a",
-        "LD YH,#$71", "LD YL,#$00", "LD XH,#$00", "LD XL,#$4E",
-        "RT_LCD_CLEAR_b:", "LDA #$00", "STA (Y)+",
-        "DEC X", "LDA XH", "BNZ RT_LCD_CLEAR_b", "LDA XL", "BNZ RT_LCD_CLEAR_b",
-        // Home the character count too, so printing
-        // after a wrap/newline clear starts at cell 0.
-        "STA RT_CURSOR+1",
     ]);
-    if (compact) {
-        // ROM CHAR_OUT ($ED4D) with the ROM 5x7 font:
+    {
+        // ROM CHAR_OUT ($ED4D) with the ROM 5x7 font,
+        // both modes: base print. Measured against the
+        // old own-3x5 speed print it is smaller and
+        // 3-7x faster (hello prin 1: 177 B / 7.5k cycles
+        // against 1289 B / 28.3k; string x100: 4.72M
+        // against 20.59M), and lowercase is true, as
+        // the simulator prints, instead of folded.
         // true lowercase, full 26 cells. Our cursor
         // count keeps the language semantics (newline
         // clears, wrap clears); CURSOR_PTR ($7875) is
@@ -5258,12 +5260,15 @@ function lcdRuntime(
             "RT_EMIT_done:",
         ]);
     }
-    def(compact ? "EMIT_OWN" : "EMIT", ["LCD_CLEAR"], [
+    // Opt-in 3x5 accessory (lib/sharp-font3x5.cazz):
+    // seeded only by that library word, DCE'd unused.
+    // Lowercase folds, codes outside 32..95 are space.
+    def("EMIT_OWN", ["LCD_CLEAR"], [
         ...popTo("RT_CH"),
         "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_clear",
         "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_EMIT_go",
         "RT_EMIT_clear:", "SJP RT_LCD_CLEAR",
-        "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_done",
+        "LDA RT_CH+1", "CPA #$0A", "BZ RT_EMIT_OWN_done",
         "RT_EMIT_go:",
         // fold lowercase to uppercase
         "LDA RT_CH+1", "CPA #$61", "BNC RT_EMIT_find",
@@ -5347,9 +5352,14 @@ function lcdRuntime(
         "LDA RT_COL+1", "INA", "STA RT_COL+1",
         "CPA #$03", "BNC RT_EMIT_col",
         "LDA RT_CURSOR+1", "INA", "STA RT_CURSOR+1",
-        "RT_EMIT_done:",
+        // Keep the ROM pixel cursor in step so base
+        // ROM print can follow 3x5 print on one line.
+        "REC", "ADC RT_CURSOR+1", "ADC RT_CURSOR+1",
+        "ADC RT_CURSOR+1", "ADC RT_CURSOR+1",
+        "ADC RT_CURSOR+1", "STA $7875",
+        "RT_EMIT_OWN_done:",
     ]);
-    if (compact) {
+    {
         // Self-contained string print through the ROM
         // CHAR_OUT: no EMIT call per character, so a
         // program that only prints strings/numbers pays
@@ -5392,23 +5402,8 @@ function lcdRuntime(
             "BRA RT_PS_loop",
             "RT_PS_done:",
         ]);
-    } else {
-        def("PRINT_STR", ["EMIT"], [
-            ...popTo("RT_LEN"), ...popTo("RT_PTR"),
-            "RT_PS_loop:", "LDA RT_LEN", "ORA RT_LEN+1", "BZ RT_PS_done",
-            "LDA RT_PTR", "STA YH", "LDA RT_PTR+1", "STA YL",
-            "LDA (Y)", "STA YL", "LDA #$00", "STA YH", ...PUSH_Y,
-            "SJP RT_EMIT",
-            "LDA RT_PTR+1", "INA", "STA RT_PTR+1", "BNZ RT_PS_a",
-            "LDA RT_PTR", "INA", "STA RT_PTR",
-            "RT_PS_a:",
-            "SEC", "LDA RT_LEN+1", "SBC #$01", "STA RT_LEN+1",
-            "LDA RT_LEN", "SBC #$00", "STA RT_LEN",
-            "JMP RT_PS_loop",
-            "RT_PS_done:",
-        ]);
     }
-    if (compact) {
+    {
         // ROM CONV_UREG (VEJ $FF10, format byte $40
         // inline: unsigned ASCII) into the BASIC out
         // buffer at $7B60, then straight into the print
@@ -5417,23 +5412,53 @@ function lcdRuntime(
         // allocation, no division code of ours. CONV
         // destroys U/X/A and AR-X scratch; Y ends past
         // the text, so length is YL-$60.
-        R["PRINT_NUM"] = { deps: ["PRINT_CORE"], lines: [
-            "RT_PRINT_NUM:",
-            ...POP_Y,
-            "PSH U",
-            "LDA YH", "STA UH", "LDA YL", "STA UL",
-            "LD YH,#$7B", "LD YL,#$60",
-            "VEJ $FF10", "DB $40",
-            "LDA YL", "SEC", "SBC #$60", "STA RT_LEN+1",
-            "LDA #$00", "STA RT_LEN",
-            "POP U",
-            "LD YH,#$7B", "LD YL,#$60",
-            "JMP RT_PRINT_CORE",
-        ] };
-    } else {
-        def("PRINT_NUM", ["NUM2STR", "PRINT_STR"], [
-            "SJP RT_NUM2STR", "SJP RT_PRINT_STR",
-        ]);
+        // When no string/bool/error/signed print seeds
+        // the shared core, a number-only program gets a
+        // digit loop instead of the generic string core:
+        // digits need no newline/high-code clamp and the
+        // length is one byte (<= 5). Wrap semantics are
+        // identical: clear when the cursor reaches 26
+        // before the next digit. Measured hello prin 1
+        // composition before: PRINT_CORE 66 B +
+        // PRINT_NUM 37 B of the 177 B compact image.
+        const coreShared = ["PRINT_STR", "PRINT_BOOL",
+            "ERROR", "PRINT_W2S"].some(n => seeds.has(n));
+        if (coreShared) {
+            R["PRINT_NUM"] = { deps: ["PRINT_CORE"], lines: [
+                "RT_PRINT_NUM:",
+                ...POP_Y,
+                "PSH U",
+                "LDA YH", "STA UH", "LDA YL", "STA UL",
+                "LD YH,#$7B", "LD YL,#$60",
+                "VEJ $FF10", "DB $40",
+                "LDA YL", "SEC", "SBC #$60", "STA RT_LEN+1",
+                "LDA #$00", "STA RT_LEN",
+                "POP U",
+                "LD YH,#$7B", "LD YL,#$60",
+                "JMP RT_PRINT_CORE",
+            ] };
+        } else {
+            def("PRINT_NUM", ["LCD_CLEAR"], [
+                ...POP_Y,
+                "PSH U",
+                "LDA YH", "STA UH", "LDA YL", "STA UL",
+                "LD YH,#$7B", "LD YL,#$60",
+                "VEJ $FF10", "DB $40",
+                "LDA YL", "SEC", "SBC #$60", "STA RT_PNCNT",
+                "POP U",
+                "LD YH,#$7B", "LD YL,#$60",
+                "RT_PN_loop:",
+                "LDA RT_PNCNT", "BZ RT_PN_done",
+                "LDA RT_CURSOR+1", "CPA #$1A", "BNC RT_PN_out",
+                "SJP RT_LCD_CLEAR",
+                "RT_PN_out:", "LDA (Y)+",
+                "ADM RT_PNCNT,#$FF",
+                "PSH U", "SJP $ED4D", "RIE", "POP U",
+                "ADM RT_CURSOR+1,#$01",
+                "BRA RT_PN_loop",
+                "RT_PN_done:",
+            ]);
+        }
     }
     def("PRINT_BOOL", ["PRINT_STR"], [
         ...popTo("RT_TMP"),
@@ -5444,7 +5469,7 @@ function lcdRuntime(
         ...pushLabel("RT_FALSE"), ...pushImm(5),
         "SJP RT_PRINT_STR",
     ]);
-    if (compact) {
+    {
         // Number !str through ROM CONV_UREG $40 into
         // the $7B60 buffer, then an exact-size heap
         // string copied from it: no DIVMOD, no digit
@@ -5465,42 +5490,7 @@ function lcdRuntime(
             "ADM RT_COUNT+1,#$FF", "BNZ RT_NS_copy",
             ...pushFrom("RT_RES"), ...pushFrom("RT_TMP2"),
         ]);
-    } else def("NUM2STR", ["DIV16", "MOD16", "ALLOC"], [
-        ...popTo("RT_DIVIDEND"),
-        "LDA RT_DIVIDEND", "ORA RT_DIVIDEND+1", "BNZ RT_NS_go",
-        ...pushImm(1), "SJP RT_ALLOC", ...popTo("RT_RES"),
-        "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
-        "LDA #$30", "STA (Y)",
-        ...pushFrom("RT_RES"), ...pushImm(1), "RTN",
-        "RT_NS_go:", "LDA #$00", "STA RT_DIGCOUNT+1",
-        "RT_NS_loop:", "LDA RT_DIVIDEND", "ORA RT_DIVIDEND+1", "BZ RT_NS_alloc",
-        ...pushFrom("RT_DIVIDEND"), ...pushImm(10), "SJP RT_MOD16",
-        ...popTo("RT_RES"),
-        "REC", "LDA RT_RES+1", "ADC #$30",
-        `LD XH,#RT_DIGITS>>8`, `LD XL,#RT_DIGITS&255`,
-        "STA RT_LFT+1", "LDA RT_DIGCOUNT+1", "ADR X",
-        "LDA RT_LFT+1", "STA (X)",
-        "LDA RT_DIGCOUNT+1", "INA", "STA RT_DIGCOUNT+1",
-        ...pushFrom("RT_DIVIDEND"), ...pushImm(10), "SJP RT_DIV16",
-        ...popTo("RT_DIVIDEND"),
-        "JMP RT_NS_loop",
-        "RT_NS_alloc:",
-        "LDA #$00", "STA YH", "LDA RT_DIGCOUNT+1", "STA YL", ...PUSH_Y,
-        "SJP RT_ALLOC", ...popTo("RT_RES"),
-        "LDA #$00", "STA RT_TMP2+1",
-        "RT_NS_copy:", "LDA RT_TMP2+1", "CPA RT_DIGCOUNT+1", "BC RT_NS_done",
-        // src digit = RT_DIGITS[count-1-i]
-        "LDA RT_DIGCOUNT+1", "DEA", "SEC", "SBC RT_TMP2+1",
-        `LD XH,#RT_DIGITS>>8`, `LD XL,#RT_DIGITS&255`,
-        "ADR X", "LDA (X)", "STA RT_LFT+1",
-        "LDA RT_RES", "STA YH", "LDA RT_RES+1", "STA YL",
-        "LDA RT_TMP2+1", "ADR Y",
-        "LDA RT_LFT+1", "STA (Y)",
-        "LDA RT_TMP2+1", "INA", "STA RT_TMP2+1",
-        "JMP RT_NS_copy",
-        "RT_NS_done:", ...pushFrom("RT_RES"),
-        "LDA #$00", "STA YH", "LDA RT_DIGCOUNT+1", "STA YL", ...PUSH_Y,
-    ]);
+    }
     def("BOOL2STR", ["ALLOC"], [
         ...popTo("RT_TMP"),
         "LDA RT_TMP", "ORA RT_TMP+1", "BZ RT_BS_false",
@@ -5766,6 +5756,8 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     const runtime = peepholeAsm(runtimeAsm());
 
     const prints = usedRuntime.has("EMIT")
+        || usedRuntime.has("EMIT_OWN")
+        || usedRuntime.has("PRINT_NUM")
         || usedRuntime.has("PRINT_STR") || usedRuntime.has("PRINT_CORE");
     // Startup DCE: heap/cursor state is initialised
     // only when the emitted code actually references
@@ -5794,11 +5786,11 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         ] : []),
         ...(usesCursor && !prints
             ? ["LDA #$00", "STA RT_CURSOR+1"] : []),
-        ...(compact && prints ? [
+        ...(prints ? [
             // ROM display state: cursor blink off, so
             // BASIC's blinking cursor cannot redraw over
             // our text after return. KATAFLAGS needs no
-            // init: compact EMIT clamps codes to < $80,
+            // init: EMIT clamps codes to < $80,
             // and LCD_CLEAR homes CURSOR_PTR.
             "LDA #$00", "STA $787C",
         ] : []),
@@ -5841,6 +5833,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
         ["RT_POPDEST", 2], ["RT_LOADTMP", 2],
         ["RT_DIVIDEND", 2], ["RT_DIGCOUNT", 2],
         ["RT_CH", 2], ["RT_COL", 2], ["RT_ROW", 2],
+        ["RT_PNCNT", 1],
         ["RT_GLYPH", 3], ["RT_XPIX", 2], ["RT_DIGITS", 6],
         ["RT_WL", 8], ["RT_WR", 8], ["RT_WRES", 8],
         ["RT_WREM", 8], ["RT_WCAST", 8], ["RT_WCNT", 2],

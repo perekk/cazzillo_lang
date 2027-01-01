@@ -9,7 +9,6 @@
 //   . ~/workspace/cazzillo-test-env/setup.sh
 //   deno run --allow-all tests/sharp_nested_stride_probe.ts
 import { compileCazzillo } from "../cazz.ts";
-import { SHARP_FONT_3X5 } from "../src/lh5801.ts";
 
 const root = new URL("..", import.meta.url).pathname;
 const files: Record<string, string> = {};
@@ -72,7 +71,7 @@ if (!canRun) console.log("skip emulator runs: emulator or ROM not found");
 function decodeLcd(px: Uint8Array, compact: boolean): string {
     let out = "";
     for (let cell = 0; cell < 26; cell++) {
-        if (compact) {
+        {
             const cols: number[] = [];
             for (let x = 0; x < 5; x++) {
                 let bits = 0;
@@ -90,18 +89,6 @@ function decodeLcd(px: Uint8Array, compact: boolean): string {
                 }
             }
             out += match;
-        } else {
-            const rows: string[] = [];
-            for (let y = 1; y <= 5; y++) {
-                let row = "";
-                for (let x = 0; x < 3; x++) {
-                    row += px[y * 156 + cell * 6 + 1 + x] ? "#" : ".";
-                }
-                rows.push(row);
-            }
-            const match = Object.entries(SHARP_FONT_3X5)
-                .find(([, glyph]) => glyph.join("/") === rows.join("/"));
-            out += match ? match[0] : "?";
         }
     }
     return out.trimEnd();

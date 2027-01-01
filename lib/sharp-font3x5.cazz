@@ -1,0 +1,32 @@
+; targets: [sharp]
+; Sharp PC-1500 opt-in 3x5 font accessory.
+;
+; Base print/prin/emit is the ROM CHAR_OUT 5x7 font in
+; both compact and speed mode: measured smaller and
+; several times faster than drawing our own glyphs,
+; with true lowercase. This library is the explicit
+; alternative for programs that want the small 3x5
+; glyphs (rows 1-5 of the cell, lowercase folded to
+; uppercase, codes outside 32..95 drawn as space).
+; Including it unused costs zero bytes: the font table
+; and drawing routine are DCE'd with the words.
+; The 3x5 words share the base print cursor, so ROM
+; print and 3x5 print can follow each other on the
+; 26-character line; newline and wrap clear the line,
+; exactly as base emit.
+include "lib/std.cazz"
+
+'emit_small :[ naked 'ch Byte
+  asm [
+    "SJP RT_EMIT_OWN"
+    "RTN"
+  ]
+  sim '[ either [ch >= 97 !<] and [ch <= 122 !<]
+    [emit [ch - 32 !<] !<]
+    [emit ch] ] ]
+
+'emit-3x5 :['ch Byte emit_small ch]
+
+'prin-3x5 :['s String
+  loop i s # [emit-3x5 [peek [s !addr + i]] !<]
+]

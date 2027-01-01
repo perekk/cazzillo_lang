@@ -22,14 +22,13 @@
 import { compileCazzillo } from "../cazz.ts";
 import { Pc1500 as StudioPc1500 } from "../studio/src/pc1500/machine.ts";
 import { Debugger as StudioDebugger } from "../studio/src/pc1500/debug.ts";
-import { SHARP_FONT_3X5 } from "../src/lh5801.ts";
 import { assemble } from "../src/lh5801asm.ts";
 import { disassemble } from "../src/lh5801disasm.ts";
 
 const root = new URL("..", import.meta.url).pathname;
 const read = (path: string) => Deno.readTextFileSync(root + path);
 const files: Record<string, string> = {};
-for (const name of ["core", "std", "runtime", "sharp", "decimal", "sharp-real"]) {
+for (const name of ["core", "std", "runtime", "sharp", "decimal", "sharp-real", "sharp-font3x5"]) {
     files[`/lib/${name}.cazz`] = read(`lib/${name}.cazz`);
 }
 
@@ -141,14 +140,13 @@ function runBinary(binary: Uint8Array, press?: string, compact = false):
             `p=$${m.cpu.p.toString(16)} illegal=${m.cpu.illegalOpcode}`);
     }
     return {
-        text: compact ? decodeLcdRom(m.lcdPixels())
-            : decodeLcd(m.lcdPixels()),
+        text: decodeLcdRom(m.lcdPixels()),
         cycles: m.cpu.cycles - start,
         annunciators: m.annunciators(),
     };
 }
 
-// Compact mode draws with the ROM 5x7 font. Decode
+// Both modes draw base print with the ROM 5x7 font. Decode
 // against glyph templates read from the owner's ROM
 // itself (font base $FCA0, 5 column bytes per character
 // from $20, verified by the ROM investigation): an
@@ -173,28 +171,6 @@ function decodeLcdRom(px: Uint8Array): string {
             }
         }
         out += match;
-    }
-    return out.trimEnd();
-}
-
-// The runtime draws each character as a 3x5 glyph at
-// pixel x = cursor*6+1, LCD rows 1-5. Decode by template
-// against the same font table the backend embeds; this
-// verifies placement and text, not the font design.
-function decodeLcd(px: Uint8Array): string {
-    let out = "";
-    for (let cell = 0; cell < 26; cell++) {
-        const rows: string[] = [];
-        for (let y = 1; y <= 5; y++) {
-            let row = "";
-            for (let x = 0; x < 3; x++) {
-                row += px[y * 156 + cell * 6 + 1 + x] ? "#" : ".";
-            }
-            rows.push(row);
-        }
-        const match = Object.entries(SHARP_FONT_3X5)
-            .find(([, glyph]) => glyph.join("/") === rows.join("/"));
-        out += match ? match[0] : "?";
     }
     return out.trimEnd();
 }
