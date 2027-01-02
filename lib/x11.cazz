@@ -689,10 +689,35 @@ struct XEvent [
 ; windows made here.
 ; ----------------------------------------------------------------
 
+; Internal: WM_CLASS (predefined atom 67) as
+; STRING, instance and class both "cazzillo",
+; two zero-terminated strings. Written at
+; creation, before any map, so a window
+; manager rule can match every Cazzillo
+; window: for_window [class="cazzillo"]
+; floating enable (i3, Perekk 2027-01-02).
+'x11-set-wm-class :['win Number
+  x11-require-open
+  'value "cazzillo" . [x11-zeros 1]
+    . "cazzillo" . [x11-zeros 1]
+  'padded x11-pad4 value
+  'req x11-zeros 24
+  poke req !addr 18 !<
+  poke [req !addr + 1] 0 !<
+  x11-put req 2 6 + padded # / 4 2
+  x11-put req 4 win 4
+  x11-put req 8 67 4
+  x11-put req 12 31 4
+  poke [req !addr + 16] 8 !<
+  x11-put req 20 value # 4
+  drop x11-send req . padded
+]
+
 ; Create a window of w x h on the root, black
 ; background, listening to Expose, KeyPress,
 ; ButtonPress and StructureNotify. Returns the
-; window id.
+; window id. WM_CLASS is set before the id
+; returns, hence before any map.
 'x11-create-window :['w Number 'h Number
   x11-require-open
   'win x11-new-id
@@ -713,6 +738,7 @@ struct XEvent [
   x11-put req 32 [x11-display/black] 4
   x11-put req 36 163919 4
   drop x11-send req
+  x11-set-wm-class win
   win
 ]
 
@@ -1039,6 +1065,38 @@ struct XEvent [
   x11-require-open
   if [x11-sync-reply !] [
     error "x11-sync: server did not answer"
+  ]
+]
+
+; Internal: GetProperty, format 8 only, the
+; raw value bytes or "" when absent, of
+; another format, or unanswered. The probe
+; reads WM_CLASS back through this; no public
+; property surface is declared.
+'x11-get-property :['win Number 'atom Number
+  x11-require-open
+  'req x11-zeros 24
+  poke req !addr 20 !<
+  poke [req !addr + 1] 0 !<
+  x11-put req 2 6 2
+  x11-put req 4 win 4
+  x11-put req 8 atom 4
+  x11-put req 12 0 4
+  x11-put req 16 0 4
+  x11-put req 20 1024 4
+  drop x11-send req
+  'reply x11-wait-reply 5000
+  either [reply # >= 32]
+      and [[peek [reply !addr + 1]] !n = 8] [
+    'len x11-get reply 16 4
+    either [len > 0]
+        and [32 + len <= reply #] [
+      x11-sub reply 32 len
+    ] [
+      ""
+    ]
+  ] [
+    ""
   ]
 ]
 

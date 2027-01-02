@@ -2,8 +2,9 @@
 ; surface Carlo, 2027-01-02): automated
 ; end-to-end against a real server (Xvfb in
 ; check_x86, the desktop session on azucena).
-; Opens DISPLAY with no handle, creates and
-; maps a window, draws a red rectangle in
+; Opens DISPLAY with no handle, creates a
+; window, reads WM_CLASS back, maps it,
+; draws a red rectangle in
 ; RGB24, reads the pixel back with GetImage,
 ; waits for Expose through the predicates,
 ; interns WM_DELETE_WINDOW inside the library,
@@ -34,6 +35,13 @@ check "screen size" [x11-display/screen-w] > 0
 check "depth" [x11-display/depth] >= 8
 'win x11-create-window 320 200
 check "create window" win > 0
+; WM_CLASS read back before the map: instance
+; and class both "cazzillo", zero-terminated,
+; so an i3 class rule matches (Ilaria).
+'wm-class x11-get-property win 67
+check "wm class" wm-class =
+  "cazzillo" . [x11-zeros 1]
+    . "cazzillo" . [x11-zeros 1]
 'gc x11-create-gc win
 check "create gc" gc > 0
 x11-set-wm-delete win
