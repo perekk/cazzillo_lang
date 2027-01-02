@@ -4817,24 +4817,24 @@
       "kind": "example",
       "mode": "linux",
       "status": "ok",
-      "asmLength": 1076039,
-      "asmSha256": "5da270ac691ba3528ca32b322c8bf3ec9787690a6e5ca7e1f8d7f0a2ccdf2796"
+      "asmLength": 1073042,
+      "asmSha256": "b97675be02086c1dd965609f261b86db605dfd9a1bb29fcc51f5bf4b9113dc07"
     },
     {
       "id": "example:x86/221_retro_sprites.cazz:linux",
       "kind": "example",
       "mode": "linux",
       "status": "ok",
-      "asmLength": 1021442,
-      "asmSha256": "a4f0fe7711507b13a33a8f3e3a35a63a9789eed7d91ff211c46e8a99a60895c6"
+      "asmLength": 1018449,
+      "asmSha256": "46dde3ce4b125cfab6e42fbc61c6bdd7de7808cea84517947eca7c9a54efb461"
     },
     {
       "id": "example:x86/222_retro_patterns.cazz:linux",
       "kind": "example",
       "mode": "linux",
       "status": "ok",
-      "asmLength": 1197615,
-      "asmSha256": "aac3742b9ae13226016def728ce64d75321c2bff09ea09a648d9ba0f2670b875"
+      "asmLength": 1194614,
+      "asmSha256": "f7bf009c5afc671b0882136d9ce87b3dbb26fc35141dae780b3b31d7185b2476"
     },
     {
       "id": "example:x86/223_native_interface.cazz:linux",
