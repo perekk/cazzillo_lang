@@ -2,7 +2,7 @@
 ; Native graphics (Zeno, 2026-12-31): the second
 ; of Perekk's two graphics modes, system
 ; resolution for interfaces, standing on
-; lib/x11.cazz beside lib/retro.cazz. Include:
+; lib/x11.cazz beside lib/lores.cazz. Include:
 ;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/os.cazz"
 ;   include "lib/file.cazz"
@@ -20,10 +20,10 @@
 ; present step. The price is declared too:
 ; redraw on Expose is the program's job, and a
 ; resize arrives as ConfigureNotify through
-; native-next-event, which keeps native-width /
-; native-height current. Text is a server core
+; get-event, which keeps window-width /
+; window-height current. Text is a server core
 ; font through PolyText8 with QueryTextExtents
-; widths. native-set-font takes an XLFD pattern
+; widths. set-font takes an XLFD pattern
 ; (Jacopo, 2026-12-31), opens the first match
 ; and reports its name and QueryFont
 ; ascent/descent; a refused open is false and
@@ -34,13 +34,13 @@
 ; Double buffering (Aldo, 2026-12-31) is an
 ; explicit word, never the default: immediate
 ; above stays exactly as phase 1. After
-;   drop native-double-buffer n true
+;   double-buffer true
 ; every drawing word lands on an off-screen
 ; pixmap at the window size and nothing shows
-; until native-present copies it over in one
-; CopyArea; native-read-rgb still reads the
+; until the next wait presents it over in one
+; CopyArea; read-rgb still reads the
 ; window, so unpresented drawing is invisible
-; to it too. native-double-buffer n false frees
+; to it too. double-buffer false frees
 ; the pixmap and drawing is immediate again.
 ; A resize while buffered recreates the pixmap
 ; at the new size when ConfigureNotify lands;
@@ -49,12 +49,12 @@
 ; contract as Expose. Enabling fills the pixmap
 ; with the background colour, so a present
 ; before any drawing shows background, never
-; server garbage. native-present-rect copies
+; server garbage. the internal present-rect copies
 ; only a dirty rectangle of the pixmap over,
 ; clipped to the window; the rest of the
 ; window keeps the previous frame, so a small
 ; update need not copy the whole window.
-; native-present-rects takes the whole dirty
+; the internal present-rects takes the whole dirty
 ; list at once, an array Number of x y w h
 ; quads, and returns how many valid dirty
 ; rectangles were presented. Consecutive
@@ -76,15 +76,15 @@
 ; reusable form of the same idea: a program-owned
 ; off-screen pixmap it can draw into once and blit
 ; many times (a sprite sheet, a cached panel).
-; native-draw-surface redirects every drawing word
-; onto the surface until native-draw-window;
-; native-surface-blit copies it onto the window,
-; native-surface-blit-rect one source rectangle
+; draw-surface redirects every drawing word
+; onto the surface until draw-window;
+; surface-blit copies it onto the window,
+; surface-blit-rect one source rectangle
 ; of it (a sprite-sheet cell), clipped to the
 ; surface. The -buffer forms copy onto the
 ; double buffer pixmap instead, so a buffered
 ; frame can compose surfaces off-screen and
-; show them only at native-present; false,
+; show them only at the next wait; false,
 ; sending nothing, when not buffered, declared
 ; like native-present. The plain forms always
 ; land on the window, buffered or not. The
@@ -95,20 +95,31 @@
 ; that moment onto the buffer, and following
 ; drawing still lands on the surface.
 ; Surfaces are the program's to free with
-; native-surface-free; native-close does not.
+; surface-free; close-window does not.
 ;
-;   'n native-open "titolo" 800 600
-;   if native-connected? n [
-;     native-background n 0x202830
-;     native-clear n
-;     native-color n 0xff8040
-;     native-fill-rect n 40 40 200 80
-;     native-color n 0xffffff
-;     native-text n 56 88 "ciao"
-;     'ev native-next-event n 1000
-;     drop native-close n
-;   ]
-
+;   open-window "titolo" 800 600
+;   background 0x202830
+;   clear-graphics
+;   color 0xff8040
+;   fill-rect 40 40 200 80
+;   color white
+;   text 56 88 "ciao"
+;   'ev get-event
+;   close-window
+;
+; The window is a singleton (Perekk, 2027-01-02):
+; no handle threaded through calls, actions
+; return nothing, no drop ceremony, opening
+; twice or closing when not open is a runtime
+; error, and present is hidden inside: buffered
+; drawing shows at the next wait (get-event,
+; wait-event, close-window). Analogous words
+; carry the lores names: color, background,
+; clear-graphics, fill-rect, rect, plot, line,
+; circle, fill-circle, text (pixels here, cells
+; in lores, declared difference). Internal
+; native-* words keep the explicit screen for
+; the test suite; they are not the surface.
 struct Native [
   'win Number
   'gc Number
@@ -124,6 +135,8 @@ struct Native [
   'font-name String
   'font-ascent Number
   'font-descent Number
+  'mouse-x SNumber
+  'mouse-y SNumber
 ]
 
 struct NativeSurface [
@@ -148,7 +161,7 @@ struct NativeSurface [
     false
   ]
 ]
-'native-open :['title String 'width Number
+'native-open-internal :['title String 'width Number
     'height Number
   x11-open
   'n new Native [
@@ -157,6 +170,7 @@ struct NativeSurface [
     'fg 0xffffff 'bg 0 'pix 0 'buffered 0
     'target 0 'font 0 'font-name ""
     'font-ascent 0 'font-descent 0
+    'mouse-x [0 !sn - 1 !sn] 'mouse-y [0 !sn - 1 !sn]
   ]
   n/win: x11-create-window width height
   n/gc: x11-create-gc [n/win]
@@ -165,13 +179,6 @@ struct NativeSurface [
   x11-set-wm-delete [n/win]
   x11-map-window [n/win]
   n
-]
-; Mechanical adaptation to the X11 singleton
-; (Carlo, slice 1): opening errors inside
-; x11-open, so a returned Native is connected.
-; The window surface above this is slice 2.
-'native-connected? :['n Native
-  [n/win] > 0
 ]
 'native-close :['n Native
   if [n/font] > 0 [
@@ -678,7 +685,7 @@ struct NativeSurface [
 ; font-path-less server lists nothing yet its
 ; built-in aliases still open, measured on
 ; Xvfb, so no list match falls back to opening
-; the pattern itself and native-font-name then
+; the pattern itself and font-name then
 ; reports it as given, declared. False,
 ; current font and metrics untouched, when
 ; the server refuses the open, declared: the
@@ -845,6 +852,215 @@ struct NativeSurface [
   ]
   ev
 ]
-'native-close-event? :['n Native 'ev XEvent
-  [[n/win] > 0] and [close-event? ev]
+
+; ----------------------------------------------------------------
+; Public singleton surface (slice 2). The one
+; window lives here; wrappers check it is open,
+; drop internal results, and present buffered
+; drawing before every wait and at close.
+; ----------------------------------------------------------------
+'native-dummy-screen :[ new Native [
+  'win 0 'gc 0 'delete 0 'w 0 'h 0
+  'fg 0 'bg 0 'pix 0 'buffered 0 'target 0
+  'font 0 'font-name "" 'font-ascent 0
+  'font-descent 0
+  'mouse-x [0 !sn - 1 !sn] 'mouse-y [0 !sn - 1 !sn]
 ]
+]
+'native-screen native-dummy-screen
+'native-open-flag 0
+'native-require-window :[
+  if native-open-flag = 0 [
+    error "window: not open"
+  ]
+]
+'open-window :['title String 'width Number
+    'height Number
+  if native-open-flag = 1 [
+    error "open-window: already open"
+  ]
+  native-screen: native-open-internal title width height
+  native-open-flag: 1
+]
+'native-auto-present :[
+  if [native-open-flag = 1] and
+      [[native-screen/buffered] = 1] [
+    drop native-present native-screen
+  ]
+]
+'close-window :[
+  if native-open-flag = 0 [
+    error "close-window: not open"
+  ]
+  native-auto-present
+  drop native-close native-screen
+  native-screen/win: 0
+  native-open-flag: 0
+]
+'window-width :[ native-screen/w ]
+'window-height :[ native-screen/h ]
+'screen-width :[
+  native-require-window
+  native-screen-width native-screen
+]
+'screen-height :[
+  native-require-window
+  native-screen-height native-screen
+]
+'resize-window :['w Number 'h Number
+  native-require-window
+  drop native-resize native-screen w h
+]
+'window-title :['title String
+  native-require-window
+  drop native-set-title native-screen title
+]
+; Basic named colours, RGB24 constants, DCE'd
+; when unused; the full CSS vocabulary is
+; slice 4. color/background take a name, an
+; rgb r g b value, or a raw RGB24 number.
+def black 0x000000
+def white 0xffffff
+def red 0xff0000
+def green 0x008000
+def blue 0x0000ff
+def yellow 0xffff00
+def cyan 0x00ffff
+def magenta 0xff00ff
+def gray 0x808080
+def silver 0xc0c0c0
+def maroon 0x800000
+def olive 0x808000
+def navy 0x000080
+def teal 0x008080
+def purple 0x800080
+def coral 0xff7f50
+def slate-gray 0x708090
+def dark-slate-gray 0x2f4f4f
+def orange 0xffa500
+def pink 0xffc0cb
+def brown 0xa52a2a
+def gold 0xffd700
+'color :['rgb Number
+  native-require-window
+  drop native-color native-screen rgb
+]
+'background :['rgb Number
+  native-require-window
+  drop native-background native-screen rgb
+]
+'clear-graphics :[
+  native-require-window
+  drop native-clear native-screen
+]
+'double-buffer :['on Bool
+  native-require-window
+  drop native-double-buffer native-screen on
+]
+'buffered? :[ native-buffered? native-screen ]
+'fill-rect :['x Number 'y Number
+    'w Number 'h Number
+  native-require-window
+  drop native-fill-rect native-screen x y w h
+]
+'rect :['x Number 'y Number 'w Number 'h Number
+  native-require-window
+  drop native-rect native-screen x y w h
+]
+'plot :['x Number 'y Number
+  native-require-window
+  drop native-plot native-screen x y
+]
+'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
+  native-require-window
+  drop native-line native-screen x1 y1 x2 y2
+]
+'circle :['cx Number 'cy Number 'r Number
+  native-require-window
+  drop native-circle native-screen cx cy r
+]
+'fill-circle :['cx Number 'cy Number 'r Number
+  native-require-window
+  drop native-fill-circle native-screen cx cy r
+]
+'font-name :[ native-font-name native-screen ]
+'font-ascent :[ native-font-ascent native-screen ]
+'font-descent :[ native-font-descent native-screen ]
+'font-height :[ native-font-height native-screen ]
+'set-font :['pattern String
+  native-require-window
+  native-set-font native-screen pattern
+]
+'text-width :['s String
+  native-require-window
+  native-text-width native-screen s
+]
+'text :['x Number 'y Number 's String
+  native-require-window
+  drop native-text native-screen x y s
+]
+'read-rgb :['x Number 'y Number
+  native-require-window
+  native-read-rgb native-screen x y
+]
+'surface-create :['w Number 'h Number
+  native-require-window
+  native-surface-create native-screen w h
+]
+'surface? :['surf NativeSurface
+  native-surface? surf
+]
+'draw-surface :['surf NativeSurface
+  native-require-window
+  drop native-draw-surface native-screen surf
+]
+'draw-window :[
+  native-require-window
+  drop native-draw-window native-screen
+]
+'surface-blit :['surf NativeSurface
+    'x Number 'y Number
+  native-require-window
+  native-surface-blit native-screen surf x y
+]
+'surface-blit-buffer :['surf NativeSurface
+    'x Number 'y Number
+  native-require-window
+  native-surface-blit-buffer native-screen surf x y
+]
+'surface-blit-rect :['surf NativeSurface
+    'sx Number 'sy Number 'w Number 'h Number
+    'x Number 'y Number
+  native-require-window
+  native-surface-blit-rect native-screen surf
+    sx sy w h x y
+]
+'surface-blit-rect-buffer :['surf NativeSurface
+    'sx Number 'sy Number 'w Number 'h Number
+    'x Number 'y Number
+  native-require-window
+  native-surface-blit-rect-buffer native-screen
+    surf sx sy w h x y
+]
+'surface-free :['surf NativeSurface
+  native-require-window
+  native-surface-free native-screen surf
+]
+'mouse-x :[ native-screen/mouse-x ]
+'mouse-y :[ native-screen/mouse-y ]
+; Events: auto-present buffered drawing first,
+; then wait; resize keeps size and pixmap
+; current inside native-next-event, mouse
+; position is tracked here.
+'wait-event :['ms Number
+  native-require-window
+  native-auto-present
+  'ev native-next-event native-screen ms
+  if [[ev/type] = 4] or [[ev/type] = 5] or
+      [[ev/type] = 6] [
+    native-screen/mouse-x: ev/x !sn
+    native-screen/mouse-y: ev/y !sn
+  ]
+  ev
+]
+'get-event :[ wait-event 1000 ]

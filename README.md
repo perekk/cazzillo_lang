@@ -809,8 +809,8 @@ Portable x86 programs write `include "lib/{target}.cazz"` once and
 the compiler picks the Linux or FreeBSD twin library, so the same
 source (the Game of Life above, the X11/retro/native demos
 219-223) compiles for both with no include to change; the graphics
-libraries `lib/x11.cazz`, `lib/retro.cazz`, `lib/native.cazz` and
-`lib/retro-sound.cazz` are one identical text for both systems.
+libraries `lib/x11.cazz`, `lib/lores.cazz`, `lib/native.cazz` and
+`lib/lores-sound.cazz` are one identical text for both systems.
 Running the FreeBSD form is the native test on a FreeBSD machine
 (`bench/os-lib/AZUCENA.md`); here it is cross-compiled and the ELF
 brand inspected, never claimed as run.

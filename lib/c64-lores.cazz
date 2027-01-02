@@ -23,7 +23,7 @@
 ; documented at the blit section below, so a software
 ; sprite saves and restores its background exactly,
 ; colours included. No hardware sprites, ellipse,
-; gtext, patterns or SMC in this library.
+; text, patterns or SMC in this library.
 include "lib/c64.cazz"
 
 def BLACK 0

@@ -44,7 +44,7 @@
 ; colours, any entry redefinable by the program
 ; with its own RGB24; the native mode instead
 ; takes direct RGB24 colour. Proposed names for
-; that step: retro-open, retro-palette-set,
+; that step: open-lores-window, palette-set,
 ; retro-present, retro-present-smooth, and the
 ; c64-black..c64-light-grey constants.
 ;
@@ -86,7 +86,7 @@
 ; maximum-request-length, pixmap format read from
 ; the setup, ConfigureNotify decoding, WM_NAME
 ; title; the retro framebuffer stands in
-; lib/retro.cazz above this file. Next steps:
+; lib/lores.cazz above this file. Next steps:
 ; MIT-SHM, XRender,
 ; fonts. Little-endian client only, declared:
 ; both targets are x86-64.
@@ -1504,12 +1504,11 @@ struct XEvent [
   ]
 ]
 
-'wait-event :['ms Number
-  x11-next-event ms
-]
-'get-event :[
-  wait-event 1000
-]
+; get-event/wait-event are defined by the
+; surface above this layer (lores, native), so
+; each can auto-present and track state before
+; waiting; a bare protocol program includes
+; lib/x11-events.cazz for the plain forms.
 'none-event? :['ev XEvent
   [[ev/type] = 0] and [[ev/detail] = 0]
 ]

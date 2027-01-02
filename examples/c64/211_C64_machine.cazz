@@ -4,7 +4,7 @@ include "lib/c64-graphics.cazz"
 graphics hires
 copy-charset default-charset
 color-box WHITE BLACK 0 0 320 200
-gtext 8 2 "JOY2 + FIRE"
+text 8 2 "JOY2 + FIRE"
 sid-volume 15 !<
 'x 160 'y 100
 loop 'i' 250 [

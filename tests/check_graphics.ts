@@ -234,7 +234,7 @@ function glyphIndex(code: number): number {
   if (code < 64) return code;
   return 32;
 }
-function gtext(col: number, row: number, text: string) {
+function text(col: number, row: number, text: string) {
   if (row < 0 || row >= 25) return;
   for (let i = 0; i < text.length; i++) {
     const c = col + i;
@@ -303,11 +303,11 @@ ellipse(160, 100, 150, 90);
 ellipse(100, 100, 0, 10);
 ellipse(100, 100, 10, 0);
 ellipseSine(60, 60, 40, 20);
-gtext(0, 0, "CAZZILLO");
-gtext(35, 24, "207!");
-gtext(0, 12, "a-z 09");
-gtext(40, 0, "OFF");
-gtext(0, 25, "OFF");
+text(0, 0, "CAZZILLO");
+text(35, 24, "207!");
+text(0, 12, "a-z 09");
+text(40, 0, "OFF");
+text(0, 25, "OFF");
 colorBox(RED, BLUE, 40, 40, 8, 8);
 colorBox(RED, BLUE, 320, 0, 8, 8);
 colorBox(RED, BLUE, -8, 0, 8, 8);
@@ -325,7 +325,7 @@ plot(310, 190);
 // sets, bit 0 clears inside the shape), line byte
 // rotated along the walk MSB first, phase reset per
 // primitive (rect keeps one phase around). Default
-// full. gtext/blit AND the fill tile; grab is raw.
+// full. text/blit AND the fill tile; grab is raw.
 let linePhase = 255;
 const patBit = (x: number, y: number) =>
   fillPat === null ? 1 : (fillPat[y & 7] >> (7 - (x & 7))) & 1;
@@ -544,7 +544,7 @@ fillPat = checker;
 fillRectPat(8, 160, 64, 24);
 fillCirclePat(280, 40, 18);
 plotPat(100, 160); plotPat(101, 160); plotPat(102, 161);
-gtext(20, 20, "PAT");
+text(20, 20, "PAT");
 blit(blitSrc, 120, 160, 20, 4);
 fillPat = stripes;
 fillRectPat(-10, 185, 60, 30);
@@ -816,7 +816,7 @@ const bench: [string, number, number][] = [
   ["fill-circle r=25 oscar rule", 15, 5],
   ["ellipse 150x90 midpoint", 16, 5],
   ["ellipse 150x90 sine-table", 17, 5],
-  ["gtext 21 chars", 18, 25],
+  ["text 21 chars", 18, 25],
   ["sqrt Number", 19, 1000],
   ["sqrt Long", 20, 500],
   ["sin quarter-table", 21, 1000],

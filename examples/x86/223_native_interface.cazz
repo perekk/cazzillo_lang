@@ -1,9 +1,9 @@
-; Native interface demo (Zeno, 2026-12-31):
-; system-resolution RGB24 immediate mode, the
-; second graphics mode beside retro. A panel,
-; a button and text redrawn on Expose and on
-; every resize at the real window size; click
-; the button to count, key or close exits.
+; Native interface demo: system-resolution
+; RGB24 immediate mode, the default window.
+; A panel, a button and text redrawn on
+; Expose and on every resize at the real
+; window size; click the button to count,
+; key or close exits.
 ; Run: cazz linux compile examples/x86/223_native_interface.cazz
 ;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
@@ -13,58 +13,45 @@ include "lib/file.cazz"
 include "lib/x11.cazz"
 include "lib/native.cazz"
 'clicks 0
-'n native-open "cazzillo nativo" 800 520
+open-window "cazzillo nativo" 800 520
 'draw :[
-  drop native-background n 0x202830
-  drop native-clear n
-  drop native-color n 0x2e3a46
-  drop native-fill-rect n 32 32
-    [native-width n] - 64 [native-height n] - 64
-  drop native-color n 0xff8040
-  drop native-rect n 32 32
-    [native-width n] - 64 [native-height n] - 64
-  drop native-color n 0xffffff
-  drop native-text n 56 84
-    "grafica nativa, risoluzione di sistema"
+  background dark-slate-gray
+  clear-graphics
+  color slate-gray
+  fill-rect 32 32 window-width - 64 window-height - 64
+  color coral
+  rect 32 32 window-width - 64 window-height - 64
+  color white
+  text 56 84 "grafica nativa, risoluzione di sistema"
   'label "cliccami"
-  'tw native-text-width n label
-  drop native-color n 0xff8040
-  drop native-fill-rect n 56 120 220 56
-  drop native-color n 0x202830
-  drop native-background n 0xff8040
-  drop native-text n 56 + [220 - tw] / 2 155
-    label
-  drop native-background n 0x2e3a46
-  drop native-color n 0xffffff
+  'tw text-width label
+  color coral
+  fill-rect 56 120 220 56
+  color dark-slate-gray
+  background coral
+  text 56 + [220 - tw] / 2 155 label
+  background slate-gray
+  color white
   prin "click " print clicks
-  drop native-text n 56 230 "click:"
-  drop native-fill-circle n 180 222 8
-  'i 0
-  while i < clicks [
-    drop native-fill-circle n 220 + i * 24 222 8
-    inc i
+  text 56 230 "click:"
+  fill-circle 180 222 8
+  loop i clicks [
+    fill-circle 220 + i * 24 222 8
   ]
-  drop native-sync n
 ]
-if native-connected? n [
-  'run true
-  while run [
-    'ev native-next-event n 1000
-    if [ev/type] = 12 [ draw ]
-    if [ev/type] = 22 [ draw ]
-    if [ev/type] = 4 [
-      if [[ev/x] >= 56]
-          and [[ev/x] < 276]
-          and [[ev/y] >= 120]
-          and [[ev/y] < 176] [
-        inc clicks
-        draw
-      ]
-    ]
-    if [ev/type] = 2 [ run: false ]
-    if native-close-event? n ev [
-      run: false
+while true [
+  'ev get-event
+  if expose-event? ev [ draw ]
+  if resize-event? ev [ draw ]
+  if click-event? ev [
+    if [ev/x >= 56] and [ev/x < 276]
+        and [ev/y >= 120] and [ev/y < 176] [
+      inc clicks
+      draw
     ]
   ]
-  drop native-close n
+  if [key-event? ev] or [close-event? ev] [
+    loop-exit
+  ]
 ]
+close-window

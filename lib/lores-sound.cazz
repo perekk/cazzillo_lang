@@ -1,15 +1,15 @@
 ; targets: [linux freebsd]
 ; Retro sound (Umberto, 2026-12-31): optional
-; companion to lib/retro.cazz, include after it
+; companion to lib/lores.cazz, include after it
 ; (or alone after the OS libraries, the shape
 ; tests/retro_sound_probe.cazz uses):
 ;   include "lib/std.cazz"
 ;   include "lib/{target}.cazz"  ; linux or freebsd twin
 ;   include "lib/os.cazz"
-;   include "lib/retro-sound.cazz"
+;   include "lib/lores-sound.cazz"
 ; With retro graphics, lib/file.cazz, lib/x11.cazz
-; and lib/retro.cazz come before this file, in
-; the order lib/retro.cazz declares.
+; and lib/lores.cazz come before this file, in
+; the order lib/lores.cazz declares.
 ; Separate file so programs without sound pay
 ; no macro-expansion or snapshot cost for it.
 ;

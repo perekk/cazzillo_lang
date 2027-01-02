@@ -13,8 +13,8 @@ target and the generated asm inspected (syscall
 numbers, flag values, struct offsets, carry-flag
 error shim, static ELF branded for FreeBSD 10.0). The portable
 libraries `lib/os.cazz`, `lib/file.cazz`,
-`lib/x11.cazz`, `lib/retro.cazz`, `lib/native.cazz`
-and `lib/retro-sound.cazz` are byte-identical for
+`lib/x11.cazz`, `lib/lores.cazz`, `lib/native.cazz`
+and `lib/lores-sound.cazz` are byte-identical for
 both systems, and so is every probe and demo below:
 each one writes `include "lib/{target}.cazz"` once
 and the compiler picks `lib/linux.cazz` for target
@@ -279,7 +279,7 @@ click or window-manager close, printing
 
 Asm inspected: the Unix socket foundation of
 group 6 under lib/x11.cazz PutImage and
-lib/retro.cazz (320x200 Byte framebuffer, 256
+lib/lores.cazz (320x200 Byte framebuffer, 256
 entry RGB24 palette, fractional nearest scaling
 with letterbox), plus XKB GetMap keymap (core
 and evdev fallback) and MIT-SHM presentation
@@ -330,7 +330,7 @@ dirty-list present, pixmap surfaces blitted to
 the window or composed into the buffer. The probe
 is the same tests/native_probe.cazz that runs
 against Xvfb on Linux.
-Sound (lib/retro-sound.cazz): sid-audio-open
+Sound (lib/lores-sound.cazz): sid-audio-open
 tries OSS /dev/dsp first (native here), then
 ALSA hw ioctls (Linux-only, absent path here
 fails declared). The sound probe checks the

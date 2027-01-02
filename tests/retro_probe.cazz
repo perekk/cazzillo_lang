@@ -1,4 +1,4 @@
-; Retro probe (Tommaso, 2026-12-31): framebuffer,
+; Lores probe (Tommaso, 2026-12-31): framebuffer,
 ; palette and fractional nearest present against
 ; a real server (Xvfb in check_x86, i3 on
 ; azucena). Window 777x555 is no exact multiple
@@ -11,7 +11,7 @@ include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"
-include "lib/retro.cazz"
+include "lib/lores.cazz"
 
 spr block [
   "########################" "########################"
@@ -32,16 +32,18 @@ spr-longs 'diag' rows
     inc fails
   ]
 ]
-'drain :['r Retro
-  'ev retro-next-event r 300
-  while [[ev/type] = 0] ! [
-    ev: retro-next-event r 100
+'drain :[
+  'ev wait-event 300
+  while [none-event? ev] ! [
+    ev: wait-event 100
   ]
 ]
 
-'r retro-open "retro probe" 777 555
-check "connect" retro-connected? r
-drain r
+open-lores-window "lores probe" 777 555
+'r retro-screen
+check "window size" [window-width = 777] and
+  [window-height = 555]
+drain
 retro-clear r BLUE
 retro-plot r 0 0 WHITE
 retro-plot r 319 199 YELLOW
@@ -68,8 +70,8 @@ check "pixel green"
     [r/dest-x] + 160 * [r/dest-w] / 320
     [r/dest-y] + 100 * [r/dest-h] / 200] =
     x11-pixel [rgb 0 204 85]
-retro-palette-set r 42 !< 12 34 56
-check "palette rgb" [retro-palette-rgb r 42 !<] =
+palette-set 42 !< 12 34 56
+check "palette rgb" [palette-rgb 42 !<] =
   12 * 65536 + 34 * 256 + 56
 retro-fill-rect r 150 90 20 20 42 !<
 check "present after palette" retro-present r
@@ -99,13 +101,13 @@ check "checksum moves" [retro-checksum = sum1] !
 
 copy-charset default-charset
 background BLACK clear-graphics
-color WHITE gtext 1 1 "A"
-check "gtext default font"
+color WHITE text 1 1 "A"
+check "text default font"
   [[point 9 10] = WHITE !<] and [[point 8 10] = BLACK !<]
 'custom-charset byte-array '[0 0 0 0 0 0 0 0 255 255 255 255 255 255 255 255]
 copy-charset custom-charset
-gtext 3 1 "A"
-check "gtext redefinable font" [point 24 8] = WHITE !<
+text 3 1 "A"
+check "text redefinable font" [point 24 8] = WHITE !<
 
 
 ; Patterns, color-box, raw (Lorenzo): C64
@@ -234,7 +236,8 @@ check "spr virtual off present" retro-present r
 spr-virtual-off
 background BLACK clear-graphics
 color WHITE plot 160 100
-check "smooth present" retro-present-smooth r
+present-smooth
+check "smooth present" true
 x11-sync
 check "smooth sync" true
 'smooth-pix x11-read-pixel [r/win]
@@ -252,7 +255,7 @@ if [a # > 0] and [[a at 0] = "timing"] [
     'w either si = 0 [1280] [either si = 1 [1000] [777]]
     'h either si = 0 [800] [either si = 1 [700] [555]]
     x11-resize-window [r/win] w h
-    drain r
+    drain
     't0 now-ms
     'i 0
     while i < 20 [
@@ -282,7 +285,8 @@ if [a2 # > 0] and [[a2 at 0] = "timing"] [
 ; first window closes before graphics opens
 ; its own; mode switching on one window is
 ; slice 2/5 work.
-check "close" retro-close r
+close-window
+check "close" true
 graphics lores
 
 check "keymap KEY_A" [retro-key-code KEY_A !<] > 0
@@ -292,8 +296,8 @@ check "keymap distinct"
   [[retro-key-code KEY_A !<] =
     [retro-key-code KEY_SPACE !<]] !
 check "key-down idle" [key-down? KEY_A !<] !
-check "mouse idle" [retro-mouse-x = 0 !sn - 1 !sn] and
-  [[retro-mouse-button? 0] !]
+check "mouse idle" [mouse-x = 0 !sn - 1 !sn] and
+  [[mouse-button? 0] !]
 check "joy masks idle" [joy1 = 0 !<] and [joy2 = 0 !<]
 check "lores 80x50" [retro-screen/logical-w] = 80
 color GREEN plot 79 49

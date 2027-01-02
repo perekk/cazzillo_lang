@@ -4,7 +4,7 @@ Same string/positions; asymmetry: Cazzillo 8x8 system font vs Oscar proportional
 
 | program | bytes | total | loop | cycles/text |
 |---|---:|---:|---:|---:|
-| Cazzillo gtext grid 8x8 system font | 1930 | 702896 | 702570 | 7026 |
+| Cazzillo text grid 8x8 system font | 1930 | 702896 | 702570 | 7026 |
 | Oscar bm_put_chars clipped tinyfont | 2617 | 1083191 | 1083406 | 10834 |
 | Oscar bmu_put_chars unclipped tinyfont | 2617 | 1083218 | 1083370 | 10834 |
 

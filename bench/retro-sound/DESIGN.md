@@ -16,16 +16,16 @@ Minimum SID surface, five words plus wave constants:
 Users: demos 211, 212, 214, 215. No filter, ring/sync, pulse-width
 or read-back words exist on the C64 side, so parity needs none.
 
-## Implemented here (lib/retro-sound.cazz, same names/signatures)
+## Implemented here (lib/lores-sound.cazz, same names/signatures)
 
-Optional companion file included after lib/retro.cazz, so
+Optional companion file included after lib/lores.cazz, so
 programs without sound pay no expansion/snapshot cost for it.
 Verified by tests/retro_sound_probe.cazz (separate from the
 graphics probe, which keeps its warm .caxx snapshot): render
 count, audible, deterministic across reset, noise, silence
 after release -- ALL OK. FreeBSD cross-compiled, ELF branded
 FreeBSD 10.0, not run on azucena. Note: adding the synth to
-lib/retro.cazz or a new include to retro_probe invalidates
+lib/lores.cazz or a new include to retro_probe invalidates
 the library snapshot and full macro expansion OOMs the
 compiler on this host; the separate file/probe shape avoids
 that and is the declared structure.
@@ -43,7 +43,7 @@ across reset, silence after release.
 ## Output route: OSS + ALSA landed, server still open
 
 Valentina (2026-12-31) implemented candidate 1, OSS
-`/dev/dsp`, in lib/retro-sound.cazz: `sid-audio-open rate`
+`/dev/dsp`, in lib/lores-sound.cazz: `sid-audio-open rate`
 (open, SNDCTL_DSP_SETFMT S16_LE, CHANNELS 1, SPEED, best
 effort SETFRAGMENT; request numbers encode identically on
 Linux and FreeBSD), `sid-audio-frame samples` (render +

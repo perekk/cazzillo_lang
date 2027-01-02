@@ -7,7 +7,7 @@
 // work, no cell colour (declared asymmetry).
 const here = new URL(".", import.meta.url).pathname;
 const root = new URL("../..", import.meta.url).pathname;
-const tmp = await Deno.makeTempDir({ prefix: "gtext-" });
+const tmp = await Deno.makeTempDir({ prefix: "text-" });
 const oscar = Deno.env.get("OSCAR64") ??
   `${Deno.env.get("HOME")}/workspace/oscar64-src/bin/oscar64`;
 async function run(cmd: string[], cwd = root) {
@@ -82,7 +82,7 @@ function diff(a: Uint8Array, b: Uint8Array, base: number, n: number) {
   return { bytes, bits };
 }
 const rows = [
-  ["Cazzillo gtext grid 8x8 system font", cazzSize, cazzMem],
+  ["Cazzillo text grid 8x8 system font", cazzSize, cazzMem],
   ["Oscar bm_put_chars clipped tinyfont", oscBmp.size, oscBmp.mem],
   ["Oscar bmu_put_chars unclipped tinyfont", oscRaw.size, oscRaw.mem],
 ] as const;

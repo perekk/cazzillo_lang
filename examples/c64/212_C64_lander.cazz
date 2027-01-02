@@ -40,13 +40,13 @@ spr 'flame' '[
 'old-fuel-w 0 'old-speed-w 0 'thrusting false
 'rnd16 :[seed: [[seed * 25173] + 13849] band 65535 seed]
 'digits array ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
-'digit :['col Number 'd Number gtext col 0 digits at d]
+'digit :['col Number 'd Number text col 0 digits at d]
 'hud :[
-  gtext 0 0 "SCORE" digit 6 [score / 100] % 10
+  text 0 0 "SCORE" digit 6 [score / 100] % 10
   digit 7 [score / 10] % 10 digit 8 score % 10
-  gtext 11 0 "LIVES" digit 17 lives
-  gtext 20 0 "FUEL" rect 208 1 80 6
-  gtext 20 1 "VEL" rect 208 9 80 6]
+  text 11 0 "LIVES" digit 17 lives
+  text 20 0 "FUEL" rect 208 1 80 6
+  text 20 1 "VEL" rect 208 9 80 6]
 'bar :['y Number 'old Number 'nw Number
   if nw > old [fill-rect [208 + old] y [nw - old] 4]
   if nw < old [loop 'i' [old - nw] [
@@ -125,8 +125,8 @@ sid-volume 12 !<
 while lives > 0 [play]
 graphics hires copy-charset default-charset
 clear-graphics color-box RED BLACK 0 0 320 200
-gtext 15 10 "GAME OVER"
-gtext 10 12 "FIRE/W = NEW GAME"
+text 15 10 "GAME OVER"
+text 10 12 "FIRE/W = NEW GAME"
 while [joy-fire? input] = false [wait-frame]
 score: 0 lives: 3 round: 1
 while lives > 0 [play]

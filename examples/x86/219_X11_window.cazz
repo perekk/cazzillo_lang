@@ -20,6 +20,7 @@ include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"
+include "lib/x11-events.cazz"
 
 x11-open
 'win x11-create-window 320 200

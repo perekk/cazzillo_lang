@@ -1,11 +1,8 @@
-; Retro demo (Tommaso, 2026-12-31): bouncing
-; balls in the 320x200 logical framebuffer,
-; written with the C64 graphics API unchanged:
-; color, clear-graphics, fill-rect, rect,
-; fill-circle, circle, line, wait-blank. The
-; same scene text draws on C64 hires/lores.
-; Resize freely, tiling included; key, click or
-; window-manager close exits.
+; Lores balls demo: bouncing balls in the
+; 320x200 logical framebuffer, C64 graphics
+; vocabulary unchanged. The window is a
+; singleton, present is hidden in wait-blank,
+; fresh input state exits the loop.
 ; Run: cazz linux compile examples/x86/220_retro_balls.cazz
 ;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
@@ -13,29 +10,24 @@ include "lib/{target}.cazz"
 include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"
-include "lib/retro.cazz"
+include "lib/lores.cazz"
 
-'r retro-open "cazzillo retro" 960 600
-either retro-connected? r [
-  border BLACK
-  background BLACK clear-graphics
-  'x 40 'y 30 'vx 3 'vy 2 'open true
-  while open [
-    color BLUE fill-rect 0 0 320 12
-    color LIGHT_BLUE rect 0 12 320 188
-    color YELLOW fill-circle x y 14
-    color LIGHT_RED circle 320 - x 200 - y 20
-    color CYAN line x y 320 - x 200 - y
-    wait-blank
-    x: x + vx y: y + vy
-    if [x < 16] or [x > 304] [ vx: 0 - vx ]
-    if [y < 28] or [y > 184] [ vy: 0 - vy ]
-    'ev retro-next-event r 0
-    if [[ev/type] = 2] or [[ev/type] = 4] or
-       [retro-close-event? r ev] [ open: false ]
-  ]
-  drop retro-close r
-  print "chiusa"
-] [
-  prin "X11 non disponibile: " print retro-error r
+open-lores-window "cazzillo balls" 960 600
+border BLACK
+background BLACK clear-graphics
+'x 40 'y 30 'vx 3 'vy 2
+while true [
+  color BLUE fill-rect 0 0 320 12
+  color LIGHT_BLUE rect 0 12 320 188
+  color YELLOW fill-circle x y 14
+  color LIGHT_RED circle 320 - x 200 - y 20
+  color CYAN line x y 320 - x 200 - y
+  wait-blank
+  x: x + vx y: y + vy
+  if [x < 16] or [x > 304] [ vx: 0 - vx ]
+  if [y < 28] or [y > 184] [ vy: 0 - vy ]
+  if [any-key?] or [mouse-click?] or
+      [close-requested?] [ loop-exit ]
 ]
+close-window
+print "chiusa"

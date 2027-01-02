@@ -10,7 +10,7 @@ graphics hires
 color-box WHITE BLACK 0 0 320 200
 copy-charset default-charset
 
-gtext 1 1 "CAZZILLO GRAPHICS"
+text 1 1 "CAZZILLO GRAPHICS"
 line 0 16 319 16
 rect 8 24 304 168
 ellipse 160 108 130 70
@@ -20,4 +20,4 @@ fill-pattern checker fill-circle 250 140 26
 line-pattern "#.#." line 20 180 300 36
 fill-rect 140 96 40 24 fill-pattern full
 color-box YELLOW BLACK 104 184 24 8
-gtext 13 23 "207"
+text 13 23 "207"

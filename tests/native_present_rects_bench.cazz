@@ -14,12 +14,12 @@ include "lib/file.cazz"
 include "lib/x11.cazz"
 include "lib/native.cazz"
 
-'n native-open "present rects bench" 1024 768
-drop native-background n 0x202830
-drop native-double-buffer n true
-drop native-color n 0xff8040
-drop native-fill-rect n 0 0 512 400
-drop native-sync n
+open-window "present rects bench" 1024 768
+background 0x202830
+double-buffer true
+color 0xff8040
+fill-rect 0 0 512 400
+x11-sync
 
 ; 256 vertical strips 2x400: area 512x400.
 'strips array 1024 Number
@@ -58,10 +58,10 @@ while round < 3 [
   'k 0
   'seen 0
   while k < 5 [
-    seen: seen + native-present-rects n strips
+    seen: seen + native-present-rects native-screen strips
     inc k
   ]
-  drop native-sync n
+  x11-sync
   prin "strips256 ms " prin now-ms - t0
   prin " count " print seen
   't1 now-ms
@@ -69,20 +69,20 @@ while round < 3 [
   'seen1 0
   while k1 < 5 [
     seen1: seen1
-      + native-present-rects n one-strip
+      + native-present-rects native-screen one-strip
     inc k1
   ]
-  drop native-sync n
+  x11-sync
   prin "one512x400 ms " prin now-ms - t1
   prin " count " print seen1
   't2 now-ms
   'k2 0
   'seen2 0
   while k2 < 5 [
-    seen2: seen2 + native-present-rects n tiles
+    seen2: seen2 + native-present-rects native-screen tiles
     inc k2
   ]
-  drop native-sync n
+  x11-sync
   prin "tiles1024 ms " prin now-ms - t2
   prin " count " print seen2
   't3 now-ms
@@ -90,13 +90,13 @@ while round < 3 [
   'seen3 0
   while k3 < 5 [
     seen3: seen3
-      + native-present-rects n one-tile
+      + native-present-rects native-screen one-tile
     inc k3
   ]
-  drop native-sync n
+  x11-sync
   prin "one256x256 ms " prin now-ms - t3
   prin " count " print seen3
   inc round
 ]
-drop native-close n
+close-window
 print "BENCH DONE"

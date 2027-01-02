@@ -1,0 +1,16 @@
+; targets: [linux freebsd]
+; Plain protocol-level events for a bare X11
+; program (no lores/native surface above):
+; get-event waits with the library default of
+; 1000 ms, wait-event ms declares its own wait,
+; both return one XEvent or the none event
+; (none-event?). Include after lib/x11.cazz.
+; Lores and native define the same words with
+; auto-present and state tracking, so include
+; exactly one of the three surfaces.
+'wait-event :['ms Number
+  x11-next-event ms
+]
+'get-event :[
+  wait-event 1000
+]

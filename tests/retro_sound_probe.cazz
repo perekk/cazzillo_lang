@@ -6,7 +6,7 @@
 include "lib/std.cazz"
 include "lib/{target}.cazz"
 include "lib/os.cazz"
-include "lib/retro-sound.cazz"
+include "lib/lores-sound.cazz"
 
 'fails 0
 'check :['name String 'ok Bool

@@ -106,7 +106,7 @@ include "lib/trig.cazz"
 'bench-fill-oscar 0 !l
 'bench-ellipse 0 !l
 'bench-ellipse-sine 0 !l
-'bench-gtext 0 !l
+'bench-text 0 !l
 'bench-sqrt 0 !l
 'bench-sqrt-long 0 !l
 'bench-sin 0 !l
@@ -151,7 +151,7 @@ store-long 51256 profile [loop 'i' 5 [fill-circle 160 100 25]]
 store-long 51260 profile [loop 'i' 5 [fill-circle-oscar 160 100 25]]
 store-long 51264 profile [loop 'i' 5 [ellipse 160 100 150 90]]
 store-long 51268 profile [loop 'i' 5 [ellipse-sine 160 100 150 90]]
-store-long 51272 profile [loop 'i' 25 [gtext 0 0 "CAZZILLO GRAPHICS 207"]]
+store-long 51272 profile [loop 'i' 25 [text 0 0 "CAZZILLO GRAPHICS 207"]]
 store-long 51276 profile [loop 'i' 1000 [sink: sqrt 60000]]
 store-long 51280 profile [loop 'i' 500 [sink-long: sqrt 51840000 !l]]
 'angle 0 !<

@@ -188,11 +188,11 @@ ellipse 160 100 150 90
 ellipse 100 100 0 10
 ellipse 100 100 10 0
 ellipse-sine 60 60 40 20
-gtext 0 0 "CAZZILLO"
-gtext 35 24 "207!"
-gtext 0 12 "a-z 09"
-gtext 40 0 "OFF"
-gtext 0 25 "OFF"
+text 0 0 "CAZZILLO"
+text 35 24 "207!"
+text 0 12 "a-z 09"
+text 40 0 "OFF"
+text 0 25 "OFF"
 color-box RED BLUE 40 40 8 8
 color-box RED BLUE 320 0 8 8
 color-box RED BLUE -8 0 8 8

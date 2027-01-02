@@ -26,7 +26,7 @@ fill-circle 280 40 18
 plot 100 160
 plot 101 160
 plot 102 161
-gtext 20 20 "PAT"
+text 20 20 "PAT"
 blit blit-src 120 160 20 4
 fill-pattern pat-stripes
 fill-rect -10 185 60 30

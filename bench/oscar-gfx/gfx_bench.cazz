@@ -104,7 +104,7 @@ store-long 51236 cia-elapsed
 ; 10: text 21 chars x50
 clear-graphics
 cia-start
-loop 'i' 50 [gtext 0 0 "CAZZILLO GRAPHICS 207"]
+loop 'i' 50 [text 0 0 "CAZZILLO GRAPHICS 207"]
 store-long 51240 cia-elapsed
 
 ; 12: unplot x2000 (clips; Oscar bm_clr does not)
@@ -140,7 +140,7 @@ line 10 20 10 180
 line 20 30 150 90
 fill-rect 20 120 120 30
 fill-circle 250 140 25
-gtext 0 23 "CAZZILLO GRAPHICS 207"
+text 0 23 "CAZZILLO GRAPHICS 207"
 
 graphics text
 print "DONE"

@@ -20,17 +20,17 @@ include "lib/native.cazz"
     inc fails
   ]
 ]
-'n native-open "native probe" 640 400
-check "native connected" native-connected? n
+open-window "native probe" 640 400
+check "window size" window-width > 0
 check "native screen size"
-  [[native-screen-width n] > 0]
-    and [[native-screen-height n] > 0]
+  [[screen-width] > 0]
+    and [[screen-height] > 0]
 ; Drain map/expose, drawing after each expose
 ; is the immediate-mode contract.
 'seen 0
 'guard 0
 while [seen = 0] and [guard < 50] [
-  'ev native-next-event n 200
+  'ev wait-event 200
   if [ev/type] = 12 [ seen: 1 ]
   inc guard
 ]
@@ -40,53 +40,53 @@ check "native expose seen" seen = 1
 'quiet 0
 'guardq 0
 while [quiet = 0] and [guardq < 50] [
-  'evq native-next-event n 300
+  'evq wait-event 300
   if [evq/type] = 0 [ quiet: 1 ]
   inc guardq
 ]
-drop native-background n 0x202830
-drop native-clear n
-drop native-sync n
+background 0x202830
+clear-graphics
+x11-sync
 check "native clear background"
-  [native-read-rgb n 5 5] = 0x202830
-drop native-color n 0xff8040
-drop native-fill-rect n 40 40 200 80
-drop native-sync n
+  [read-rgb 5 5] = 0x202830
+color 0xff8040
+fill-rect 40 40 200 80
+x11-sync
 check "native fill rect rgb"
-  [native-read-rgb n 100 80] = 0xff8040
+  [read-rgb 100 80] = 0xff8040
 check "native outside rect"
-  [native-read-rgb n 300 80] = 0x202830
-drop native-color n 0x00ff00
-drop native-rect n 40 160 100 50
-drop native-line n 300 40 500 40
-drop native-plot n 320 200
-drop native-fill-circle n 450 250 30
-drop native-circle n 120 300 25
-drop native-sync n
+  [read-rgb 300 80] = 0x202830
+color 0x00ff00
+rect 40 160 100 50
+line 300 40 500 40
+plot 320 200
+fill-circle 450 250 30
+circle 120 300 25
+x11-sync
 check "native rect border"
-  [native-read-rgb n 40 160] = 0x00ff00
+  [read-rgb 40 160] = 0x00ff00
 check "native line"
-  [native-read-rgb n 400 40] = 0x00ff00
+  [read-rgb 400 40] = 0x00ff00
 check "native plot"
-  [native-read-rgb n 320 200] = 0x00ff00
+  [read-rgb 320 200] = 0x00ff00
 check "native fill circle centre"
-  [native-read-rgb n 450 250] = 0x00ff00
+  [read-rgb 450 250] = 0x00ff00
 check "native circle top"
-  [native-read-rgb n 120 275] = 0x00ff00
-'w1 native-text-width n "ciao"
-'w2 native-text-width n "ciao ciao"
+  [read-rgb 120 275] = 0x00ff00
+'w1 text-width "ciao"
+'w2 text-width "ciao ciao"
 check "native text width grows"
   [w1 > 0] and [w2 > w1]
-drop native-color n 0xffffff
-drop native-background n 0x202830
-drop native-text n 40 380 "ciao Perekk"
-drop native-sync n
+color 0xffffff
+background 0x202830
+text 40 380 "ciao Perekk"
+x11-sync
 'ink 0
 'ty 362
 while ty < 382 [
   'tx 40
   while tx < 200 [
-    if [native-read-rgb n tx ty] = 0xffffff [
+    if [read-rgb tx ty] = 0xffffff [
       inc ink
     ]
     inc tx
@@ -101,178 +101,178 @@ check "native no x error"
 ; an X server, a bogus pattern is false and
 ; leaves name and metrics untouched, declared.
 check "native font default metrics"
-  [[native-font-ascent n] > 0]
-    and [[native-font-height n]
-      = [native-font-ascent n]
-        + [native-font-descent n]]
+  [[font-ascent] > 0]
+    and [[font-height]
+      = [font-ascent]
+        + [font-descent]]
 check "native set font fixed"
-  native-set-font n "fixed"
+  set-font "fixed"
 check "native font name exact"
-  [native-font-name n] # > 0
-'fa native-font-ascent n
-'fname native-font-name n
+  [font-name] # > 0
+'fa font-ascent
+'fname font-name
 check "native set font bogus false"
-  [native-set-font n
+  [set-font
     "jacopo-no-such-font-*"] !
 check "native font bogus keeps current"
-  [[native-font-name n] = fname]
-    and [[native-font-ascent n] = fa]
+  [[font-name] = fname]
+    and [[font-ascent] = fa]
 check "native font width after set"
-  [native-text-width n "ciao"] > 0
+  [text-width "ciao"] > 0
 check "native no x error font"
   x11-last-error-code = 0
 ; Double buffering, explicit: drawing lands on
 ; the pixmap and the window keeps the old frame
 ; until native-present copies it over.
 check "native immediate by default"
-  [native-buffered? n] !
+  [buffered?] !
 check "native present unbuffered false"
-  [native-present n] !
-drop native-background n 0x202830
-drop native-clear n
-drop native-sync n
-check "native double buffer on"
-  native-double-buffer n true
+  [native-present native-screen] !
+background 0x202830
+clear-graphics
+x11-sync
+double-buffer true
+check "native double buffer on" buffered?
 check "native buffered state"
-  native-buffered? n
-drop native-color n 0x0000ff
-drop native-fill-rect n 40 40 200 80
-drop native-sync n
+  buffered?
+color 0x0000ff
+fill-rect 40 40 200 80
+x11-sync
 check "native buffered drawing hidden"
-  [native-read-rgb n 100 80] = 0x202830
+  [read-rgb 100 80] = 0x202830
 check "native present copies"
-  native-present n
-drop native-sync n
+  native-present native-screen
+x11-sync
 check "native presented pixel"
-  [native-read-rgb n 100 80] = 0x0000ff
+  [read-rgb 100 80] = 0x0000ff
 ; Partial present: only the dirty rectangle
 ; crosses over, the window elsewhere keeps
 ; the previous frame until a full present.
-drop native-color n 0xff00ff
-drop native-fill-rect n 300 40 100 80
+color 0xff00ff
+fill-rect 300 40 100 80
 check "native present rect copies"
-  native-present-rect n 300 40 50 80
-drop native-sync n
+  native-present-rect native-screen 300 40 50 80
+x11-sync
 check "native present rect inside"
-  [native-read-rgb n 320 80] = 0xff00ff
+  [read-rgb 320 80] = 0xff00ff
 check "native present rect outside kept"
-  [native-read-rgb n 370 80] = 0x202830
+  [read-rgb 370 80] = 0x202830
 check "native present rect clipped"
-  native-present-rect n 600 350 200 200
+  native-present-rect native-screen 600 350 200 200
 check "native present rect empty false"
-  [native-present-rect n 640 0 10 10] !
-drop native-present n
-drop native-sync n
+  [native-present-rect native-screen 640 0 10 10] !
+drop native-present native-screen
+x11-sync
 check "native full present after rect"
-  [native-read-rgb n 370 80] = 0xff00ff
+  [read-rgb 370 80] = 0xff00ff
 ; Pixmap surface: draw once off-screen, blit
 ; onto the window; hidden until the blit.
-'surf native-surface-create n 100 80
+'surf surface-create 100 80
 check "native surface created"
-  native-surface? surf
-check "native draw surface"
-  native-draw-surface n surf
-drop native-background n 0x202830
-drop native-clear n
-drop native-color n 0xff0000
-drop native-fill-rect n 0 0 100 80
-drop native-draw-window n
-drop native-sync n
+  surface? surf
+draw-surface surf
+check "native draw surface" true
+background 0x202830
+clear-graphics
+color 0xff0000
+fill-rect 0 0 100 80
+draw-window
+x11-sync
 check "native surface hidden before blit"
-  [native-read-rgb n 520 60] = 0x202830
+  [read-rgb 520 60] = 0x202830
 check "native surface blit"
-  native-surface-blit n surf 500 40
-drop native-sync n
+  surface-blit surf 500 40
+x11-sync
 check "native surface blitted pixel"
-  [native-read-rgb n 520 60] = 0xff0000
+  [read-rgb 520 60] = 0xff0000
 ; Partial blit: one source rectangle of the
 ; surface (a sprite-sheet cell) crosses over,
 ; clipped to the surface; empty is false.
-drop native-draw-surface n surf
-drop native-color n 0x00ff00
-drop native-fill-rect n 50 40 50 40
-drop native-draw-window n
+draw-surface surf
+color 0x00ff00
+fill-rect 50 40 50 40
+draw-window
 check "native surface blit rect"
-  native-surface-blit-rect n surf
+  surface-blit-rect surf
     50 40 50 40 100 250
-drop native-sync n
+x11-sync
 check "native surface blit rect pixel"
-  [native-read-rgb n 120 270] = 0x00ff00
+  [read-rgb 120 270] = 0x00ff00
 check "native surface blit rect outside kept"
-  [native-read-rgb n 90 270] = 0x202830
+  [read-rgb 90 270] = 0x202830
 check "native surface blit rect clipped"
-  native-surface-blit-rect n surf
+  surface-blit-rect surf
     90 70 50 50 200 250
-drop native-sync n
+x11-sync
 check "native surface blit rect clipped pixel"
-  [native-read-rgb n 205 255] = 0x00ff00
+  [read-rgb 205 255] = 0x00ff00
 check "native surface blit rect empty false"
-  [native-surface-blit-rect n surf
+  [surface-blit-rect surf
     100 0 10 10 0 0] !
 ; Blit onto the double buffer: composed
 ; off-screen, the window keeps the old frame
 ; until native-present, unlike the plain blit
 ; above which landed on the window at once.
 check "native surface blit buffer"
-  native-surface-blit-buffer n surf 400 250
-drop native-sync n
+  surface-blit-buffer surf 400 250
+x11-sync
 check "native blit buffer hidden"
-  [native-read-rgb n 420 270] = 0x202830
+  [read-rgb 420 270] = 0x202830
 check "native present after blit buffer"
-  native-present n
-drop native-sync n
+  native-present native-screen
+x11-sync
 check "native blit buffer presented"
-  [native-read-rgb n 420 270] = 0xff0000
+  [read-rgb 420 270] = 0xff0000
 ; Rect form onto the buffer, shown by a
 ; partial present of just that rectangle.
 check "native surface blit rect buffer"
-  native-surface-blit-rect-buffer n surf
+  surface-blit-rect-buffer surf
     50 40 50 40 520 250
-drop native-sync n
+x11-sync
 check "native blit rect buffer hidden"
-  [native-read-rgb n 540 270] = 0x202830
+  [read-rgb 540 270] = 0x202830
 check "native present rect blit buffer"
-  native-present-rect n 520 250 50 40
-drop native-sync n
+  native-present-rect native-screen 520 250 50 40
+x11-sync
 check "native blit rect buffer presented"
-  [native-read-rgb n 540 270] = 0x00ff00
+  [read-rgb 540 270] = 0x00ff00
 check "native blit rect buffer empty false"
-  [native-surface-blit-rect-buffer n surf
+  [surface-blit-rect-buffer surf
     100 0 10 10 0 0] !
 ; Blit-buffer while drawing into that same
 ; surface: the copy is surface to buffer at
 ; that moment, hidden until present, and the
 ; drawing target stays the surface after it.
-check "native draw surface for blit buffer"
-  native-draw-surface n surf
+draw-surface surf
+check "native draw surface for blit buffer" true
 check "native blit buffer while drawing surface"
-  native-surface-blit-buffer n surf 300 150
-drop native-sync n
+  surface-blit-buffer surf 300 150
+x11-sync
 check "native blit buffer target hidden"
-  [native-read-rgb n 320 170] = 0x202830
+  [read-rgb 320 170] = 0x202830
 check "native present blit buffer target"
-  native-present n
-drop native-sync n
+  native-present native-screen
+x11-sync
 check "native blit buffer target presented"
-  [native-read-rgb n 320 170] = 0xff0000
-drop native-color n 0xffff00
-drop native-fill-rect n 0 0 20 20
-drop native-draw-window n
+  [read-rgb 320 170] = 0xff0000
+color 0xffff00
+fill-rect 0 0 20 20
+draw-window
 check "native blit buffer after target draw"
-  native-surface-blit-buffer n surf 300 150
-drop native-present n
-drop native-sync n
+  surface-blit-buffer surf 300 150
+drop native-present native-screen
+x11-sync
 check "native drawing stayed on surface"
-  [native-read-rgb n 310 160] = 0xffff00
+  [read-rgb 310 160] = 0xffff00
 check "native surface rest after target draw"
-  [native-read-rgb n 330 200] = 0xff0000
+  [read-rgb 330 200] = 0xff0000
 ; Dirty list in one word: two rectangles
 ; cross over, an empty one and a trailing
 ; partial quad are skipped, count says so.
-drop native-color n 0x00ffff
-drop native-fill-rect n 40 320 60 40
-drop native-color n 0xffff00
-drop native-fill-rect n 200 320 60 40
+color 0x00ffff
+fill-rect 40 320 60 40
+color 0xffff00
+fill-rect 200 320 60 40
 'dirty array 14 Number
 change dirty 0 40
 change dirty 1 320
@@ -289,26 +289,26 @@ change dirty 11 10
 change dirty 12 1
 change dirty 13 2
 check "native present rects count"
-  [native-present-rects n dirty] = 2
-drop native-sync n
+  [native-present-rects native-screen dirty] = 2
+x11-sync
 check "native present rects first"
-  [native-read-rgb n 60 340] = 0x00ffff
+  [read-rgb 60 340] = 0x00ffff
 check "native present rects second"
-  [native-read-rgb n 220 340] = 0xffff00
+  [read-rgb 220 340] = 0xffff00
 check "native present rects between kept"
-  [native-read-rgb n 140 340] = 0x202830
+  [read-rgb 140 340] = 0x202830
 ; Merging consecutive dirty rectangles copies
 ; only their exact union: an L shape stays two
 ; copies and its corner, yellow in the pixmap,
 ; keeps the previous frame on the window. A
 ; contained rectangle and an empty one inside
 ; the run are represented/skipped as declared.
-drop native-color n 0xffff00
-drop native-fill-rect n 400 320 60 40
-drop native-color n 0xff00ff
-drop native-fill-rect n 400 320 60 20
-drop native-color n 0x00ffff
-drop native-fill-rect n 400 340 20 20
+color 0xffff00
+fill-rect 400 320 60 40
+color 0xff00ff
+fill-rect 400 320 60 20
+color 0x00ffff
+fill-rect 400 340 20 20
 'ldirty array 16 Number
 change ldirty 0 400
 change ldirty 1 320
@@ -327,22 +327,22 @@ change ldirty 13 340
 change ldirty 14 20
 change ldirty 15 20
 check "native present rects L count"
-  [native-present-rects n ldirty] = 3
-drop native-sync n
+  [native-present-rects native-screen ldirty] = 3
+x11-sync
 check "native present rects L top"
-  [native-read-rgb n 440 330] = 0xff00ff
+  [read-rgb 440 330] = 0xff00ff
 check "native present rects L left"
-  [native-read-rgb n 410 350] = 0x00ffff
+  [read-rgb 410 350] = 0x00ffff
 check "native present rects L corner kept"
-  [native-read-rgb n 440 350] = 0x202830
+  [read-rgb 440 350] = 0x202830
 ; Adjacent and overlapping in one row merge:
 ; the whole 520..580 span crosses, outside
 ; keeps the previous frame, count is the
 ; rectangles represented, not CopyAreas.
-drop native-color n 0x00ff00
-drop native-fill-rect n 520 320 30 40
-drop native-color n 0x0000ff
-drop native-fill-rect n 550 320 30 40
+color 0x00ff00
+fill-rect 520 320 30 40
+color 0x0000ff
+fill-rect 550 320 30 40
 'mdirty array 12 Number
 change mdirty 0 520
 change mdirty 1 320
@@ -357,77 +357,77 @@ change mdirty 9 320
 change mdirty 10 30
 change mdirty 11 40
 check "native present rects merge count"
-  [native-present-rects n mdirty] = 3
-drop native-sync n
+  [native-present-rects native-screen mdirty] = 3
+x11-sync
 check "native present rects merge left"
-  [native-read-rgb n 535 340] = 0x00ff00
+  [read-rgb 535 340] = 0x00ff00
 check "native present rects merge right"
-  [native-read-rgb n 565 340] = 0x0000ff
+  [read-rgb 565 340] = 0x0000ff
 check "native present rects merge outside kept"
-  [native-read-rgb n 590 340] = 0x202830
+  [read-rgb 590 340] = 0x202830
 check "native surface free"
-  native-surface-free n surf
+  surface-free surf
 check "native surface blit after free false"
-  [native-surface-blit n surf 500 40] !
+  [surface-blit surf 500 40] !
 check "native surface blit rect after free false"
-  [native-surface-blit-rect n surf
+  [surface-blit-rect surf
     0 0 10 10 500 40] !
-check "native double buffer off"
-  [native-double-buffer n false] !
-drop native-color n 0x00ff00
-drop native-fill-rect n 40 40 200 80
-drop native-sync n
+double-buffer false
+check "native double buffer off" [buffered?] !
+color 0x00ff00
+fill-rect 40 40 200 80
+x11-sync
 check "native immediate again"
-  [native-read-rgb n 100 80] = 0x00ff00
+  [read-rgb 100 80] = 0x00ff00
 ; Blit-buffer with no buffer is false, sending
 ; nothing, declared like native-present.
-'surf2 native-surface-create n 10 10
+'surf2 surface-create 10 10
 check "native blit buffer unbuffered false"
-  [native-surface-blit-buffer n surf2 0 0] !
+  [surface-blit-buffer surf2 0 0] !
 check "native blit rect buffer unbuffered false"
-  [native-surface-blit-rect-buffer n surf2
+  [surface-blit-rect-buffer surf2
     0 0 10 10 0 0] !
-drop native-surface-free n surf2
+drop surface-free surf2
 check "native present rects unbuffered zero"
-  [native-present-rects n dirty] = 0
+  [native-present-rects native-screen dirty] = 0
 ; Buffered across the resize below: the pixmap
 ; is recreated at the new size on
 ; ConfigureNotify, content lost, declared.
-drop native-double-buffer n true
+double-buffer true
 ; Resize: the manager may override, truth is
 ; ConfigureNotify; under Xvfb it lands exact.
-drop native-resize n 800 500
+resize-window 800 500
 'resized 0
 'guard2 0
 while [resized = 0] and [guard2 < 50] [
-  'ev2 native-next-event n 200
+  'ev2 wait-event 200
   if [ev2/type] = 22 [ resized: 1 ]
   inc guard2
 ]
 check "native configure notify" resized = 1
 check "native size current"
-  [native-width n] = 800
-    and [[native-height n] = 500]
+  [window-width] = 800
+    and [[window-height] = 500]
 ; Drain expose after resize, then draw buffered
 ; at the new size and present.
 'quiet2 0
 'guard3 0
 while [quiet2 = 0] and [guard3 < 50] [
-  'ev3 native-next-event n 300
+  'ev3 wait-event 300
   if [ev3/type] = 0 [ quiet2: 1 ]
   inc guard3
 ]
-drop native-background n 0x202830
-drop native-clear n
-drop native-color n 0xff0000
-drop native-fill-rect n 700 420 60 40
-drop native-present n
-drop native-sync n
+background 0x202830
+clear-graphics
+color 0xff0000
+fill-rect 700 420 60 40
+drop native-present native-screen
+x11-sync
 check "native buffered after resize"
-  [native-read-rgb n 720 440] = 0xff0000
+  [read-rgb 720 440] = 0xff0000
 check "native no x error buffered"
   x11-last-error-code = 0
-drop native-close n
+close-window
 either fails = 0 [
   print "NATIVE PROBE ALL OK"
 ] [

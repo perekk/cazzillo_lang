@@ -241,7 +241,7 @@ async function checkExpected(name: string, source: string, expected: string,
         "(socket 97, sun_path capacity 103)");
 }
 
-// Retro step (Tommaso, 2026-12-31): lib/retro.cazz
+// Retro step (Tommaso, 2026-12-31): lib/lores.cazz
 // framebuffer/palette/present against Xvfb, same
 // declared-skip shape as the X11 group above.
 {

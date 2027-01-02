@@ -19,14 +19,22 @@
 ; twin), os, file,
 ; x11, then this file.
 ;
-;   'r retro-open "gioco" 960 600
-;   if retro-connected? r [
-;     color BLUE clear-graphics
-;     color YELLOW fill-circle 160 100 40
-;     drop retro-present r
-;     'ev retro-next-event r -1
-;     drop retro-close r
-;   ]
+;   open-lores-window "gioco" 960 600
+;   color BLUE clear-graphics
+;   color YELLOW fill-circle 160 100 40
+;   'ev get-event
+;   close-window
+;
+; The window is a singleton (Perekk, 2027-01-02):
+; no handle is threaded through calls, actions
+; return nothing, opening twice or closing when
+; not open is a runtime error, and present is
+; hidden inside the library: drawing shows at
+; the next wait (get-event, wait-blank, close),
+; so who opens a window and draws a rectangle
+; sees it, full stop. Fresh input state
+; (any-key?, mouse-click?, close-requested?,
+; mouse-x/y, key-down?) is drained in wait-blank.
 ;
 ; API parity with the C64 graphics libraries
 ; (Perekk: identical API, scenes and tests run
@@ -44,8 +52,9 @@
 ; entries, RGB24 redefinition) without breaking
 ; any signature: a scene written for C64 draws
 ; the same shapes in the same colours, and
-; retro-checksum over the framebuffer lets a
-; shared scene compare results. Declared
+; the internal retro-checksum over the
+; framebuffer lets a shared scene compare
+; results (test suite only, not surface). Declared
 ; differences: clear-graphics fills with the
 ; background colour, current colour untouched,
 ; both modes (declared difference from C64
@@ -61,7 +70,7 @@
 ;
 ; Declared later: bitmap text/font, full keymap,
 ; MIT-SHM presentation, bilinear smoothing as an
-; explicit optional word (retro-present-smooth).
+; explicit optional word (present-smooth).
 
 def BLACK 0
 def WHITE 1
@@ -130,15 +139,16 @@ struct Retro [
 ]
 ]
 'retro-screen retro-dummy-screen
-; Mechanical adaptation to the X11 singleton
-; (Carlo, slice 1): the window surface above
-; this is slice 2. Opening now errors inside
-; x11-open, so a returned screen is connected;
-; retro-error has nothing left to report.
+'retro-open-flag 0
+'retro-close-requested 0
+'retro-mouse-clicked 0
+'retro-expose-pending 0
+; Internal connected test for present; the
+; public surface has no connected?/error words:
+; opening either works or raises.
 'retro-connected? :['r Retro
   [r/win] > 0
 ]
-'retro-error :['r Retro either [r/win] > 0 [ "" ] [ "" ] ]
 
 ; One palette entry: RGB24 in, server pixel
 ; cached beside it so present only copies bytes.
@@ -187,10 +197,16 @@ struct Retro [
   ]
 ]
 
-; Open a retro window of the given initial size
-; (the window manager may resize it at once; the
-; framebuffer stays 320x200 and present adapts).
-'retro-open :['title String 'w Number 'h Number
+; Open the lores window of the given initial
+; size (the window manager may resize it at
+; once; the framebuffer stays 320x200 and
+; present adapts). Singleton: a second open
+; is a runtime error, as is a failed connect
+; (inside x11-open).
+'open-lores-window :['title String 'w Number 'h Number
+  if retro-open-flag = 1 [
+    error "open-lores-window: already open"
+  ]
   x11-open
   'r new Retro [
     'win 0 'gc 0 'delete 0 'win-w w 'win-h h
@@ -207,17 +223,23 @@ struct Retro [
   retro-palette-init r
   x11-map-window [r/win]
   retro-screen: r
-  r
+  retro-open-flag: 1
+  retro-close-requested: 0
+  retro-mouse-clicked: 0
+  retro-keys: x11-zeros 256
+  retro-mouse-buttons: 0
 ]
-
-'retro-close :['r Retro
-  if [r/win] = 0 [
-    error "retro-close: not open"
-  ]
-  x11-close
-  r/win: 0
-  true
+; Public palette words, no handle (declared
+; lores difference: 256 RGB24 entries).
+'palette-set :['index Byte
+    'red Number 'green Number 'blue Number
+  retro-palette-set retro-screen index red green blue
 ]
+'palette-rgb :['index Byte
+  retro-palette-rgb retro-screen index
+]
+'window-width :[ retro-screen/win-w ]
+'window-height :[ retro-screen/win-h ]
 
 ; ----------------------------------------------------------------
 ; Drawing into the logical framebuffer. Coordinates
@@ -236,7 +258,7 @@ struct Retro [
 ; still consume their bit. Default full (255):
 ; primitives draw exactly as before, and setting
 ; a full pattern turns it off again. Honoured
-; by plot, fill-rect, fill-circle, gtext and
+; by plot, fill-rect, fill-circle, text and
 ; blit (fill, source ANDed with the tile) and by
 ; line, rect, circle, ellipse (line). grab,
 ; clear-graphics and color-box ignore patterns;
@@ -851,9 +873,18 @@ struct Retro [
 ; present above stays the honest pixel). One
 ; frame only: wait-blank keeps presenting
 ; nearest unless the program asks every frame.
-'retro-present-smooth :['r Retro
+'present-smooth :[
   retro-smooth-next: 1
-  retro-present r
+  drop retro-present retro-screen
+]
+'close-window :[
+  if retro-open-flag = 0 [
+    error "close-window: not open"
+  ]
+  drop retro-present retro-screen
+  x11-close
+  retro-screen/win: 0
+  retro-open-flag: 0
 ]
 
 ; ----------------------------------------------------------------
@@ -904,12 +935,41 @@ struct Retro [
       r/mouse-y: 0 !sn - 1 !sn
     ]
   ]
+  if close-event? ev [ retro-close-requested: 1 ]
+  if [ev/type] = 4 [ retro-mouse-clicked: 1 ]
+  if [ev/type] = 12 [ retro-expose-pending: 1 ]
   ev
 ]
-
-'retro-close-event? :['r Retro 'ev XEvent
-  [[r/win] > 0] and [close-event? ev]
+; Drain every pending event without waiting,
+; updating fresh state; resize and expose are
+; absorbed here, so a ConfigureNotify queued
+; behind PointerMotion still lands this frame
+; (the azucena scaling candidate).
+'retro-drain-events :[
+  retro-mouse-clicked: 0
+  'ev retro-next-event retro-screen 0
+  while [none-event? ev] ! [
+    ev: retro-next-event retro-screen 0
+  ]
+  if retro-expose-pending = 1 [
+    retro-expose-pending: 0
+    drop retro-present retro-screen
+  ]
 ]
+'any-key? :[
+  'i 0
+  'found false
+  while i < 256 [
+    if [peek [retro-keys !addr + i]] !n > 0 [
+      found: true
+    ]
+    inc i
+  ]
+  found
+]
+'mouse-click? :[ retro-mouse-clicked = 1 ]
+'close-requested? :[ retro-close-requested = 1 ]
+
 
 ; Sleep the rest of a frame budget: pass the
 ; now-ms reading taken at frame start and the
@@ -922,7 +982,7 @@ struct Retro [
 ]
 
 ; ----------------------------------------------------------------
-; C64-identical API layer. retro-open makes its
+; C64-identical API layer. open-lores-window makes its
 ; screen current; the primitives below then take
 ; exactly the C64 arguments and draw in the
 ; current colour. Internal retro-* words above
@@ -1352,26 +1412,41 @@ struct Retro [
 ; and semantics, same nearest scaling; not
 ; quadrants simulated on 320x200), graphics text
 ; closes. Mode words with window semantics.
+; Internal open for the parity form: opens if
+; needed, otherwise keeps the one window and
+; switches the logical size (mode switch on the
+; singleton, no second connection).
+'retro-graphics-mode :['logical-w Number 'logical-h Number
+  either retro-open-flag = 1 [
+    retro-screen/logical-w: logical-w
+    retro-screen/logical-h: logical-h
+    retro-screen/fb: x11-zeros logical-w * logical-h
+    retro-letterbox-w: 0
+  ] [
+    open-lores-window "cazzillo" 960 600
+    retro-screen/logical-w: logical-w
+    retro-screen/logical-h: logical-h
+    if [logical-w = 320] ! [
+      retro-screen/fb: x11-zeros logical-w * logical-h
+    ]
+  ]
+]
 'graphics :['mode Syntax Word
   'name mode/parola !str
   either name = "'hires'" or name = "hires" [
-    '[retro-screen: retro-open "cazzillo" 960 600]
+    '[retro-graphics-mode 320 200]
   ] [
     either name = "'lores'" or name = "lores" [
-      '[retro-screen: retro-open "cazzillo" 960 600
-        retro-screen/logical-w: 80
-        retro-screen/logical-h: 50
-        retro-screen/fb: x11-zeros 4000]
+      '[retro-graphics-mode 80 50]
     ] [
       either name = "'text'" or name = "text" [
-        '[drop retro-close retro-screen]
+        '[close-window]
       ] [
         error mode "graphics: write graphics hires, graphics lores or graphics text"
       ]
     ]
   ]
 ]
-
 ; ----------------------------------------------------------------
 ; Sprites, C64 vocabulary, software underneath
 ; (Ilaria, Perekk direction: on x86 the virtual
@@ -1742,7 +1817,7 @@ def RETRO_SPR_PRIO 8
 ; wait-blank and wait-frame pace to a monotonic
 ; deadline at 50 Hz by default (PAL parity, so
 ; demos do not run away on x86), present hooked
-; at the frame boundary. retro-set-frame-rate is
+; at the frame boundary. frame-rate is
 ; the declared extension (60, display rate).
 ; A late frame resets the deadline instead of
 ; spiralling to catch up. wait-raster maps its
@@ -1752,12 +1827,13 @@ def RETRO_SPR_PRIO 8
 ; and stays a future step. frame-sync presents.
 'retro-frame-hz 50
 'retro-deadline 0
-'retro-set-frame-rate :['hz Number
+'frame-rate :['hz Number
   if hz > 0 [ retro-frame-hz: hz ]
 ]
 'frame-sync :[
   if retro-spr-any-on > 0 [ spr-commit ]
   drop retro-present retro-screen
+  retro-drain-events
 ]
 'retro-pace :[
   'frame-ms 1000 / retro-frame-hz
@@ -1772,6 +1848,16 @@ def RETRO_SPR_PRIO 8
     ]
   ]
 ]
+; Auto-present, then wait: who drew a rectangle
+; and asks for an event sees the rectangle.
+'wait-event :['ms Number
+  if retro-open-flag = 1 [
+    if retro-spr-any-on > 0 [ spr-commit ]
+    drop retro-present retro-screen
+  ]
+  retro-next-event retro-screen ms
+]
+'get-event :[ wait-event 1000 ]
 'wait-frame :[
   frame-sync
   retro-pace
@@ -2011,14 +2097,14 @@ def KEY_Q 62 def KEY_STOP 63
 ; presented image. Buttons are a bit mask,
 ; bit 0 left. Declared extension: the C64 has
 ; no mouse in this library.
-'retro-mouse-x :[ retro-screen/mouse-x ]
-'retro-mouse-y :[ retro-screen/mouse-y ]
-'retro-mouse-button? :['button Number
+'mouse-x :[ retro-screen/mouse-x ]
+'mouse-y :[ retro-screen/mouse-y ]
+'mouse-button? :['button Number
   [retro-mouse-buttons band [1 shl button]] > 0
 ]
 
 ; ----------------------------------------------------------------
-; Text seam, C64 family: gtext col row s in 40x25
+; Text seam, C64 family: text col row s in 40x25
 ; cells of 8x8, glyph mapping identical to
 ; gfx-glyph, colour is the current colour and
 ; unset bits take the background colour. The
@@ -2027,7 +2113,7 @@ def KEY_Q 62 def KEY_STOP 63
 ; redefinable font, same bytes a C64 program would
 ; copy) or from an address. default-charset is 0
 ; here and installs the library font below;
-; gtext before any copy-charset draws background
+; text before any copy-charset draws background
 ; cells, declared, never garbage.
 ; ----------------------------------------------------------------
 def default-charset 0
@@ -2136,7 +2222,7 @@ def default-charset 0
     ]
   ]
 ]
-'gtext :['col Number 'row Number 's String
+'text :['col Number 'row Number 's String
   'i 0
   while i < s # [
     'glyph retro-glyph peek [s !addr + i]
@@ -2163,8 +2249,8 @@ def default-charset 0
     inc i
   ]
 ]
-'gtext :['col SNumber 'row SNumber 's String
-  gtext col !n row !n s
+'text :['col SNumber 'row SNumber 's String
+  text col !n row !n s
 ]
 
 ; Joystick, C64 words and masks (Perekk): joy2

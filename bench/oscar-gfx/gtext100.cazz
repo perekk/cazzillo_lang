@@ -22,7 +22,7 @@ include "lib/c64-graphics.cazz"
 'draw100 :[
   'col 0 'row 0
   loop 'i' 100 [
-    gtext col row "CAZZILLO 207!"
+    text col row "CAZZILLO 207!"
     col: col + 7 if col >= 27 [col: col - 27]
     row: row + 11 if row >= 25 [row: row - 25]]]
 border BLUE

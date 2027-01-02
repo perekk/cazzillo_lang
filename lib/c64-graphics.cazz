@@ -15,7 +15,7 @@
 ;          at $C7F8 as the VIC expects
 ;   $C800  sprite data, 16 frames of 64 bytes,
 ;          allocated by spr/spr-bytes/spr-longs
-;   $CC00  font sede for gtext: copy-charset fills it
+;   $CC00  font sede for text: copy-charset fills it
 ;          explicitly, nothing copies a font by default
 ;   $D000  I/O, as always
 ;   $E000  bitmap, 8000 bytes, under the KERNAL ROM
@@ -49,7 +49,7 @@
 ; clip point by point or span by span. Primitives are
 ; bitmap only (Perekk 2026-12-29): no cell colour is
 ; written by plot/line/rect/fill-rect/circle/ellipse/
-; fill-circle/gtext, exactly like Oscar64. Colour is
+; fill-circle/text, exactly like Oscar64. Colour is
 ; explicit and zonal: color-box fg bg x y w h sets
 ; both colours of every 8x8 cell the pixel rectangle
 ; touches, rounded outward, clipped to the screen.
@@ -77,7 +77,7 @@
 ; every primitive then draws exactly as before.
 ; Honoured by plot (fill bit at the point), line,
 ; rect, circle, ellipse (line pattern), fill-rect,
-; fill-circle, gtext and blit (fill pattern; blit
+; fill-circle, text and blit (fill pattern; blit
 ; source is ANDed with the tile row before its
 ; mode). grab captures raw pixels, clear-graphics
 ; and color-box ignore patterns, and rawplot/
@@ -348,7 +348,7 @@ def map-ram [poke 1 0x30 !<]
 ; --- mode on/off ----------------------------------------
 ; Copy 1024 font bytes (128 glyphs of 8x8, exactly
 ; one bitmap cell each) from src to the fixed font
-; sede GFX_CHARSET, where gtext reads them. Explicit
+; sede GFX_CHARSET, where text reads them. Explicit
 ; by design (Perekk 2026-12-29): entering graphics
 ; copies no font, a program that never prints pays
 ; no copy code, and a custom font is just another
@@ -1612,7 +1612,7 @@ def map-ram [poke 1 0x30 !<]
 ; at the right edge, no wrap. Each glyph overwrites
 ; its cell bitmap only (colour via color-box);
 ; steps one cell (8 bytes) per character.
-'gfx-gtext :['col SNumber 'row SNumber 's String
+'gfx-text :['col SNumber 'row SNumber 's String
   'urow row !n
   if urow < 25 [
     'dst GFX_BITMAP + urow * 320 + col !n * 8
@@ -1955,10 +1955,10 @@ def map-ram [poke 1 0x30 !<]
   gfx-ellipse cx !sn cy !sn rx !sn ry !sn]
 'ellipse :['cx SNumber 'cy SNumber 'rx SNumber 'ry SNumber
   gfx-ellipse cx cy rx ry]
-'gtext :['col Number 'row Number 's String
-  gfx-gtext col !sn row !sn s]
-'gtext :['col SNumber 'row SNumber 's String
-  gfx-gtext col row s]
+'text :['col Number 'row Number 's String
+  gfx-text col !sn row !sn s]
+'text :['col SNumber 'row SNumber 's String
+  gfx-text col row s]
 'blit :['arr array Byte 'x Number 'y Number 'w Number 'h Number
   gfx-blit arr x !sn y !sn w !sn h !sn]
 'blit :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
