@@ -95,8 +95,10 @@ export type UserType = ["usertype", string];
 // resolve only through library overloads. The base travels
 // in the type so sizing and code generation never need to
 // look the declaration up; the declaration itself lives in
-// the definition table (VarDefinitionDerived) and records
-// the file that may wrap/unwrap the representation.
+// the definition table (VarDefinitionDerived). The name is
+// global like every other definition, and the explicit
+// representation casts (!Nome / !Base) may be written
+// anywhere: derive has no file concept.
 export type DerivedBase = "byte" | "sbyte" | "number" | "snumber"
     | "long" | "slong" | "2long" | "s2long";
 export type DerivedType = ["derived", string, DerivedBase];
@@ -679,10 +681,6 @@ export type VarDefinitionDerived = VarDefinitionBase & {
     position: "prefix",
     out: DerivedType,
     base: DerivedBase,
-    // The file that declared the derive: only code written
-    // there may wrap the base representation into the new
-    // type or unwrap it back (!Nome / !Base casts).
-    file: string,
 }
 
 export type VarDefinitionSpec = VarDefinitionValue | VarDefinitionFunction | VarDefinitionStruct | VarDefinitionDerived;

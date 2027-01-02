@@ -3917,9 +3917,8 @@ function typeToDefaultValueCode(varName: String, type: ValueType): string {
         return `'${varName} '[[]]!syntax`;
     }
     if (type[0] === "derived") {
-        // Zero bits of the base, wrapped. The cast is
-        // compiler-fabricated (synthetic provenance at
-        // the use site), not user code forging a value.
+        // Zero bits of the base, wrapped with the explicit
+        // representation cast.
         const zero: Record<string, string> = {
             byte: "0 !<", sbyte: "0 !sb", number: "0", snumber: "0 !sn",
             long: "0 !l", slong: "0 !sl", "2long": "0 !2l", s2long: "0 !s2l",
@@ -7079,12 +7078,7 @@ function expansionDefaultDefinition(
             })();
         const tokens = tokenizer(declareCode, token.loc.filename,
             vocabulary, token.txt.startsWith("__"));
-        tokens.forEach(t => {
-            t.loc = token.loc;
-            if (t.type === "cast_derived") {
-                t.metadata = { loc: token.loc, origin: "synthetic", expansionId: 0 };
-            }
-        });
+        tokens.forEach(t => { t.loc = token.loc; });
         // Group the default declaration in a child of the
         // definition's context: a default that names a user
         // type ('arr array 0 Point) must resolve that type
@@ -12081,7 +12075,6 @@ function registerDeriveType(token: Token, name: string, baseName: string,
         priority: 100,
         internalType: "addr",
         base,
-        file: token.loc.filename,
         reference: []
     };
     cowVarsDefinition(context)[name] = derivedDef;

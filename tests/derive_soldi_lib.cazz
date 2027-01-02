@@ -1,7 +1,7 @@
 ; Toy derived type for the derive probe: Soldi over
-; Long. The representation is private to this file:
-; construction and unwrapping casts live here, user
-; code only sees the operations below.
+; Long. The operations below are the library surface;
+; the explicit representation casts may also be written
+; by user code, derive has no file concept.
 include "lib/std.cazz"
 
 derive Soldi Long

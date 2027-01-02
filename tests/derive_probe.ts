@@ -1,7 +1,6 @@
 // derive probe: a generic nominal type over a core
 // scalar, proved with the toy Soldi over Long in
-// tests/derive_soldi_lib.cazz (construction and
-// unwrapping casts live in that file only) plus local
+// tests/derive_soldi_lib.cazz plus local
 // 2Long/Byte derived types. Identity is nominal
 // everywhere a type shows; representation and value
 // semantics are the base's; operations and print are
@@ -81,10 +80,11 @@ const cases: Case[] = [
     { name: "field access refused", source: `${HEAD}'a soldi 1 !l\nprint a -> raw`, error: "derived type, not a struct" },
     { name: "string cast refused", source: `${HEAD}print [soldi 42 !l] !str`, error: "cannot covert" },
 
-    // Representation casts are the declaring file's privilege.
-    { name: "wrap outside declaring file", source: `${HEAD}'a 42 !l !Soldi`, error: "only be written in the file that declares derive Soldi" },
-    { name: "unwrap outside declaring file", source: `${HEAD}print [soldi 42 !l] !Long`, error: "only be written in the file that declares derive Soldi" },
-    { name: "unwrap abbreviation outside", source: `${HEAD}print [soldi 42 !l] !l`, error: "only be written in the file that declares derive Soldi" },
+    // Representation casts are explicit and may be
+    // written anywhere: derive has no file concept.
+    { name: "wrap outside declaring file", source: `${HEAD}'a 42 !l !Soldi\nprint a`, output: "42 soldi" },
+    { name: "unwrap outside declaring file", source: `${HEAD}print [soldi 42 !l] !Long`, output: "42" },
+    { name: "unwrap abbreviation outside", source: `${HEAD}print [soldi 42 !l] !l`, output: "42" },
     { name: "unknown derived cast", source: `${HEAD}print 42 !l !Pesi`, error: "is not a derived type" },
 
     // Syntax identity: tipo, captures.

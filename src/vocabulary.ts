@@ -721,26 +721,6 @@ function compareSim(simEnv: any, token: Token, op: string) {
     const r = op === "<" ? a < b : op === "<=" ? a <= b : op === "=" ? a === b : op === ">" ? a > b : a >= b;
     simEnv.dataStack.push(r ? 1 : 0);
 }
-// Wrapping a base value into a derived type, or
-// unwrapping it back, is a privilege of the file that
-// declares the derive: the library that owns the type
-// can build it from its representation, user code cannot
-// forge it. Compiler-fabricated defaults (zero bits for a
-// parameter) carry synthetic provenance and are exempt:
-// they are not user code forging a value.
-export function assertDerivedCastFile(token: Token, name: string) {
-    if (token.metadata?.origin === "synthetic"
-        || token.metadata?.origin === "gensym") return;
-    const def = getWordDefinition(token.context, name);
-    if (def?.type !== "derived") {
-        logError(token.loc, `'${token.txt}': '${name}' is not a derived type`);
-        exit();
-    }
-    if (def.file !== token.loc.filename) {
-        logError(token.loc, `'${token.txt}' may only be written in the file that declares derive ${name}: the representation of ${name} is private to that library`);
-        exit();
-    }
-}
 function castInstruction(txt: string, outType: ValueType): Instruction {
     return {
         txt, expectedArity: 1, expectedArityOut: 1, grabFromStack: false,
@@ -751,13 +731,12 @@ function castInstruction(txt: string, outType: ValueType): Instruction {
             const type = getReturnTypeOfAWord(child);
             if (isDerivedType(type)) {
                 // Unwrapping a derived type to its base with
-                // the base cast (!l, !2l, ...) is the same
-                // privilege as !Base: declaring file only.
+                // the base cast (!l, !2l, ...): explicit and
+                // allowed anywhere, like !Base.
                 if (type[2] !== outType) {
-                    logError(child.loc, `'${txt}' cannot unwrap ${humanReadableType(type)}: its representation is ${humanReadableType(type[2])}, write !${type[2] === "2long" ? "2Long" : type[2] === "s2long" ? "S2Long" : humanReadableType(type[2])} in the file that declares derive ${type[1]}`);
+                    logError(child.loc, `'${txt}' cannot unwrap ${humanReadableType(type)}: its representation is ${humanReadableType(type[2])}, write !${type[2] === "2long" ? "2Long" : type[2] === "s2long" ? "S2Long" : humanReadableType(type[2])}`);
                     exit();
                 }
-                assertDerivedCastFile(token, type[1]);
                 return [type];
             }
             if (!(isNumericValueType(type) || type === "bool")) {
@@ -2764,11 +2743,11 @@ export function createVocabulary(): Vocabulary {
         },
         "cast_derived": {
             // !Nome wraps a base value into the derived
-            // type, !Base unwraps it back. Both are the
-            // privilege of the file that declares the
-            // derive. The token text carries the target
-            // name; the vocabulary txt is a sentinel no
-            // source writes, the tokenizer recognises the
+            // type, !Base unwraps it back. Both casts are
+            // explicit and may be written anywhere: derive
+            // has no file concept. The token text carries
+            // the target name; the vocabulary txt is a
+            // sentinel no source writes, the tokenizer recognises the
             // !Capitalised / !2Long shape.
             txt: "!derived",
             expectedArity: 1,
@@ -2788,7 +2767,6 @@ export function createVocabulary(): Vocabulary {
                         logError(child.loc, `'${token.txt}' unwraps a derived type over ${target}, but '${child.txt}' is ${humanReadableType(type)}`);
                         exit();
                     }
-                    assertDerivedCastFile(token, type[1]);
                     return [type];
                 }
                 const def = getWordDefinition(token.context, target);
@@ -2800,7 +2778,6 @@ export function createVocabulary(): Vocabulary {
                     logError(child.loc, `'${token.txt}' wraps a ${humanReadableType(def.base)} representation, but '${child.txt}' is ${humanReadableType(type)}`);
                     exit();
                 }
-                assertDerivedCastFile(token, target);
                 return [type];
             },
             out: token => {
