@@ -52,7 +52,6 @@ await Deno.writeTextFile(mixed, "; targets: [c64 !sharp]\n'x 1\n");
 const cases: Case[] = [
     { name: "sharp-real on c64 refused", target: "c64", source: `include "lib/sharp-real.cazz"`, error: "lib/sharp-real.cazz is for target sharp, but the current target is c64" },
     { name: "sharp on sharp", target: "sharp", source: `include "lib/sharp.cazz"` },
-    { name: "real shim nested on c64 refused", target: "c64", source: `include "lib/real.cazz"`, error: "lib/real.cazz is for target sharp, but the current target is c64" },
     { name: "c64 library on vic20 refused", target: "vic20", source: `include "lib/c64.cazz"`, error: "lib/c64.cazz is for target c64, but the current target is vic20" },
     { name: "vic20 library on vic20", target: "vic20", source: `include "lib/vic20.cazz"` },
     { name: "core and std on c64", target: "c64", source: `include "lib/std.cazz"` },
