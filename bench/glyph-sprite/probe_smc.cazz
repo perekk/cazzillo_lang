@@ -5,7 +5,7 @@
 ; smc grab, smc restore. 100 iterations each.
 ; Then build-glyph-sprite4 cost A/B (100 builds),
 ; glyph-smc-prebuild cost A/B (single, cold-ish).
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
@@ -73,7 +73,7 @@ build-glyph-sprite4 spr-a shape-a colors-a 24 !< 12 !<
 build-glyph-sprite4 spr-b shape-b colors-b 16 !< 16 !<
 build-glyph-sprite base-a shape-a colors-a 12 !< 6 !<
 build-glyph-sprite4 spr-c shape-c colors-c 15 !< 11 !<
-graphics lores
+graphics chunky
 color WHITE
 clear-graphics
 color GREEN

@@ -1,12 +1,12 @@
 ; Size probe: pre-shifted glyph, pure only.
-include "lib/c64-lores.cazz"
-include "lib/c64-lores-glyph.cazz"
+include "lib/c64-chunky.cazz"
+include "lib/c64-chunky-glyph.cazz"
 'spr array 654 Byte
 'bg array 182 Byte
 'shape "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
 'colors "222222222222277777777772733333333337344444444443455555555554666666666666"
 build-glyph-sprite4 spr shape colors 24 !< 12 !<
-graphics lores
+graphics chunky
 blit-mode set
 stamp-glyphs-pre spr 21 !< 15 !<
 blit-mode OR

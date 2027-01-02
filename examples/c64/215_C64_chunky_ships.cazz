@@ -16,7 +16,7 @@
 ; pre-shifts the four parity variants at definition
 ; time, stamp/grab/restore are the generated SMC
 ; words, so compile with --allow-selfmod:
-;   cazz c64 compile 215_C64_lores_ships.cazz
+;   cazz c64 compile 215_C64_chunky_ships.cazz
 ;     --allow-selfmod
 ; Without the flag the include is a compile error
 ; (declared); outside the SMC domain the library
@@ -53,7 +53,7 @@
 ; Border meter: red while working, green while
 ; waiting for the beam or free: the red bands are
 ; the real load, the wait is not work.
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 
 ; Saucer 18x10, one shape, two colour schemes.
 'shape-ship ".......####............########........############....################.####################################.################...##############......####..####.........#......#....."
@@ -197,7 +197,7 @@ build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
 build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
-graphics lores border BLACK background BLACK
+graphics chunky border BLACK background BLACK
 ; Warm-up below stamps/grabs on the screen:
 ; hide the display (border colour only) until
 ; the scene is primed, so no generation shows.

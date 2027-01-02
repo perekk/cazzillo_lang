@@ -1,5 +1,5 @@
 ; targets: [c64]
-; C64 lores glyph software sprites, pure Cazzillo
+; C64 chunky glyph software sprites, pure Cazzillo
 ; (Perekk idea 2026-12-29, promoted from bench to
 ; library 2026-12-30): a sprite is a grid of
 ; quadrant glyphs, one byte per cell, plus a
@@ -7,14 +7,14 @@
 ; as text screen memory, so stamping is a cell
 ; copy and background grab/restore is exact,
 ; colours included. Sits beside the bit-plane
-; blit/grab in lib/c64-lores.cazz, it does not
+; blit/grab in lib/c64-chunky.cazz, it does not
 ; replace it: glyph sprites are native to the
 ; text page and fast at grab/restore, the bit
 ; plane keeps arbitrary quadrant rectangles and
 ; per-parity colour chosen by its builder.
-; Including this file pulls lib/c64-lores.cazz.
+; Including this file pulls lib/c64-chunky.cazz.
 ; ROM-clean: no generated code here; the SMC
-; stamp in lib/c64-lores-smc.cazz builds on this
+; stamp in lib/c64-chunky-smc.cazz builds on this
 ; library behind --allow-selfmod.
 ;
 ; Two sprite forms.
@@ -67,7 +67,7 @@
 ; clipping does not exist to take. Indexed pure
 ; words keep cw*ch (variant dw*dh) <= 255 cells,
 ; the Byte-index domain they were measured in.
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 
 ; --- base form, shift on the fly -----------------
 ; Half merges, mask -> mask: right column moved to
@@ -110,13 +110,13 @@ include "lib/c64-lores.cazz"
         'smask [arr at bi] !<
         'cover 15 !<
         if mode = 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n] band [cover bxor 15 !<]]
               bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n]] bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         inc bi
         if i + 1 !< < cw [inc ci]
@@ -141,13 +141,13 @@ include "lib/c64-lores.cazz"
         'smask either i = 0 !< [glyph-xl at [[arr at bi] !<]] [either i = cw [glyph-xr at [[arr at [bi - 1 !<]] !<]] [[glyph-xr at [[arr at [bi - 1 !<]] !<]] bor [glyph-xl at [[arr at bi] !<]]]]
         'cover either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]
         if mode = 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n] band [cover bxor 15 !<]]
               bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n]] bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         inc bi
         if i + 1 !< < cw [inc ci]
@@ -172,13 +172,13 @@ include "lib/c64-lores.cazz"
         'smask either j = 0 !< [glyph-yt at [[arr at bi] !<]] [either j = ch [glyph-yb at [[arr at [bi - cw]] !<]] [[glyph-yb at [[arr at [bi - cw]] !<]] bor [glyph-yt at [[arr at bi] !<]]]]
         'cover either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]
         if mode = 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n] band [cover bxor 15 !<]]
               bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n]] bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         inc bi
         if i + 1 !< < cw [inc ci]
@@ -211,13 +211,13 @@ include "lib/c64-lores.cazz"
           smask: smask bor [glyph-se at [[arr at bi] !<]]]
         'cover [either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]] band [either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]]
         if mode = 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n] band [cover bxor 15 !<]]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n] band [cover bxor 15 !<]]
               bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n]] bor smask]
           poke caddr + i !n [arr at [total + ci]] !<]
         inc bi
         if i + 1 !< < cw [inc ci]
@@ -311,7 +311,7 @@ include "lib/c64-lores.cazz"
       if [peek shape !addr + qy !n * [cw !n shl 1] + qx !n]
           = 35 !< [
         'cell [qy shr 1] !n * cw !n + [qx shr 1] !n
-        'bit gfx-lores-bits at
+        'bit gfx-chunky-bits at
           [[qy band 1 !<] shl 1 bor [qx band 1 !<]]
         change arr cell [[arr at cell] !<] bor bit
       ]
@@ -321,7 +321,7 @@ include "lib/c64-lores.cazz"
   ]
 ]
 
-; Same readable definition into the lores
+; Same readable definition into the chunky
 ; bit-plane format for a chosen parity: bits
 ; packed MSB-left, then one colour byte per
 ; touched cell using the same main-cell colour
@@ -458,7 +458,7 @@ include "lib/c64-lores.cazz"
     while qx < w [
       if [peek shape !addr + qy !n * w !n + qx !n] = 35 !< [
         'cell [qy shr 1] !n * cw !n + [qx shr 1] !n
-        'bit gfx-lores-bits at
+        'bit gfx-chunky-bits at
           [[qy band 1 !<] shl 1 bor [qx band 1 !<]]
         'celli 4 + cell
         change arr celli [[arr at celli] !<] bor bit
@@ -507,13 +507,13 @@ include "lib/c64-lores.cazz"
           covery: 3 !<]
         'cover coverx band covery
         if mode = 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[[gfx-lores-mask peek addr + i !n] band [cover bxor 15 !<]]
+          poke addr + i !n gfx-chunky-quad at
+            [[[gfx-chunky-mask peek addr + i !n] band [cover bxor 15 !<]]
               bor smask]
           poke caddr + i !n peek [arr !addr + off + cells + idx !n]]
         if mode = 3 !< and smask > 0 !< [
-          poke addr + i !n gfx-lores-quad at
-            [[gfx-lores-mask [peek addr + i !n]] bor smask]
+          poke addr + i !n gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr + i !n]] bor smask]
           poke caddr + i !n peek [arr !addr + off + cells + idx !n]]
         inc i
       ]

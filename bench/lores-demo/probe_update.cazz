@@ -7,7 +7,7 @@
 ; odd-size 15x11 update exercised before the
 ; benches; pattern oracle after restore-all.
 ; 100 iterations, longs at $C800.
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
@@ -62,7 +62,7 @@ build-glyph-sprite4 spr-s2 shape-small col-s2 12 !< 6 !<
 build-glyph-sprite4 spr-a shape-ship col-a 24 !< 12 !<
 build-glyph-sprite4 spr-b shape-ship col-b 24 !< 12 !<
 build-glyph-sprite4 spr-odd shape-odd col-odd 15 !< 11 !<
-graphics lores border BLACK background BLACK
+graphics chunky border BLACK background BLACK
 color WHITE clear-graphics
 blit-mode OR
 pattern

@@ -1,9 +1,9 @@
 ; Size probe: current public blit/grab (Elena
 ; naked fast path plus generic fallback).
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 'spr array 127 Byte
 'bg array 127 Byte
-graphics lores
+graphics chunky
 blit-mode set
 blit spr 21 !< 15 !< 24 !< 12 !<
 blit-mode OR

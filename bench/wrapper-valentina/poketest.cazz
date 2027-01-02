@@ -1,4 +1,4 @@
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'arr array 16 Byte
 'f :['a array Byte 'x Byte
   poke 16 a !addr !<

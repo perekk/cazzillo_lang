@@ -1,10 +1,10 @@
-; Lores 80x50: the same primitive names as hires, separate slim
+; Chunky 80x50: the same primitive names as hires, separate slim
 ; library on the text screen as PETSCII quadrants, Byte
 ; coordinates. Colour is the text model: set `color`, then draw.
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 
 border BLUE
-graphics lores
+graphics chunky
 color YELLOW
 line 0 0 79 49
 line 79 0 0 49

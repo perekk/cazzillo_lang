@@ -1,10 +1,10 @@
 ; targets: [c64]
 ; requires: [selfmod]
 ; reserved: [$02-$1f]
-; Generated-code lores glyph sprites (Marco, Perekk
+; Generated-code chunky glyph sprites (Marco, Perekk
 ; 2026-12-30): the sprite is pre-shifted into the
 ; four parity variants at definition time
-; (build-glyph-sprite4 in lib/c64-lores-glyph.cazz,
+; (build-glyph-sprite4 in lib/c64-chunky-glyph.cazz,
 ; the pure glyph library this file builds on),
 ; so the hot stamp is always an aligned cell copy.
 ; This file generates that copy at runtime into an
@@ -48,7 +48,7 @@
 ; not reentrant: an IRQ handler must not stamp.
 ; Words carry the -smc suffix like hires line-smc /
 ; blit-smc, declared choice coherent with hires.
-include "lib/c64-lores-glyph.cazz"
+include "lib/c64-chunky-glyph.cazz"
 
 'gfx_gsmc_buffer array 14336 Byte
 'gfx-gsmc-suboff array 16 Number
@@ -131,10 +131,10 @@ include "lib/c64-lores-glyph.cazz"
     gfx-gsmc-e2 0x85 !< 10 !<
     gfx-gsmc-e2 0xb1 !< 6 !<
     gfx-gsmc-e1 0xaa !<
-    gfx-gsmc-eabs 0xbd !< gfx-lores-rev !addr
+    gfx-gsmc-eabs 0xbd !< gfx-chunky-rev !addr
     gfx-gsmc-e2 0x05 !< 10 !<
     gfx-gsmc-e1 0xaa !<
-    gfx-gsmc-eabs 0xbd !< gfx-lores-quad !addr
+    gfx-gsmc-eabs 0xbd !< gfx-chunky-quad !addr
     gfx-gsmc-e2 0x91 !< 6 !<
     gfx-gsmc-colour
     gfx-gsmc-e1 0x4c !<
@@ -213,11 +213,11 @@ include "lib/c64-lores-glyph.cazz"
       gfx-gsmc-e2 0x85 !< 10 !<
       gfx-gsmc-e2 0xb1 !< 6 !<
       gfx-gsmc-e1 0xaa !<
-      gfx-gsmc-eabs 0xbd !< gfx-lores-rev !addr
+      gfx-gsmc-eabs 0xbd !< gfx-chunky-rev !addr
       gfx-gsmc-e2 0x29 !< [cover bxor 15] !<
       gfx-gsmc-e2 0x05 !< 10 !<
       gfx-gsmc-e1 0xaa !<
-      gfx-gsmc-eabs 0xbd !< gfx-lores-quad !addr
+      gfx-gsmc-eabs 0xbd !< gfx-chunky-quad !addr
       gfx-gsmc-e2 0x91 !< 6 !<
       gfx-gsmc-colour
       gfx-gsmc-e1 0xc8 !<

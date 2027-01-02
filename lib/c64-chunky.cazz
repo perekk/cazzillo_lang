@@ -1,6 +1,6 @@
 ; targets: [c64]
 ; reserved: [$20-$4f]
-; C64 lores 80x50 text quadrants, separate slim
+; C64 chunky 80x50 text quadrants, separate slim
 ; library (Perekk 2026-12-29): same primitive names
 ; as lib/c64-graphics.cazz hires, but including this
 ; file instead pulls no hires bodies and no runtime
@@ -70,7 +70,7 @@ def LIGHT_GREY 15
   memset 0xd800 peek 646 1000
 ]
 
-; --- lores 80x50 text quadrants -----------------------
+; --- chunky 80x50 text quadrants -----------------------
 ; One text cell is 2x2 quadrant pixels. The quadrant
 ; mask bits are TL=1 TR=2 BL=4 BR=8 and the table maps
 ; a mask to the system-charset screen code whose glyph
@@ -79,13 +79,13 @@ def LIGHT_GREY 15
 ; read-modify-write on the cell: decode the current
 ; code back to a mask (a non-quadrant character decodes
 ; as empty and is replaced), OR the bit, write the code.
-'gfx-lores-quad rom-array Byte [32 126 124 226 123 97 255 236 108 127 225 251 98 252 254 160]
-'gfx-lores-bits rom-array Byte [1 2 4 8]
+'gfx-chunky-quad rom-array Byte [32 126 124 226 123 97 255 236 108 127 225 251 98 252 254 160]
+'gfx-chunky-bits rom-array Byte [1 2 4 8]
 
 ; Reverse decode, code -> mask, non-quadrant = 0.
 ; 256 bytes of table against a search loop in every
 ; plot: the frequency rule, plot is the hot word.
-'gfx-lores-rev rom-array Byte [
+'gfx-chunky-rev rom-array Byte [
   0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
   0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
   0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
@@ -103,12 +103,12 @@ def LIGHT_GREY 15
   0 10 3 0 0 0 0 0 0 0 0 0 7 0 0 0
   0 0 0 0 0 0 0 0 0 0 0 11 13 0 14 6]
 
-'gfx-lores-mask :['code Byte
-  gfx-lores-rev at code
+'gfx-chunky-mask :['code Byte
+  gfx-chunky-rev at code
 ]
 
 ; Cell address from quadrant coordinates, Byte in.
-'gfx-lores-addr :['x Byte 'y Byte
+'gfx-chunky-addr :['x Byte 'y Byte
   'cy [y shr 1] !n
   1024 + [cy shl 5] + [cy shl 3] + [[x shr 1] !n]
 ]
@@ -117,37 +117,37 @@ def LIGHT_GREY 15
 ; coordinates assumed inside 80x50, the rawplot
 ; contract, void like before the pen model so the
 ; raw path pays nothing for colour.
-'gfx-lores-rawplot :['x Byte 'y Byte
-  'addr gfx-lores-addr x y
-  'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
-  poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bit]
+'gfx-chunky-rawplot :['x Byte 'y Byte
+  'addr gfx-chunky-addr x y
+  'bit gfx-chunky-bits at [[y band 1] shl 1 bor [x band 1]]
+  poke addr gfx-chunky-quad at [[gfx-chunky-mask [peek addr]] bor bit]
 ]
 ; Coloured core: quadrant plus the given colour into
 ; the cell, the pen model. Color RAM $D800 sits at a
 ; fixed +54272 from screen $0400. The colour is a
 ; parameter so walks hoist the peek 646 out of their
 ; loop; single plots pass peek 646 directly.
-'gfx-lores-cplot-col :['x Byte 'y Byte 'col Byte
-  'addr gfx-lores-addr x y
-  'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
-  poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bit]
+'gfx-chunky-cplot-col :['x Byte 'y Byte 'col Byte
+  'addr gfx-chunky-addr x y
+  'bit gfx-chunky-bits at [[y band 1] shl 1 bor [x band 1]]
+  poke addr gfx-chunky-quad at [[gfx-chunky-mask [peek addr]] bor bit]
   poke addr + 54272 col
 ]
-'gfx-lores-plot :['x Byte 'y Byte
-  if x < 80 !< and y < 50 !< [gfx-lores-cplot-col x y peek 646]
+'gfx-chunky-plot :['x Byte 'y Byte
+  if x < 80 !< and y < 50 !< [gfx-chunky-cplot-col x y peek 646]
 ]
-'gfx-lores-unplot :['x Byte 'y Byte
+'gfx-chunky-unplot :['x Byte 'y Byte
   if x < 80 !< and y < 50 !< [
-    'addr gfx-lores-addr x y
-    'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
-    poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] band [bit bxor 255]]
+    'addr gfx-chunky-addr x y
+    'bit gfx-chunky-bits at [[y band 1] shl 1 bor [x band 1]]
+    poke addr gfx-chunky-quad at [[gfx-chunky-mask [peek addr]] band [bit bxor 255]]
   ]
 ]
-'gfx-lores-point :['x Byte 'y Byte
+'gfx-chunky-point :['x Byte 'y Byte
   'on false
   if x < 80 !< and y < 50 !< [
-    'bit gfx-lores-bits at [[y band 1] shl 1 bor [x band 1]]
-    on: [[gfx-lores-mask [peek [gfx-lores-addr x y]]] band bit] > 0 !<
+    'bit gfx-chunky-bits at [[y band 1] shl 1 bor [x band 1]]
+    on: [[gfx-chunky-mask [peek [gfx-chunky-addr x y]]] band bit] > 0 !<
   ]
   on
 ]
@@ -162,7 +162,7 @@ def LIGHT_GREY 15
 ; array the caller owns, so several saved cells
 ; nest freely, one array each; a quadrant
 ; rectangle spanning cells is grab-cells-q in
-; lib/c64-lores-glyph.cazz instead. Cell
+; lib/c64-chunky-glyph.cazz instead. Cell
 ; coordinates are 0..39 by 0..24, unchecked, the
 ; rawplot contract. The saved form is the cell
 ; address and its two bytes, so restore does not
@@ -172,7 +172,7 @@ def LIGHT_GREY 15
 'set-cell-mask :['cx Byte 'cy Byte 'mask Byte
     'col Byte
   'addr 1024 + [cy !n * 40] + cx !n
-  poke addr gfx-lores-quad at mask
+  poke addr gfx-chunky-quad at mask
   poke addr + 54272 col]
 'save-cell :['arr array Byte 'cx Byte 'cy Byte
   'addr 1024 + [cy !n * 40] + cx !n
@@ -195,7 +195,7 @@ def LIGHT_GREY 15
   poke base addr !< poke base + 1 [addr shr 8] !<
   poke base + 2 peek addr
   poke base + 3 peek addr + 54272
-  poke addr gfx-lores-quad at mask
+  poke addr gfx-chunky-quad at mask
   poke addr + 54272 col]
 
 ; A vertical domino, 1x2 quadrants at x,y, solid
@@ -217,16 +217,16 @@ def LIGHT_GREY 15
   either [y band 1] = 0 [
     poke base + 6 0 !<
     'mask either [x band 1] = 0 [5 !<] [10 !<]
-    poke addr gfx-lores-quad at mask
+    poke addr gfx-chunky-quad at mask
     poke caddr col] [
     poke base + 6 1 !<
     poke base + 4 peek addr + 40
     poke base + 5 peek caddr + 40
     'top either [x band 1] = 0 [4 !<] [8 !<]
-    poke addr gfx-lores-quad at top
+    poke addr gfx-chunky-quad at top
     poke caddr col
     'bot either [x band 1] = 0 [1 !<] [2 !<]
-    poke addr + 40 gfx-lores-quad at bot
+    poke addr + 40 gfx-chunky-quad at bot
     poke caddr + 40 col]]
 'restore-domino :['arr array Byte
   'base arr !addr
@@ -239,19 +239,19 @@ def LIGHT_GREY 15
     poke caddr + 40 peek base + 5]]
 
 ; Signed entry for the walks: clip, then Byte core.
-'gfx-lores-plot-sn :['x SNumber 'y SNumber
+'gfx-chunky-plot-sn :['x SNumber 'y SNumber
   if x >= 0 and x < 80 and y >= 0 and y < 50 [
-    gfx-lores-cplot-col x !< y !< peek 646
+    gfx-chunky-cplot-col x !< y !< peek 646
   ]
 ]
-'gfx-lores-rawplot-sn :['x SNumber 'y SNumber
+'gfx-chunky-rawplot-sn :['x SNumber 'y SNumber
   if x >= 0 and x < 80 and y >= 0 and y < 50 [
-    gfx-lores-rawplot x !< y !<
+    gfx-chunky-rawplot x !< y !<
   ]
 ]
 
 ; Horizontal span, clipped and clamped, Byte loop.
-'gfx-lores-hline :['x1 SNumber 'x2 SNumber 'y SNumber 'docolor Byte
+'gfx-chunky-hline :['x1 SNumber 'x2 SNumber 'y SNumber 'docolor Byte
   if y >= 0 and y < 50 [
     if x1 > x2 ['t x1 x1: x2 x2: t]
     if x1 < 0 [x1: 0]
@@ -262,27 +262,27 @@ def LIGHT_GREY 15
       'x x1 !<
       if [x band 1 !<] = 1 !< [
         either docolor > 0 !< [
-          gfx-lores-cplot-col x y !< col
+          gfx-chunky-cplot-col x y !< col
         ] [
-          gfx-lores-rawplot x y !<
+          gfx-chunky-rawplot x y !<
         ]
         inc x]
       while x + 1 !< <= x2 !< [
-        'addr gfx-lores-addr x y !<
-        poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        'addr gfx-chunky-addr x y !<
+        poke addr gfx-chunky-quad at [[gfx-chunky-mask [peek addr]] bor bits]
         if docolor > 0 !< [poke addr + 54272 col]
         x: x + 2 !<
       ]
       if x <= x2 !< [
         either docolor > 0 !< [
-          gfx-lores-cplot-col x y !< col
+          gfx-chunky-cplot-col x y !< col
         ] [
-          gfx-lores-rawplot x y !<
+          gfx-chunky-rawplot x y !<
         ]]
     ]
   ]
 ]
-'gfx-lores-vline :['x SNumber 'y1 SNumber 'y2 SNumber
+'gfx-chunky-vline :['x SNumber 'y1 SNumber 'y2 SNumber
   if x >= 0 and x < 80 [
     if y1 > y2 ['t y1 y1: y2 y2: t]
     if y1 < 0 [y1: 0]
@@ -291,20 +291,20 @@ def LIGHT_GREY 15
       'bits either [x band 1] = 0 [5 !<] [10 !<]
       'col peek 646
       'y y1 !<
-      if [y band 1 !<] = 1 !< [gfx-lores-cplot-col x !< y col inc y]
+      if [y band 1 !<] = 1 !< [gfx-chunky-cplot-col x !< y col inc y]
       while y + 1 !< <= y2 !< [
-        'addr gfx-lores-addr x !< y
-        poke addr gfx-lores-quad at [[gfx-lores-mask [peek addr]] bor bits]
+        'addr gfx-chunky-addr x !< y
+        poke addr gfx-chunky-quad at [[gfx-chunky-mask [peek addr]] bor bits]
         poke addr + 54272 col
         y: y + 2 !<
       ]
-      if y <= y2 !< [gfx-lores-cplot-col x !< y col]
+      if y <= y2 !< [gfx-chunky-cplot-col x !< y col]
     ]
   ]
 ]
 
 ; Bresenham, textbook form, clipped point by point.
-'gfx-lores-line-sn :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
+'gfx-chunky-line-sn :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
   'dx gfx-abs [x2 - x1]
   'sx either x1 < x2 [1] [-1]
   'dy 0 - [gfx-abs [y2 - y1]]
@@ -315,9 +315,9 @@ def LIGHT_GREY 15
   'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
   loop 'i' steps [
     either docolor > 0 !< [
-      gfx-lores-plot-sn x y
+      gfx-chunky-plot-sn x y
     ] [
-      gfx-lores-rawplot-sn x y
+      gfx-chunky-rawplot-sn x y
     ]
     'e2 err * 2
     if e2 >= dy [err: err + dy x: x + sx]
@@ -329,7 +329,7 @@ def LIGHT_GREY 15
 ; per-point clip. The rawline twin below is the raw contract:
 ; quadrants only, colour RAM untouched. Same
 ; Bresenham tie-breaking either way.
-'gfx-lores-line-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+'gfx-chunky-line-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
   'dx gfx-abs [x2 !sn - x1 !sn]
   'xup x1 < x2
   'dy 0 - [gfx-abs [y2 !sn - y1 !sn]]
@@ -340,13 +340,13 @@ def LIGHT_GREY 15
   'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
   'col peek 646
   loop 'i' steps [
-    gfx-lores-cplot-col x y col
+    gfx-chunky-cplot-col x y col
     'e2 err * 2
     if e2 >= dy [err: err + dy either xup [inc x] [dec x]]
     if e2 <= dx [err: err + dx either yup [inc y] [dec y]]
   ]
 ]
-'gfx-lores-rawline-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
+'gfx-chunky-rawline-byte :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
   'dx gfx-abs [x2 !sn - x1 !sn]
   'xup x1 < x2
   'dy 0 - [gfx-abs [y2 !sn - y1 !sn]]
@@ -356,61 +356,61 @@ def LIGHT_GREY 15
   'y y1
   'steps either dx >= 0 - dy [dx + 1] [0 - dy + 1]
   loop 'i' steps [
-    gfx-lores-rawplot x y
+    gfx-chunky-rawplot x y
     'e2 err * 2
     if e2 >= dy [err: err + dy either xup [inc x] [dec x]]
     if e2 <= dx [err: err + dx either yup [inc y] [dec y]]
   ]
 ]
-'gfx-lores-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
+'gfx-chunky-line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber 'docolor Byte
   either x1 >= 0 and x1 < 80 and x2 >= 0 and x2 < 80
       and y1 >= 0 and y1 < 50 and y2 >= 0 and y2 < 50 [
     either docolor > 0 !< [
-      gfx-lores-line-byte x1 !< y1 !< x2 !< y2 !<
+      gfx-chunky-line-byte x1 !< y1 !< x2 !< y2 !<
     ] [
-      gfx-lores-rawline-byte x1 !< y1 !< x2 !< y2 !<
+      gfx-chunky-rawline-byte x1 !< y1 !< x2 !< y2 !<
     ]
   ] [
-    gfx-lores-line-sn x1 y1 x2 y2 docolor
+    gfx-chunky-line-sn x1 y1 x2 y2 docolor
   ]
 ]
 
-'gfx-lores-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+'gfx-chunky-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
-    gfx-lores-hline x [x + w - 1] y 1 !<
-    gfx-lores-hline x [x + w - 1] [y + h - 1] 1 !<
-    gfx-lores-vline x y [y + h - 1]
-    gfx-lores-vline [x + w - 1] y [y + h - 1]
+    gfx-chunky-hline x [x + w - 1] y 1 !<
+    gfx-chunky-hline x [x + w - 1] [y + h - 1] 1 !<
+    gfx-chunky-vline x y [y + h - 1]
+    gfx-chunky-vline [x + w - 1] y [y + h - 1]
   ]
 ]
-'gfx-lores-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
+'gfx-chunky-fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
     'row y
     while row < y + h [
       ; Colour once per cell row: the second quadrant
       ; row of a cell pair rewrites the same cells.
       'docolor either row = y or [row band 1] = 0 [1 !<] [0 !<]
-      gfx-lores-hline x [x + w - 1] row docolor
+      gfx-chunky-hline x [x + w - 1] row docolor
       inc row
     ]
   ]
 ]
 
 ; Midpoint circle, same walk as the hires outline.
-'gfx-lores-circle :['cx SNumber 'cy SNumber 'r SNumber
+'gfx-chunky-circle :['cx SNumber 'cy SNumber 'r SNumber
   if r >= 0 [
     'x r
     'y 0
     'err 1 - r
     while x >= y [
-      gfx-lores-plot-sn [cx + x] [cy + y]
-      gfx-lores-plot-sn [cx - x] [cy + y]
-      gfx-lores-plot-sn [cx + x] [cy - y]
-      gfx-lores-plot-sn [cx - x] [cy - y]
-      gfx-lores-plot-sn [cx + y] [cy + x]
-      gfx-lores-plot-sn [cx - y] [cy + x]
-      gfx-lores-plot-sn [cx + y] [cy - x]
-      gfx-lores-plot-sn [cx - y] [cy - x]
+      gfx-chunky-plot-sn [cx + x] [cy + y]
+      gfx-chunky-plot-sn [cx - x] [cy + y]
+      gfx-chunky-plot-sn [cx + x] [cy - y]
+      gfx-chunky-plot-sn [cx - x] [cy - y]
+      gfx-chunky-plot-sn [cx + y] [cy + x]
+      gfx-chunky-plot-sn [cx - y] [cy + x]
+      gfx-chunky-plot-sn [cx + y] [cy - x]
+      gfx-chunky-plot-sn [cx - y] [cy - x]
       inc y
       either err < 0 [
         err: err + y * 2 + 1
@@ -424,25 +424,25 @@ def LIGHT_GREY 15
 
 ; Filled circle, same r+1/2 rule as hires: half width
 ; sqrt(r*r + r - dy*dy) per row span.
-'gfx-lores-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
+'gfx-chunky-fill-circle :['cx SNumber 'cy SNumber 'r SNumber
   if r >= 0 and r < 128 [
     'rr r !n
     'dy 0
     while dy <= r [
       'half [sqrt [rr * rr + rr - dy !n * dy !n]] !sn
-      gfx-lores-hline [cx - half] [cx + half] [cy + dy] 1 !<
-      if dy > 0 [gfx-lores-hline [cx - half] [cx + half] [cy - dy] 1 !<]
+      gfx-chunky-hline [cx - half] [cx + half] [cy + dy] 1 !<
+      if dy > 0 [gfx-chunky-hline [cx - half] [cx + half] [cy - dy] 1 !<]
       inc dy
     ]
   ]
 ]
 
-; Enter lores: standard text page and charset, KERNAL
+; Enter chunky: standard text page and charset, KERNAL
 ; alive, border from the border word, screen cleared
 ; to spaces, color RAM at the current colour. The
 ; background
 ; register is the programmer's and is left alone.
-'gfx-lores-on :[
+'gfx-chunky-on :[
   poke 0xd015 0 !<
   poke 0xd011 0x1b !<
   poke 0xd016 0xc8 !<
@@ -451,7 +451,7 @@ def LIGHT_GREY 15
   poke 0xd020 gfx-border-color
   clear-graphics
 ]
-'gfx-lores-text-on :[
+'gfx-chunky-text-on :[
   poke 0xd015 0 !<
   poke 0xd011 0x1b !<
   poke 0xd016 0xc8 !<
@@ -544,7 +544,7 @@ def LIGHT_GREY 15
 
 ; Floor division by 2 for signed coordinates: cell
 ; column/row of a quadrant, negative included.
-'gfx-lores-floor2 :['v SNumber
+'gfx-chunky-floor2 :['v SNumber
   either v >= 0 [v shr 1] [0 - [[1 - v] shr 1]]
 ]
 
@@ -556,17 +556,17 @@ def LIGHT_GREY 15
 ; mask over two row pointers (top and bottom
 ; quadrant rows of the cell row), no variable shifts
 ; or index arithmetic per quadrant.
-'gfx-lores-blit-generic :['arr array Byte
+'gfx-chunky-blit-generic :['arr array Byte
     'x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
     'stride [[w !n + 7] shr 3]
     'base arr !addr
     'colorbase base + stride * h !n
     'mode gfx-blit-mode-value
-    'cx0 gfx-lores-floor2 x
-    'cx1 gfx-lores-floor2 [x + w - 1]
-    'cy0 gfx-lores-floor2 y
-    'cy1 gfx-lores-floor2 [y + h - 1]
+    'cx0 gfx-chunky-floor2 x
+    'cx1 gfx-chunky-floor2 [x + w - 1]
+    'cy0 gfx-chunky-floor2 y
+    'cy1 gfx-chunky-floor2 [y + h - 1]
     'cw cx1 - cx0 + 1
     if cx0 < 0 [cx0: 0]
     if cx1 > 39 [cx1: 39]
@@ -577,8 +577,8 @@ def LIGHT_GREY 15
       'qx1 either x + w - 1 > 79 [79 !<] [[x + w - 1] !<]
       'qy0 either y < 0 [0 !<] [y !<]
       'qy1 either y + h - 1 > 49 [49 !<] [[y + h - 1] !<]
-      'ci [cy0 - gfx-lores-floor2 y] !n * cw !n
-        + [cx0 - gfx-lores-floor2 x] !n
+      'ci [cy0 - gfx-chunky-floor2 y] !n * cw !n
+        + [cx0 - gfx-chunky-floor2 x] !n
       'addr 1024 + cy0 !n * 40 + cx0 !n
       'col0 cx0 * 2 - x
       'row0 cy0 * 2 - y
@@ -628,7 +628,7 @@ def LIGHT_GREY 15
               if [[peek botright] band mright] > 0 !< [
                 smask: smask bor 8 !<]]
           ]
-          'old gfx-lores-mask [peek addr]
+          'old gfx-chunky-mask [peek addr]
           'nmask old
           if mode = 0 !< [
             nmask: [old band [rmask bxor 255]] bor smask]
@@ -637,7 +637,7 @@ def LIGHT_GREY 15
           if mode = 3 !< [nmask: old bor smask]
           if mode = 4 !< [
             nmask: old band [smask bor [rmask bxor 255]]]
-          poke addr gfx-lores-quad at nmask
+          poke addr gfx-chunky-quad at nmask
           if mode = 0 !< [poke addr + 54272 peek colorbase + ci]
           if mode = 3 !< [
             if smask > 0 !< [poke addr + 54272 peek colorbase + ci]]
@@ -662,16 +662,16 @@ def LIGHT_GREY 15
   ]
 ]
 
-'gfx-lores-grab-generic :['arr array Byte
+'gfx-chunky-grab-generic :['arr array Byte
     'x SNumber 'y SNumber 'w SNumber 'h SNumber
   if w > 0 and h > 0 [
     'stride [[w !n + 7] shr 3]
     'base arr !addr
     'colorbase base + stride * h !n
-    'cx0 gfx-lores-floor2 x
-    'cx1 gfx-lores-floor2 [x + w - 1]
-    'cy0 gfx-lores-floor2 y
-    'cy1 gfx-lores-floor2 [y + h - 1]
+    'cx0 gfx-chunky-floor2 x
+    'cx1 gfx-chunky-floor2 [x + w - 1]
+    'cy0 gfx-chunky-floor2 y
+    'cy1 gfx-chunky-floor2 [y + h - 1]
     'cw cx1 - cx0 + 1
     'ch cy1 - cy0 + 1
     ; Both planes zeroed first: clipped and off-screen
@@ -687,8 +687,8 @@ def LIGHT_GREY 15
       'qx1 either x + w - 1 > 79 [79 !<] [[x + w - 1] !<]
       'qy0 either y < 0 [0 !<] [y !<]
       'qy1 either y + h - 1 > 49 [49 !<] [[y + h - 1] !<]
-      'ci [cy0 - gfx-lores-floor2 y] !n * cw !n
-        + [cx0 - gfx-lores-floor2 x] !n
+      'ci [cy0 - gfx-chunky-floor2 y] !n * cw !n
+        + [cx0 - gfx-chunky-floor2 x] !n
       'addr 1024 + cy0 !n * 40 + cx0 !n
       'col0 cx0 * 2 - x
       'row0 cy0 * 2 - y
@@ -716,7 +716,7 @@ def LIGHT_GREY 15
             mright: 128 !<
             topright: topptr + 1
             botright: botptr + 1]
-          'old gfx-lores-mask [peek addr]
+          'old gfx-chunky-mask [peek addr]
           poke colorbase + ci peek addr + 54272
           if topin [
             if leftin and [old band 1 !<] > 0 !< [
@@ -2544,7 +2544,7 @@ def LIGHT_GREY 15
 ; clipped takes the generic walk. Staging is the
 ; zp zone above, then the naked call (its declared
 ; parameters are the simulator's view of the call).
-'gfx-lores-blit :['arr array Byte
+'gfx-chunky-blit :['arr array Byte
     'x SNumber 'y SNumber 'w SNumber 'h SNumber
   either x >= 0 and y >= 0 and w > 0 and h > 0
       and x + w <= 80 and y + h <= 50 [
@@ -2557,10 +2557,10 @@ def LIGHT_GREY 15
     poke 38 gfx-blit-mode-value
     GFX_LORES_BLIT_FAST
   ] [
-    gfx-lores-blit-generic arr x y w h
+    gfx-chunky-blit-generic arr x y w h
   ]
 ]
-'gfx-lores-grab :['arr array Byte
+'gfx-chunky-grab :['arr array Byte
     'x SNumber 'y SNumber 'w SNumber 'h SNumber
   either x >= 0 and y >= 0 and w > 0 and h > 0
       and x + w <= 80 and y + h <= 50 [
@@ -2572,14 +2572,14 @@ def LIGHT_GREY 15
     poke 37 h !<
     GFX_LORES_GRAB_FAST
   ] [
-    gfx-lores-grab-generic arr x y w h
+    gfx-chunky-grab-generic arr x y w h
   ]
 ]
 
 ; Byte entry: the demo shape, coordinates already
 ; Byte, bounds checked in Byte arithmetic with no
 ; wrap (w against 80-x, never x+w), staging direct.
-'gfx-lores-blit-byte :['arr array Byte
+'gfx-chunky-blit-byte :['arr array Byte
     'x Byte 'y Byte 'w Byte 'h Byte
   either w > 0 !< and h > 0 !< and x < 80 !<
       and y < 50 !< and w <= 80 !< - x
@@ -2593,10 +2593,10 @@ def LIGHT_GREY 15
     poke 38 gfx-blit-mode-value
     GFX_LORES_BLIT_FAST
   ] [
-    gfx-lores-blit-generic arr x !sn y !sn w !sn h !sn
+    gfx-chunky-blit-generic arr x !sn y !sn w !sn h !sn
   ]
 ]
-'gfx-lores-grab-byte :['arr array Byte
+'gfx-chunky-grab-byte :['arr array Byte
     'x Byte 'y Byte 'w Byte 'h Byte
   either w > 0 !< and h > 0 !< and x < 80 !<
       and y < 50 !< and w <= 80 !< - x
@@ -2609,85 +2609,85 @@ def LIGHT_GREY 15
     poke 37 h
     GFX_LORES_GRAB_FAST
   ] [
-    gfx-lores-grab-generic arr x !sn y !sn w !sn h !sn
+    gfx-chunky-grab-generic arr x !sn y !sn w !sn h !sn
   ]
 ]
 
-; --- public overloads, direct lores bodies -----------
+; --- public overloads, direct chunky bodies -----------
 'graphics :['mode Syntax Word
   'name mode/parola !str
-  either name = "'lores'" or name = "lores" [
-    '[gfx-lores-on]
+  either name = "'chunky'" or name = "chunky" [
+    '[gfx-chunky-on]
   ] [
     either name = "'text'" or name = "text" [
-      '[gfx-lores-text-on]
+      '[gfx-chunky-text-on]
     ] [
-      error mode "graphics: in lib/c64-lores.cazz write graphics lores or graphics text"
+      error mode "graphics: in lib/c64-chunky.cazz write graphics chunky or graphics text"
     ]
   ]
 ]
 'plot :['x Number 'y Number
-  if x < 80 and y < 50 [gfx-lores-cplot-col x !< y !< peek 646]]
-'plot :['x SNumber 'y SNumber gfx-lores-plot-sn x y]
-'plot :['x Byte 'y Byte gfx-lores-plot x y]
-'rawplot :['x Number 'y Number gfx-lores-rawplot x !< y !<]
-'rawplot :['x SNumber 'y SNumber gfx-lores-rawplot x !< y !<]
-'rawplot :['x Byte 'y Byte gfx-lores-rawplot x y]
+  if x < 80 and y < 50 [gfx-chunky-cplot-col x !< y !< peek 646]]
+'plot :['x SNumber 'y SNumber gfx-chunky-plot-sn x y]
+'plot :['x Byte 'y Byte gfx-chunky-plot x y]
+'rawplot :['x Number 'y Number gfx-chunky-rawplot x !< y !<]
+'rawplot :['x SNumber 'y SNumber gfx-chunky-rawplot x !< y !<]
+'rawplot :['x Byte 'y Byte gfx-chunky-rawplot x y]
 'unplot :['x Number 'y Number
-  if x < 80 and y < 50 [gfx-lores-unplot x !< y !<]]
+  if x < 80 and y < 50 [gfx-chunky-unplot x !< y !<]]
 'unplot :['x SNumber 'y SNumber
-  if x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-lores-unplot x !< y !<]]
-'unplot :['x Byte 'y Byte gfx-lores-unplot x y]
+  if x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-chunky-unplot x !< y !<]]
+'unplot :['x Byte 'y Byte gfx-chunky-unplot x y]
 'point :['x Number 'y Number
-  either x < 80 and y < 50 [gfx-lores-point x !< y !<] [false]]
+  either x < 80 and y < 50 [gfx-chunky-point x !< y !<] [false]]
 'point :['x SNumber 'y SNumber
-  either x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-lores-point x !< y !<] [false]]
-'point :['x Byte 'y Byte gfx-lores-point x y]
+  either x >= 0 and x < 80 and y >= 0 and y < 50 [gfx-chunky-point x !< y !<] [false]]
+'point :['x Byte 'y Byte gfx-chunky-point x y]
 'line :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn 1 !<]
+  gfx-chunky-line x1 !sn y1 !sn x2 !sn y2 !sn 1 !<]
 'line :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-lores-line x1 y1 x2 y2 1 !<]
+  gfx-chunky-line x1 y1 x2 y2 1 !<]
 'line :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
-  gfx-lores-line-byte x1 y1 x2 y2]
+  gfx-chunky-line-byte x1 y1 x2 y2]
 'rawline :['x1 Number 'y1 Number 'x2 Number 'y2 Number
-  gfx-lores-line x1 !sn y1 !sn x2 !sn y2 !sn 0 !<]
+  gfx-chunky-line x1 !sn y1 !sn x2 !sn y2 !sn 0 !<]
 'rawline :['x1 SNumber 'y1 SNumber 'x2 SNumber 'y2 SNumber
-  gfx-lores-line x1 y1 x2 y2 0 !<]
+  gfx-chunky-line x1 y1 x2 y2 0 !<]
 'rawline :['x1 Byte 'y1 Byte 'x2 Byte 'y2 Byte
-  gfx-lores-rawline-byte x1 y1 x2 y2]
+  gfx-chunky-rawline-byte x1 y1 x2 y2]
 'rect :['x Number 'y Number 'w Number 'h Number
-  gfx-lores-rect x !sn y !sn w !sn h !sn]
+  gfx-chunky-rect x !sn y !sn w !sn h !sn]
 'rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-lores-rect x y w h]
+  gfx-chunky-rect x y w h]
 'rect :['x Byte 'y Byte 'w Byte 'h Byte
-  gfx-lores-rect x !sn y !sn w !sn h !sn]
+  gfx-chunky-rect x !sn y !sn w !sn h !sn]
 'fill-rect :['x Number 'y Number 'w Number 'h Number
-  gfx-lores-fill-rect x !sn y !sn w !sn h !sn]
+  gfx-chunky-fill-rect x !sn y !sn w !sn h !sn]
 'fill-rect :['x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-lores-fill-rect x y w h]
+  gfx-chunky-fill-rect x y w h]
 'fill-rect :['x Byte 'y Byte 'w Byte 'h Byte
-  gfx-lores-fill-rect x !sn y !sn w !sn h !sn]
+  gfx-chunky-fill-rect x !sn y !sn w !sn h !sn]
 'circle :['cx Number 'cy Number 'r Number
-  gfx-lores-circle cx !sn cy !sn r !sn]
+  gfx-chunky-circle cx !sn cy !sn r !sn]
 'circle :['cx SNumber 'cy SNumber 'r SNumber
-  gfx-lores-circle cx cy r]
+  gfx-chunky-circle cx cy r]
 'circle :['cx Byte 'cy Byte 'r Byte
-  gfx-lores-circle cx !sn cy !sn r !sn]
+  gfx-chunky-circle cx !sn cy !sn r !sn]
 'fill-circle :['cx Number 'cy Number 'r Number
-  gfx-lores-fill-circle cx !sn cy !sn r !sn]
+  gfx-chunky-fill-circle cx !sn cy !sn r !sn]
 'fill-circle :['cx SNumber 'cy SNumber 'r SNumber
-  gfx-lores-fill-circle cx cy r]
+  gfx-chunky-fill-circle cx cy r]
 'fill-circle :['cx Byte 'cy Byte 'r Byte
-  gfx-lores-fill-circle cx !sn cy !sn r !sn]
+  gfx-chunky-fill-circle cx !sn cy !sn r !sn]
 'blit :['arr array Byte 'x Number 'y Number 'w Number 'h Number
-  gfx-lores-blit arr x !sn y !sn w !sn h !sn]
+  gfx-chunky-blit arr x !sn y !sn w !sn h !sn]
 'blit :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-lores-blit arr x y w h]
+  gfx-chunky-blit arr x y w h]
 'blit :['arr array Byte 'x Byte 'y Byte 'w Byte 'h Byte
-  gfx-lores-blit-byte arr x y w h]
+  gfx-chunky-blit-byte arr x y w h]
 'grab :['arr array Byte 'x Number 'y Number 'w Number 'h Number
-  gfx-lores-grab arr x !sn y !sn w !sn h !sn]
+  gfx-chunky-grab arr x !sn y !sn w !sn h !sn]
 'grab :['arr array Byte 'x SNumber 'y SNumber 'w SNumber 'h SNumber
-  gfx-lores-grab arr x y w h]
+  gfx-chunky-grab arr x y w h]
 'grab :['arr array Byte 'x Byte 'y Byte 'w Byte 'h Byte
-  gfx-lores-grab-byte arr x y w h]
+  gfx-chunky-grab-byte arr x y w h]

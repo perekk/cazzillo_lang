@@ -11,7 +11,7 @@
 ; Background is a scribble pattern; after the
 ; benches every background is restored, so the
 ; checker can oracle screen+colour 1000/1000.
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
@@ -98,7 +98,7 @@ build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
 build-glyph-sprite4 spr-x1 shape-x1 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x2 shape-x2 col-x 24 !< 18 !<
 build-glyph-sprite4 spr-x3 shape-x3 col-x 24 !< 18 !<
-graphics lores border BLACK background BLACK
+graphics chunky border BLACK background BLACK
 color WHITE clear-graphics
 blit-mode OR
 stamp-glyphs-smc spr-a 0 !< 0 !<

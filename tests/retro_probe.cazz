@@ -287,7 +287,7 @@ if [a2 # > 0] and [[a2 at 0] = "timing"] [
 ; slice 2/5 work.
 close-window
 check "close" true
-graphics lores
+graphics chunky
 
 check "keymap KEY_A" [retro-key-code KEY_A !<] > 0
 check "keymap source xkb" retro-keymap-source = 1
@@ -299,10 +299,10 @@ check "key-down idle" [key-down? KEY_A !<] !
 check "mouse idle" [mouse-x = 0 !sn - 1 !sn] and
   [[mouse-button? 0] !]
 check "joy masks idle" [joy1 = 0 !<] and [joy2 = 0 !<]
-check "lores 80x50" [retro-screen/logical-w] = 80
+check "chunky 80x50" [retro-screen/logical-w] = 80
 color GREEN plot 79 49
-check "lores plot point" [point 79 49] = GREEN !<
-check "lores present" retro-present retro-screen
+check "chunky plot point" [point 79 49] = GREEN !<
+check "chunky present" retro-present retro-screen
 graphics text
 
 either fails = 0 [

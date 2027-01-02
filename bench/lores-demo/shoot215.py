@@ -21,7 +21,7 @@ from PIL import Image
 root = os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", ".."))
 prg = os.path.join(
-    root, "examples/c64/215_C64_lores_ships.prg")
+    root, "examples/c64/215_C64_chunky_ships.prg")
 tag = sys.argv[1] if len(sys.argv) > 1 else "held"
 disp = ":97"
 

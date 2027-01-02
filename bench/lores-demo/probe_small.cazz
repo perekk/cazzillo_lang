@@ -6,7 +6,7 @@
 ; Separate program from probe_frame so small
 ; geometries do not evict demo SMC slots.
 ; 100 iterations, longs at $C800, oracle pattern.
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
@@ -114,7 +114,7 @@ build-glyph-sprite4 spr-s2 shape-small col-s2 12 !< 6 !<
 build-glyph-sprite4 spr-s3 shape-small col-s3 12 !< 6 !<
 build-glyph-sprite4 spr-s4 shape-small col-s4 12 !< 6 !<
 build-glyph-sprite4 spr-p shape-player col-p 16 !< 8 !<
-graphics lores border BLACK background BLACK
+graphics chunky border BLACK background BLACK
 color WHITE clear-graphics
 blit-mode OR
 stamp-glyphs-smc spr-s1 0 !< 0 !<

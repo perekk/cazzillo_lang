@@ -1,11 +1,11 @@
 ; Size probe: glyph mechanism, naked core only
 ; (stamp set/OR, grab-cells, stamp-cells).
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 include "bench/glyph-sprite/glyph_sprite.cazz"
 include "bench/glyph-sprite/glyph_naked.cazz"
 'spr array 144 Byte
 'bg array 182 Byte
-graphics lores
+graphics chunky
 blit-mode set
 stamp-glyphs-fast spr 21 !< 15 !< 12 !< 6 !<
 blit-mode OR

@@ -1406,7 +1406,7 @@ struct Retro [
 ; graphics hires/lores opens the retro window,
 ; graphics text closes it: the C64 mode words
 ; with window semantics declared.
-; graphics hires opens 320x200, graphics lores
+; graphics hires opens 320x200, graphics chunky
 ; the true 80x50 logical framebuffer (Perekk:
 ; dedicated indexed framebuffer, C64 coordinates
 ; and semantics, same nearest scaling; not
@@ -1436,13 +1436,13 @@ struct Retro [
   either name = "'hires'" or name = "hires" [
     '[retro-graphics-mode 320 200]
   ] [
-    either name = "'lores'" or name = "lores" [
+    either name = "'chunky'" or name = "chunky" [
       '[retro-graphics-mode 80 50]
     ] [
       either name = "'text'" or name = "text" [
         '[close-window]
       ] [
-        error mode "graphics: write graphics hires, graphics lores or graphics text"
+        error mode "graphics: write graphics hires, graphics chunky or graphics text"
       ]
     ]
   ]

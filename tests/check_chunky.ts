@@ -1,4 +1,4 @@
-// Lores 80x50 check: one probe program, one compile,
+// Chunky 80x50 check: one probe program, one compile,
 // one VICE warp run, RAM dump compared against an
 // oracle computed here independently of the library:
 // text screen $0400 (1000 bytes) and color RAM $D800
@@ -6,10 +6,10 @@
 // by the probe at $C800 are printed, not asserted.
 //
 // Run: source ~/workspace/cazzillo-test-env/setup.sh
-//      deno run --allow-all tests/check_lores.ts
+//      deno run --allow-all tests/check_chunky.ts
 
 const root = new URL("..", import.meta.url).pathname;
-const tmp = await Deno.makeTempDir({ prefix: "cazz-lores-" });
+const tmp = await Deno.makeTempDir({ prefix: "cazz-chunky-" });
 
 async function run(cmd: string[]): Promise<string> {
   const p = new Deno.Command(cmd[0], {
@@ -24,20 +24,20 @@ async function run(cmd: string[]): Promise<string> {
 
 const compileOut = await run([
   "deno", "run", "--allow-all", "cazz.ts", "c64", "compile",
-  "tests/graphics_lores_probe.cazz",
+  "tests/graphics_chunky_probe.cazz",
 ]);
 console.log(compileOut.trim().split("\n").pop());
-const sym = await Deno.readTextFile(`${root}tests/graphics_lores_probe.sym`);
+const sym = await Deno.readTextFile(`${root}tests/graphics_chunky_probe.sym`);
 const endPrg = sym.match(/^END_PRG\s+([0-9a-fA-F]+)/m);
 if (!endPrg) throw new Error("END_PRG not in sym");
 const viceDir = Deno.env.get("CAZZ_VICE_DIRECTORY");
 if (!viceDir) throw new Error("CAZZ_VICE_DIRECTORY unset: source setup.sh");
-const dump = `${tmp}/lores.bin`;
+const dump = `${tmp}/chunky.bin`;
 const vice = new Deno.Command("xvfb-run", {
   args: [
     "-a", "x64sc", "-console", "-nativemonitor", "-warp", "-pal",
     "-model", "c64", "-sounddev", "dummy", "-autostartprgmode", "1",
-    "-autostart", `${root}tests/graphics_lores_probe.prg`,
+    "-autostart", `${root}tests/graphics_chunky_probe.prg`,
     "-initbreak", `0x${parseInt(endPrg[1], 16).toString(16)}`,
     "-limitcycles", "200000000",
     "-directory", viceDir,
@@ -248,5 +248,5 @@ console.log(`cursor after clear: ${cursor} (want 0,0,0,4), ` +
   `print-after-clear cell: ${mem[51228]} (want 1)`);
 const cursorBad = cursor.join() !== "0,0,0,4" || mem[51228] !== 1;
 if (screenBad || colorBad || mem[51212] !== 1 || cursorBad)
-  throw new Error(`lores oracle FAILED: screen ${screenBad}/1000 color ${colorBad}/1000 cursor ${cursorBad}`);
-console.log("ok   lores oracle screen 1000/1000 color 1000/1000");
+  throw new Error(`chunky oracle FAILED: screen ${screenBad}/1000 color ${colorBad}/1000 cursor ${cursorBad}`);
+console.log("ok   chunky oracle screen 1000/1000 color 1000/1000");

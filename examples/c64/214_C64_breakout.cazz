@@ -1,5 +1,5 @@
 ; Breakout lores 80x50, A/D move paddle. No joystick.
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 'bricks array [1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
  1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
  1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !< 1 !<
@@ -23,7 +23,7 @@ include "lib/c64-lores.cazz"
       color [r + 2]
       fill-rect [c * 8] [6 + r * 3] 7 2]]]]
 'setup :[
-  graphics lores border BLACK background BLACK
+  graphics chunky border BLACK background BLACK
   loop 'i' 50 [change bricks i 1 !<]
   left: 50 pad: 34 bx: 640 !sn by: 704 !sn
   vx: 4 !sn vy: -6 !sn state: 0
@@ -72,7 +72,7 @@ while lives > 0 [play
   either state = 1 [score: score + 100] [
     lives: lives - 1 sid-noise 1 3000
     loop 'i' 40 [wait-frame] sid-off 1 !<]]
-graphics lores border BLACK background BLACK
+graphics chunky border BLACK background BLACK
 color WHITE fill-rect 20 20 40 8 hud
 while key-a = false [wait-frame]
 score: 0 lives: 3

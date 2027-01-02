@@ -1,5 +1,5 @@
 ; Oracle scene only, separate small program.
-include "lib/c64-lores-smc.cazz"
+include "lib/c64-chunky-smc.cazz"
 'shape-a "..........####..................########..............############..........################......####################..#############################..##########..########......######......###.##.......####.......##...#........##........#.............##.....................#..#.........."
 'colors-a "222222222222277777777772733333333337344444444443455555555554666666666666"
 'spr-a array 654 Byte
@@ -11,11 +11,11 @@ include "lib/c64-lores-smc.cazz"
 build-glyph-sprite4 spr-a shape-a colors-a 24 !< 12 !<
 build-glyph-sprite base-a shape-a colors-a 12 !< 6 !<
 build-glyph-sprite4 spr-c shape-c colors-c 15 !< 11 !<
-graphics lores
+graphics chunky
 glyph-smc-prebuild spr-a
 'idx 0
 while idx < 1000 [
-  poke 1024 + idx gfx-lores-quad at [idx band 15] !<
+  poke 1024 + idx gfx-chunky-quad at [idx band 15] !<
   poke 0xd800 + idx [idx % 13 + 1] !<
   inc idx]
 blit-mode OR

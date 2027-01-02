@@ -1,8 +1,8 @@
-; Lores probe: bench first (CIA cycles at $C800),
+; Chunky probe: bench first (CIA cycles at $C800),
 ; then the oracle scene left on the text screen.
-; tests/check_lores.ts mirrors the scene in TS and
+; tests/check_chunky.ts mirrors the scene in TS and
 ; compares screen $0400 and color RAM $D800.
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
   poke addr + 1 [value shr 8 band 255] !<
@@ -21,7 +21,7 @@ include "lib/c64-lores.cazz"
   [65535 !l - tb shl 16] + [65535 !l - ta]]
 
 border BLUE
-graphics lores
+graphics chunky
 color WHITE
 ; bench: 100 deterministic lines
 cia-start

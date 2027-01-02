@@ -35,7 +35,7 @@
 ; grab-cells/stamp-cells copy a cell rectangle
 ; glyphs+colours exactly: background save and
 ; restore for the touched rectangle.
-; Include lib/c64-lores.cazz before this file.
+; Include lib/c64-chunky.cazz before this file.
 
 ; Half merges, mask -> mask: right column moved to
 ; the left, left column to the right, bottom row
@@ -76,13 +76,13 @@
         'smask [arr at bi] !<
         'cover 15 !<
         if mode = 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr] band [cover bxor 15 !<]]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr] band [cover bxor 15 !<]]
               bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr]] bor smask]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr]] bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         inc addr
         inc bi
@@ -106,13 +106,13 @@
         'smask either i = 0 !< [glyph-xl at [[arr at bi] !<]] [either i = cw [glyph-xr at [[arr at [bi - 1]] !<]] [[glyph-xr at [[arr at [bi - 1]] !<]] bor [glyph-xl at [[arr at bi] !<]]]]
         'cover either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]
         if mode = 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr] band [cover bxor 15 !<]]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr] band [cover bxor 15 !<]]
               bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr]] bor smask]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr]] bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         inc addr
         inc bi
@@ -136,13 +136,13 @@
         'smask either j = 0 !< [glyph-yt at [[arr at bi] !<]] [either j = ch [glyph-yb at [[arr at [bi - cw !n]] !<]] [[glyph-yb at [[arr at [bi - cw !n]] !<]] bor [glyph-yt at [[arr at bi] !<]]]]
         'cover either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]
         if mode = 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr] band [cover bxor 15 !<]]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr] band [cover bxor 15 !<]]
               bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr]] bor smask]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr]] bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         inc addr
         inc bi
@@ -174,13 +174,13 @@
           smask: smask bor [glyph-se at [[arr at bi] !<]]]
         'cover [either i = 0 !< [10 !<] [either i = cw [5 !<] [15 !<]]] band [either j = 0 !< [12 !<] [either j = ch [3 !<] [15 !<]]]
         if mode = 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr] band [cover bxor 15 !<]]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr] band [cover bxor 15 !<]]
               bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         if mode = 3 !< and smask > 0 !< [
-          poke addr gfx-lores-quad at
-            [[gfx-lores-mask [peek addr]] bor smask]
+          poke addr gfx-chunky-quad at
+            [[gfx-chunky-mask [peek addr]] bor smask]
           poke addr + 54272 [arr at [total + ci]] !<]
         inc addr
         inc bi
@@ -271,7 +271,7 @@
       if [peek shape !addr + qy !n * [cw !n shl 1] + qx !n]
           = 35 !< [
         'cell [qy shr 1] !n * cw !n + [qx shr 1] !n
-        'bit gfx-lores-bits at
+        'bit gfx-chunky-bits at
           [[qy band 1 !<] shl 1 bor [qx band 1 !<]]
         change arr cell [[arr at cell] !<] bor bit
       ]

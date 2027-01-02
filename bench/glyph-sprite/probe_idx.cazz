@@ -8,8 +8,8 @@
 ; bit-pure restore, glyph set, glyph OR, glyph
 ; grab, glyph restore, Elena set, Elena OR,
 ; Elena grab. 100 iterations each, loop included.
-include "lib/c64-lores.cazz"
-include "lib/c64-lores-glyph.cazz"
+include "lib/c64-chunky.cazz"
+include "lib/c64-chunky-glyph.cazz"
 include "bench/glyph-sprite/glyph_naked.cazz"
 'store-long :['addr Number 'value Long
   poke addr [value band 255] !<
@@ -54,15 +54,15 @@ build-glyph-sprite glyph-b shape-b colors-b 8 !< 8 !<
   build-bit-sprite bit-a shape-a colors-a 12 !< 6 !< ox oy
   blit-mode set
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bit-a x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bit-a x !sn y !sn w !sn h !sn] record
   blit-mode OR
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bit-a x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bit-a x !sn y !sn w !sn h !sn] record
   cia-start loop 'i' 100 [
-    gfx-lores-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
+    gfx-chunky-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
   blit-mode set
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
   cia-start loop 'i' 100 [stamp-glyphs-idx glyph-a x y 12 !< 6 !<] record
   blit-mode OR
   cia-start loop 'i' 100 [stamp-glyphs-idx glyph-a x y 12 !< 6 !<] record
@@ -88,15 +88,15 @@ build-glyph-sprite glyph-b shape-b colors-b 8 !< 8 !<
   build-bit-sprite bit-b shape-b colors-b 8 !< 8 !< ox oy
   blit-mode set
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bit-b x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bit-b x !sn y !sn w !sn h !sn] record
   blit-mode OR
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bit-b x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bit-b x !sn y !sn w !sn h !sn] record
   cia-start loop 'i' 100 [
-    gfx-lores-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
+    gfx-chunky-grab-generic bg-bit x !sn y !sn w !sn h !sn] record
   blit-mode set
   cia-start loop 'i' 100 [
-    gfx-lores-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
+    gfx-chunky-blit-generic bg-bit x !sn y !sn w !sn h !sn] record
   cia-start loop 'i' 100 [stamp-glyphs-idx glyph-b x y 8 !< 8 !<] record
   blit-mode OR
   cia-start loop 'i' 100 [stamp-glyphs-idx glyph-b x y 8 !< 8 !<] record
@@ -115,7 +115,7 @@ build-glyph-sprite glyph-b shape-b colors-b 8 !< 8 !<
   cia-start loop 'i' 100 [grab bg-bit x y w h] record
   blit-mode set]
 
-graphics lores
+graphics chunky
 color WHITE
 clear-graphics
 color GREEN
@@ -133,7 +133,7 @@ bench-b 1 !< 1 !<
 ; a quadrant glyph and a colour from its position.
 'idx 0
 while idx < 1000 [
-  poke 1024 + idx gfx-lores-quad at [idx band 15] !<
+  poke 1024 + idx gfx-chunky-quad at [idx band 15] !<
   poke 0xd800 + idx [idx % 13 + 1] !<
   inc idx]
 ; glyph OR diagonal parity, bit OR same ship and

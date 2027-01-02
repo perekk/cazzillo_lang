@@ -17,7 +17,7 @@ const root = new URL("../..", import.meta.url).pathname;
 // opposite steps sum to twice the centre Y, 28.
 {
   const demo = await Deno.readTextFile(
-    `${root}examples/c64/215_C64_lores_ships.cazz`);
+    `${root}examples/c64/215_C64_chunky_ships.cazz`);
   const table = (name: string) => {
     const m = demo.match(new RegExp(
       `'${name} rom-array Byte \\[([\\s\\S]*?)\\]`));
@@ -50,7 +50,7 @@ for (const src of ["bench/lores-demo/probe_frame.cazz",
     "bench/lores-demo/probe_small.cazz",
     "bench/lores-demo/probe_ad.cazz",
     "bench/lores-demo/probe_trail.cazz",
-    "examples/c64/215_C64_lores_ships.cazz"]) {
+    "examples/c64/215_C64_chunky_ships.cazz"]) {
   console.log((await run(["deno", "run", "--allow-all", "cazz.ts",
     "c64", "compile", src, "--allow-selfmod"]))
     .trim().split("\n").pop());

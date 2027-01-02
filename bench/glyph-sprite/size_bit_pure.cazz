@@ -1,12 +1,12 @@
 ; Size probe: current bit-plane mechanism, pure
 ; generic walk only (set/OR/grab/restore).
-include "lib/c64-lores.cazz"
+include "lib/c64-chunky.cazz"
 include "bench/glyph-sprite/glyph_sprite.cazz"
 'spr array 127 Byte
 'bg array 127 Byte
-graphics lores
+graphics chunky
 blit-mode set
-gfx-lores-blit-generic spr 21 !sn 15 !sn 24 !sn 12 !sn
+gfx-chunky-blit-generic spr 21 !sn 15 !sn 24 !sn 12 !sn
 blit-mode OR
-gfx-lores-blit-generic spr 21 !sn 15 !sn 24 !sn 12 !sn
-gfx-lores-grab-generic bg 21 !sn 15 !sn 24 !sn 12 !sn
+gfx-chunky-blit-generic spr 21 !sn 15 !sn 24 !sn 12 !sn
+gfx-chunky-grab-generic bg 21 !sn 15 !sn 24 !sn 12 !sn
