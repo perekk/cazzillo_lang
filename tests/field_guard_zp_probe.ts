@@ -1,11 +1,11 @@
-// Loop guard on a struct field: while e -> pos < 100
+// Loop guard on a struct field: while e/pos < 100
 // stamps field reads in the body, so a wider test inside
 // (pos < 1000) prunes even when another write keeps the
 // whole-program field interval full; the same test after
 // the loop keeps its compare. A call inside the guard
 // kills the stamp (the record may be aliased into the
 // callee), so the test after the call keeps its compare
-// too. A guarded inc e -> pos joins the field interval
+// too. A guarded inc e/pos joins the field interval
 // at the bound, so the loop test itself becomes a byte
 // compare. Simulator and C64 zp agree, zero fallback.
 // Run: deno run --allow-all tests/field_guard_zp_probe.ts
@@ -40,12 +40,12 @@ const wide = (asm: string) =>
 const stamped = await program("stamped", `include "lib/c64.cazz"
 struct Ent ['pos 0]
 'check :['e Ent 'acc 3
-  e -> pos: acc * 1000
-  e -> pos: 90
-  while e -> pos < 100 [
-    if e -> pos < 1000 [ acc: acc + 1 ]
-    inc e -> pos ]
-  if e -> pos < 1000 [ acc: acc + 2 ]
+  e/pos: acc * 1000
+  e/pos: 90
+  while e/pos < 100 [
+    if e/pos < 1000 [ acc: acc + 1 ]
+    inc e/pos ]
+  if e/pos < 1000 [ acc: acc + 2 ]
   acc]
 'ent new Ent ['pos 0]
 prin check ent prin " DONE"
@@ -56,13 +56,13 @@ check("guard stamp prunes wide field test inside loop",
 // the alias: the stamp dies, both wide tests compare.
 const called = await program("called", `include "lib/c64.cazz"
 struct Ent ['pos 0]
-'bump :['e Ent e -> pos: 5000]
+'bump :['e Ent e/pos: 5000]
 'check :['e Ent 'acc 0
-  while e -> pos < 100 [
+  while e/pos < 100 [
     acc: acc + 1
     bump e
-    if e -> pos < 1000 [ acc: acc + 2 ] ]
-  if e -> pos < 1000 [ acc: acc + 4 ]
+    if e/pos < 1000 [ acc: acc + 2 ] ]
+  if e/pos < 1000 [ acc: acc + 4 ]
   acc]
 'ent new Ent ['pos 90]
 prin check ent prin " DONE"
@@ -74,9 +74,9 @@ check("call inside guard kills field stamp",
 const counted = await program("counted", `include "lib/c64.cazz"
 struct Ent ['pos 0]
 'check :['e Ent 'acc 0
-  while e -> pos < 100 [
-    if e -> pos < 50 [ acc: acc + 1 ]
-    inc e -> pos ]
+  while e/pos < 100 [
+    if e/pos < 50 [ acc: acc + 1 ]
+    inc e/pos ]
   acc]
 'ent new Ent ['pos 0]
 prin check ent prin " DONE"

@@ -79,7 +79,7 @@ print x
 dec x
 print x
 case x [ "1.5" !r [print "case-ok"] else [print "case-bad"] ]
-'mostra :[ 'e Syntax any 't e -> tipo '[print {t}] !syntax ]
+'mostra :[ 'e Syntax any 't e/tipo '[print {t}] !syntax ]
 mostra [x]
 'arr array 2 Real
 zero-array arr

@@ -37,7 +37,7 @@ const body = (setup: string) => `include "lib/c64.cazz"
 struct Box ['arr array 2Long]
 ${setup}
 'acc 0
-foreach [e -> arr] '_' 'v' [
+foreach [e/arr] '_' 'v' [
   if v < 10000000000 !2l [ acc: acc + 1 ]
   if v > 1500000000 !2l [ acc: acc + 10 ] ]
 prin acc prin " DONE"
@@ -55,7 +55,7 @@ check("field binder joins constructions",
     wide(two) === 1, `wide compares: ${wide(two)}`);
 // set_arrow joins: the new value is in range too.
 const setArrow = await program("field-set-arrow", body(
-    `'valsa array [1000000000 !2l 2000000000 !2l]\n'valsb array [1200000000 !2l 2000000000 !2l]\n'e new Box ['arr valsa]\ne -> arr: valsb`),
+    `'valsa array [1000000000 !2l 2000000000 !2l]\n'valsb array [1200000000 !2l 2000000000 !2l]\n'e new Box ['arr valsa]\ne/arr: valsb`),
     "12 DONE");
 check("field binder joins set_arrow",
     wide(setArrow) === 1, `wide compares: ${wide(setArrow)}`);
@@ -67,31 +67,31 @@ check("field binder joins either value",
     wide(either) === 1, `wide compares: ${wide(either)}`);
 // Alias escape changed through the alias proves nothing.
 const alias = await program("field-alias-escape", body(
-    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'a e -> arr\nchange a 0 20000000000 !2l`),
+    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'a e/arr\nchange a 0 20000000000 !2l`),
     "21 DONE");
 check("alias escape proves nothing",
     wide(alias) === 2, `wide compares: ${wide(alias)}`);
 // Mutating pass proves nothing.
 const mutating = await program("field-mutating-pass", body(
-    `'vals array [1000000000 !2l 2000000000 !2l]\n'bump :['x array 2Long change x 0 20000000000 !2l]\n'e new Box ['arr vals]\nbump [e -> arr]`),
+    `'vals array [1000000000 !2l 2000000000 !2l]\n'bump :['x array 2Long change x 0 20000000000 !2l]\n'e new Box ['arr vals]\nbump [e/arr]`),
     "21 DONE");
 check("mutating pass proves nothing",
     wide(mutating) === 2, `wide compares: ${wide(mutating)}`);
 // Read-only pass keeps the proof.
 const readOnly = await program("field-readonly-pass", body(
-    `'vals array [1000000000 !2l 2000000000 !2l]\n'peek1 :['x array 2Long x at 0]\n'e new Box ['arr vals]\nprin [peek1 [e -> arr]] prin " "`,
+    `'vals array [1000000000 !2l 2000000000 !2l]\n'peek1 :['x array 2Long x at 0]\n'e new Box ['arr vals]\nprin [peek1 [e/arr]] prin " "`,
     ).replace('prin acc', 'prin acc'), "1000000000 12 DONE");
 check("read-only pass keeps proof",
     wide(readOnly) === 1, `wide compares: ${wide(readOnly)}`);
 // Stored away and changed through the holder.
 const stored = await program("field-stored-away", body(
-    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'holder array [e -> arr]\nchange [holder at 0] 0 20000000000 !2l`),
+    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'holder array [e/arr]\nchange [holder at 0] 0 20000000000 !2l`),
     "21 DONE");
 check("stored away proves nothing",
     wide(stored) === 2, `wide compares: ${wide(stored)}`);
 // Uninitialised construction poisons the field.
 const uninit = await program("field-uninitialised", body(
-    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'g new Box []\nprin g -> arr # prin " "`),
+    `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]\n'g new Box []\nprin g/arr # prin " "`),
     "0 12 DONE");
 check("uninitialised field proves nothing",
     wide(uninit) === 2, `wide compares: ${wide(uninit)}`);

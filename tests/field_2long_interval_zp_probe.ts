@@ -27,13 +27,13 @@ async function program(name: string, extra: string) {
 struct Ent ['huge 2Long 'shuge S2Long]
 'check :['e Ent 'acc 0 'q 5000000000 !2l 'top 18000000000000000000 !2l
   loop 'i' 10 '[
-    e -> huge: [i % 10] !2l + 7000000000 !2l
-    e -> shuge: [i % 10] !s2l - 7000000000 !s2l
-    if e -> huge < 10000000000 !2l [ acc: acc + 1 ]
-    if e -> shuge > -10000000000 !s2l [ acc: acc + 2 ]
+    e/huge: [i % 10] !2l + 7000000000 !2l
+    e/shuge: [i % 10] !s2l - 7000000000 !s2l
+    if e/huge < 10000000000 !2l [ acc: acc + 1 ]
+    if e/shuge > -10000000000 !s2l [ acc: acc + 2 ]
     if q < 10000000000 !2l [ acc: acc + 4 ]
     if top < 10000000000000000 !2l [ acc: acc + 8 ]
-    if e -> huge > 7000000005 !2l [ acc: acc + 16 ] ]
+    if e/huge > 7000000005 !2l [ acc: acc + 16 ] ]
   ${extra}
   acc]
 'ent new Ent ['huge 7 !2l 'shuge -7 !s2l]

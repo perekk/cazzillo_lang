@@ -76,7 +76,7 @@ const guardSigned = await program("guard-signed",
 check("small change at signed guard index joins inner binder",
     wide(guardSigned) === 1, `wide compares: ${wide(guardSigned)}`);
 const guardField = await program("guard-field",
-    body(`struct Ent ['pos 0]\n${rows}\n'e new Ent ['pos 1]\nwhile e -> pos < 2 [ change [rows at e -> pos] 0 1200000000 !2l inc e -> pos ]`,
+    body(`struct Ent ['pos 0]\n${rows}\n'e new Ent ['pos 1]\nwhile e/pos < 2 [ change [rows at e/pos] 0 1200000000 !2l inc e/pos ]`,
         "inner"), "12 DONE");
 check("small change at field guard index joins inner binder",
     wide(guardField) === 1, `wide compares: ${wide(guardField)}`);

@@ -83,10 +83,10 @@ struct Point [
   'y 4
 ]
 'shift :[inline 'p Point 'd Number
-  p -> x: p -> x + d
+  p/x: p/x + d
 ]
 shift p1 100
-print p1 -> x
+print p1/x
 
 ; struct result from an inlined body
 'make :[inline 'n Number
@@ -97,8 +97,8 @@ print p1 -> x
   q
 ]
 'p2 make 10
-print p2 -> x
-print p2 -> y
+print p2/x
+print p2/y
 
 ; byte and bool results
 'byteinc :[inline 'b Byte b + 1 !<]

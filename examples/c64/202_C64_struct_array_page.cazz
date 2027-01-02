@@ -11,10 +11,10 @@ loop 'i' N '[
     'pos 1000 + i 'life 100 + i 'label i !< 'active true]]
 'sum 0
 loop 'i' N '[
-  sum: sum + [mobs at i] -> pos + [mobs at i] -> life
-    + [mobs at i] -> label !n]
-[mobs at 299] -> life: 777
+  sum: sum + [mobs at i]/pos + [mobs at i]/life
+    + [mobs at i]/label !n]
+[mobs at 299]/life: 777
 print sum
-prin [mobs at 0] -> pos prin " " print [mobs at 299] -> pos
-print [mobs at 299] -> life
+prin [mobs at 0]/pos prin " " print [mobs at 299]/pos
+print [mobs at 299]/life
 print "DONE"

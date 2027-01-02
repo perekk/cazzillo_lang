@@ -12,14 +12,14 @@ struct Ent ['pos Number 'vel SNumber 'big Long]
   loop 'i' 10 '[
     b: n < 100
     if b [ acc: acc + 1 ]
-    b: e -> pos >= 55
+    b: e/pos >= 55
     if b [ acc: acc + 2 ]
-    b: e -> vel < 0 !sn
+    b: e/vel < 0 !sn
     if b [ acc: acc + 4 ]
-    b: e -> big > lg
+    b: e/big > lg
     if b [ acc: acc + 8 ]
-    e -> pos: e -> pos + 1
-    e -> big: e -> big + 1 !l ]
+    e/pos: e/pos + 1
+    e/big: e/big + 1 !l ]
   acc]
 'ent new Ent ['pos 50 'vel -50 !sn 'big 69995 !l]
 prin check ent prin " DONE"

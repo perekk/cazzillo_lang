@@ -49,7 +49,7 @@ function probe(source: string): Result {
 
 const HEAD = `include "lib/std.cazz"
 '? :[infix priority 40 'condizione Syntax Bool 'vero array Syntax any 'sep Syntax any 'falso array Syntax any
-  if [sep -> parola !str = "':'"]! [error sep "?: expected : between the branches"]
+  if [sep/parola !str = "':'"]! [error sep "?: expected : between the branches"]
   '[either [{condizione}] [{vero}] [{falso}]] !syntax]
 'eta 20
 'patente true
@@ -76,7 +76,7 @@ const cases: Case[] = [
     {
         name: "second infix marker macro",
         source: `${HEAD}'tra :[infix priority 40 'v Syntax any 'lo array Syntax any 'sep Syntax any 'hi array Syntax any
-  if [sep -> parola !str = "'..'"]! [error sep "tra: expected .. between the bounds"]
+  if [sep/parola !str = "'..'"]! [error sep "tra: expected .. between the bounds"]
   '[ [{v}] >= [{lo}] and [{v}] <= [{hi}] ] !syntax]
 print eta tra [18] .. [65]`,
     },

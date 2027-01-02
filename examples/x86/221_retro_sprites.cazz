@@ -51,7 +51,7 @@ either retro-connected? r [
     inc t
     wait-blank
     'ev retro-next-event r 0
-    if [[ev -> type] = 2] or [[ev -> type] = 4] or
+    if [[ev/type] = 2] or [[ev/type] = 4] or
        [retro-close-event? r ev] [ open: false ]
   ]
   drop retro-close r

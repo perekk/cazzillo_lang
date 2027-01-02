@@ -34,7 +34,7 @@ spr-longs 'diag' rows
 ]
 'drain :['r Retro
   'ev retro-next-event r 300
-  while [[ev -> type] = 0] ! [
+  while [[ev/type] = 0] ! [
     ev: retro-next-event r 100
   ]
 ]
@@ -48,25 +48,25 @@ retro-plot r 319 199 YELLOW
 retro-fill-rect r 150 90 20 20 GREEN
 check "present" retro-present r
 check "present shm" retro-present-shm = 1
-check "sync" x11-sync [r -> display]
-check "no x error" [x11-last-error-code [r -> display]] = 0
-check "letterbox" [r -> dest-y] > 0
-'d r -> display
+check "sync" x11-sync [r/display]
+check "no x error" [x11-last-error-code [r/display]] = 0
+check "letterbox" [r/dest-y] > 0
+'d r/display
 check "pixel white"
-  [x11-read-pixel d [r -> win] [r -> dest-x]
-    [r -> dest-y]] = x11-color d 255 255 255
+  [x11-read-pixel d [r/win] [r/dest-x]
+    [r/dest-y]] = x11-color d 255 255 255
 check "pixel yellow"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + [r -> dest-w] - 1
-    [r -> dest-y] + [r -> dest-h] - 1] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + [r/dest-w] - 1
+    [r/dest-y] + [r/dest-h] - 1] =
     x11-color d 238 238 119
 check "pixel letterbox black"
-  [x11-read-pixel d [r -> win] 0 0] =
+  [x11-read-pixel d [r/win] 0 0] =
     x11-color d 0 0 0
 check "pixel green"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 160 * [r -> dest-w] / 320
-    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 160 * [r/dest-w] / 320
+    [r/dest-y] + 100 * [r/dest-h] / 200] =
     x11-color d 0 204 85
 retro-palette-set r 42 !< 12 34 56
 check "palette rgb" [retro-palette-rgb r 42 !<] =
@@ -75,9 +75,9 @@ retro-fill-rect r 150 90 20 20 42 !<
 check "present after palette" retro-present r
 check "sync after palette" x11-sync d
 check "pixel redefined"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 160 * [r -> dest-w] / 320
-    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 160 * [r/dest-w] / 320
+    [r/dest-y] + 100 * [r/dest-h] / 200] =
     x11-color d 12 34 56
 
 color RED plot 10 10
@@ -162,9 +162,9 @@ check "color-box zonal"
 check "color-box present" retro-present r
 check "color-box sync" x11-sync d
 check "color-box pixel"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 10 * [r -> dest-w] / 320
-    [r -> dest-y] + 10 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 10 * [r/dest-w] / 320
+    [r/dest-y] + 10 * [r/dest-h] / 200] =
     x11-color d 136 0 0
 background BLACK clear-graphics
 
@@ -189,19 +189,19 @@ check "spr bg collision" [spr-bg-collision? 2] and [[spr-bg-collision? 0] !]
 check "spr present" retro-present r
 check "spr sync" x11-sync d
 check "spr front pixel"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 105 * [r -> dest-w] / 320
-    [r -> dest-y] + 53 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 105 * [r/dest-w] / 320
+    [r/dest-y] + 53 * [r/dest-h] / 200] =
     x11-color d 238 238 119
 check "spr priority pixel"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 105 * [r -> dest-w] / 320
-    [r -> dest-y] + 100 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 105 * [r/dest-w] / 320
+    [r/dest-y] + 100 * [r/dest-h] / 200] =
     x11-color d 0 0 170
 check "spr behind visible"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 105 * [r -> dest-w] / 320
-    [r -> dest-y] + 94 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 105 * [r/dest-w] / 320
+    [r/dest-y] + 94 * [r/dest-h] / 200] =
     x11-color d 0 204 85
 'sum-spr retro-checksum
 spr-move 0 492 50
@@ -216,14 +216,14 @@ check "spr off no collision" [spr-collision? 0] !
 check "spr wrap present" retro-present r
 check "spr wrap sync" x11-sync d
 check "spr wrap pixel"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 2 * [r -> dest-w] / 320
-    [r -> dest-y] + 53 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 2 * [r/dest-w] / 320
+    [r/dest-y] + 53 * [r/dest-h] / 200] =
     x11-color d 238 238 119
 check "spr 255 pixel"
-  [x11-read-pixel d [r -> win]
-    [r -> dest-x] + 285 * [r -> dest-w] / 320
-    [r -> dest-y] + 173 * [r -> dest-h] / 200] =
+  [x11-read-pixel d [r/win]
+    [r/dest-x] + 285 * [r/dest-w] / 320
+    [r/dest-y] + 173 * [r/dest-h] / 200] =
     x11-color d 255 255 255
 spr-virtual-off
 check "spr virtual off present" retro-present r
@@ -232,9 +232,9 @@ background BLACK clear-graphics
 color WHITE plot 160 100
 check "smooth present" retro-present-smooth r
 check "smooth sync" x11-sync d
-'smooth-pix x11-read-pixel d [r -> win]
-  [r -> dest-x] + [r -> dest-w] / 2
-  [r -> dest-y] + [r -> dest-h] / 2
+'smooth-pix x11-read-pixel d [r/win]
+  [r/dest-x] + [r/dest-w] / 2
+  [r/dest-y] + [r/dest-h] / 2
 check "smooth blends" [smooth-pix = 0] ! and
   [[smooth-pix = x11-color d 255 255 255] !]
 check "nearest after smooth" retro-present r
@@ -246,7 +246,7 @@ if [a # > 0] and [[a at 0] = "timing"] [
   while si < 3 [
     'w either si = 0 [1280] [either si = 1 [1000] [777]]
     'h either si = 0 [800] [either si = 1 [700] [555]]
-    drop x11-resize-window d [r -> win] w h
+    drop x11-resize-window d [r/win] w h
     drain r
     't0 now-ms
     'i 0
@@ -285,7 +285,7 @@ check "key-down idle" [key-down? KEY_A !<] !
 check "mouse idle" [retro-mouse-x = 0 !sn - 1 !sn] and
   [[retro-mouse-button? 0] !]
 check "joy masks idle" [joy1 = 0 !<] and [joy2 = 0 !<]
-check "lores 80x50" [retro-screen -> logical-w] = 80
+check "lores 80x50" [retro-screen/logical-w] = 80
 color GREEN plot 79 49
 check "lores plot point" [point 79 49] = GREEN !<
 check "lores present" retro-present retro-screen

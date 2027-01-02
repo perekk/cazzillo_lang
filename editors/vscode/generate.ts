@@ -163,7 +163,7 @@ const grammar = {
         },
         operator: {
             name: "keyword.operator.cazzillo",
-            match: "<=|>=|<>|!=|->|[+\\-*/%=<>!#.]",
+            match: "<=|>=|<>|!=|[+\\-*/%=<>!#.]",
         },
         "type-name": {
             // A capitalised name in use position is a struct or

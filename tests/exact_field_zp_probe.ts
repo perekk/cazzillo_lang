@@ -38,7 +38,7 @@ struct Cfg [
 ]
 ${setup}
 'x [peek 49152] !<
-'y x * e -> k
+'y x * e/k
 prin y prin " DONE"
 `;
 const one = `'e new Cfg [
@@ -52,13 +52,13 @@ const agree = await program("agree", body(`${one}
 'f new Cfg [
   'k 7
 ]
-prin f -> k`), "70 DONE");
+prin f/k`), "70 DONE");
 check("agreeing constructions stay exact",
     !agree.asm.includes("zp_mul_sshift"), "runtime multiply loop emitted");
 // A mutation keeps the general multiply.
 const mutated = await program("mutated", body(`${one}
 'flag [peek 49152] = 0 !<
-if flag [ e -> k: 9 ]`), "0 DONE");
+if flag [ e/k: 9 ]`), "0 DONE");
 check("mutated field keeps general multiply",
     mutated.asm.includes("zp_mul_sshift"), "constant form wrongly used");
 check("exact prg smaller than mutated", exact.prg < mutated.prg,
@@ -68,7 +68,7 @@ const disagree = await program("disagree", body(`${one}
 'f new Cfg [
   'k 9
 ]
-prin f -> k`), "90 DONE");
+prin f/k`), "90 DONE");
 check("disagreeing constructions keep general multiply",
     disagree.asm.includes("zp_mul_sshift"), "constant form wrongly used");
 // A computed poke poisons field exactness.

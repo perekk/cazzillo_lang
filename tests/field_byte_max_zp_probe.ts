@@ -1,8 +1,8 @@
 // Byte maximum for a Byte struct field: the field
 // declaration key joins construction initializers
 // and guarded steps in the same byte-maximum map
-// scalar bytes use, so e -> b: e -> b + k under
-// e -> b < bound keeps the maximum at bound - 1 + k
+// scalar bytes use, so e/b: e/b + k under
+// e/b < bound keeps the maximum at bound - 1 + k
 // and the array index on the field keeps the
 // no-page-carry form. Guard past 127 and unguarded
 // self-plus keep the carry form. Simulator and C64
@@ -41,48 +41,48 @@ struct Box ['b Byte]
 const tail = `'acc 0
 'i 0
 while i < 10 [
-  acc: acc + [arr at e -> b]
+  acc: acc + [arr at e/b]
   inc i ]
 prin acc prin " DONE"
 `;
 const strict = await program("field-strict",
-    `${setup}while n < 30 [\n  if e -> b < 100 [ e -> b: e -> b + 5 !< ]\n  inc n ]\n${tail}`,
+    `${setup}while n < 30 [\n  if e/b < 100 [ e/b: e/b + 5 !< ]\n  inc n ]\n${tail}`,
     "0 DONE");
 check("guarded field self-plus keeps byte maximum",
     !strict.includes("on offset carry"),
     "byte index kept the page-carry form");
 const nonStrict = await program("field-non-strict",
-    `${setup}while e -> b <= 90 [\n  e -> b: e -> b + 5 !< ]\n${tail}`,
+    `${setup}while e/b <= 90 [\n  e/b: e/b + 5 !< ]\n${tail}`,
     "0 DONE");
 check("while-guarded field self-plus keeps byte maximum",
     !nonStrict.includes("on offset carry"),
     "byte index kept the page-carry form");
 const inc = await program("field-inc",
-    `${setup}while n < 30 [\n  if e -> b < 10 [ inc e -> b ]\n  inc n ]\n${tail}`,
+    `${setup}while n < 30 [\n  if e/b < 10 [ inc e/b ]\n  inc n ]\n${tail}`,
     "1100 DONE");
 check("guarded field inc keeps byte maximum",
     !inc.includes("on offset carry"),
     "byte index kept the page-carry form");
 const dec = await program("field-dec",
-    `${setup}while n < 30 [\n  if e -> b >= 10 [ dec e -> b ]\n  inc n ]\n${tail}`,
+    `${setup}while n < 30 [\n  if e/b >= 10 [ dec e/b ]\n  inc n ]\n${tail}`,
     "100 DONE");
 check("guarded field dec keeps byte maximum",
     !dec.includes("on offset carry"),
     "byte index kept the page-carry form");
 const exactSide = await program("field-selfplus-exact",
-    `${setup}'flag [3 < 5]\nwhile n < 30 [\n  if [e -> b < 10] and flag [ e -> b: e -> b + 1 !< ]\n  inc n ]\n${tail}`,
+    `${setup}'flag [3 < 5]\nwhile n < 30 [\n  if [e/b < 10] and flag [ e/b: e/b + 1 !< ]\n  inc n ]\n${tail}`,
     "1100 DONE");
 check("exact-side field self-plus keeps byte maximum",
     !exactSide.includes("on offset carry"),
     "byte index kept the page-carry form");
 const wide = await program("field-wide",
-    `${setup}while n < 30 [\n  if e -> b < 200 [ e -> b: e -> b + 5 !< ]\n  inc n ]\n${tail}`,
+    `${setup}while n < 30 [\n  if e/b < 200 [ e/b: e/b + 5 !< ]\n  inc n ]\n${tail}`,
     "0 DONE");
 check("field guard past 127 keeps page carry",
     wide.includes("on offset carry"),
     "byte index lost the page-carry form");
 const unguarded = await program("field-unguarded",
-    `${setup}while n < 3 [\n  e -> b: e -> b + 1 !<\n  inc n ]\n${tail}`,
+    `${setup}while n < 3 [\n  e/b: e/b + 1 !<\n  inc n ]\n${tail}`,
     "400 DONE");
 check("unguarded field self-plus keeps page carry",
     unguarded.includes("on offset carry"),

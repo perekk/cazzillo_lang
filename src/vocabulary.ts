@@ -385,7 +385,7 @@ function preprocessForeachField(ast: AST, vocabulary: Vocabulary) {
         argExpr = argExpr.childs[0];
     }
     if (argExpr.type !== "word") {
-        // A grouped arrow ([pt -> loc]) reaches
+        // A grouped field path ([pt/loc]) reaches
         // preprocess as an ungrouped block sequence:
         // derive the field type from the struct
         // definition and stamp it on the block, the
@@ -1626,7 +1626,46 @@ export function createVocabulary(): Vocabulary {
                 // accumulate a block declaratively,
                 // campi: '[ {campi} '{nome} {valore} ].
                 const elements: { text: string, metadata: WordMetadata }[] = [];
-                for (const wordToken of token.childs) {
+                for (let wi = 0; wi < token.childs.length; wi++) {
+                    const wordToken = token.childs[wi];
+                    // A flat field path (base, arrow, field
+                    // tokens) is one word element, s/nome:
+                    // a lone "/" element would re-tokenise
+                    // as division when the macro splices.
+                    if (wordToken.type === "arrow"
+                        && elements.length > 0
+                        && wi + 1 < token.childs.length) {
+                        const fieldToken = token.childs[wi + 1];
+                        const field = simEnv.compileTimeMacro
+                            ? materializeTemplateToken(simEnv, fieldToken, token.context)
+                            : {
+                                text: tokenToString(fieldToken),
+                                metadata: bornWordMetadata(simEnv, fieldToken),
+                            };
+                        const base = elements.pop()!;
+                        elements.push({
+                            text: base.text + "/" + field.text,
+                            metadata: base.metadata.segments || field.metadata.segments
+                                ? {
+                                    ...base.metadata,
+                                    segments: [
+                                        ...(base.metadata.segments
+                                            ?? [{ start: 0, end: base.text.length, metadata: base.metadata }]),
+                                        { start: base.text.length, end: base.text.length + 1, metadata: bornWordMetadata(simEnv, wordToken) },
+                                        ...(field.metadata.segments
+                                            ?? [{ start: 0, end: field.text.length, metadata: field.metadata }])
+                                            .map(seg => ({
+                                                ...seg,
+                                                start: seg.start + base.text.length + 1,
+                                                end: seg.end + base.text.length + 1,
+                                            })),
+                                    ],
+                                }
+                                : base.metadata,
+                        });
+                        wi++;
+                        continue;
+                    }
                     const spliced = spliceArrayWordElements(simEnv, wordToken, token.context);
                     if (spliced !== undefined) {
                         elements.push(...spliced);
@@ -2907,7 +2946,10 @@ export function createVocabulary(): Vocabulary {
             sim: () => { },
         },
         "arrow": {
-            txt: "->",
+            // No user spelling of its own: the tokenizer
+            // produces this node from the attached field
+            // path s/nome (the old s -> nome form is gone).
+            txt: "",
             expectedArity: 2,
             expectedArityOut: 1,
             grabFromStack: false,
@@ -2954,7 +2996,7 @@ export function createVocabulary(): Vocabulary {
                     }
                 }
                 if (isDerivedType(structChild.out)) {
-                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with /`);
                     exit();
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
@@ -3062,7 +3104,7 @@ export function createVocabulary(): Vocabulary {
                     }
                 }
                 if (isDerivedType(structChild.out)) {
-                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with /`);
                     exit();
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {
@@ -3125,7 +3167,7 @@ export function createVocabulary(): Vocabulary {
                     exit();
                 }
                 if (isDerivedType(structChild.out)) {
-                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with ->`);
+                    logError(structChild.loc, `'${structChild.txt}' is a derived type, not a struct: it has no fields to read with /`);
                     exit();
                 }
                 if (typeof structChild.out === "string" || isArrayLikeType(structChild.out) || structChild.out[0] === "addr" || structChild.out[0] === "word") {

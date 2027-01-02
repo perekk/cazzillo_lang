@@ -37,12 +37,12 @@ either x11-connected? d [
   'open true
   while open [
     'ev x11-next-event d -1
-    either [ev -> type] = 12 [
+    either [ev/type] = 12 [
       draw
     ] [
-      if [[ev -> type] = 2] or [[ev -> type] = 4] or
-         [[[ev -> type] = 33] and
-          [[ev -> data] = delete]] [
+      if [[ev/type] = 2] or [[ev/type] = 4] or
+         [[[ev/type] = 33] and
+          [[ev/data] = delete]] [
         open: false
       ]
     ]

@@ -52,10 +52,10 @@ struct Box ['pos Number]
 'e new Box ['pos [peek 49152] !n]
 'y 0
 'acc 0
-while e -> pos < 10 [
-  y: either e -> pos < 20 [7] [9]
+while e/pos < 10 [
+  y: either e/pos < 20 [7] [9]
   acc: acc + y
-  inc e -> pos ]
+  inc e/pos ]
 if y < 8 [ acc: acc + 100 ]
 if y > 5 [ acc: acc + 1 ]
 prin acc prin " DONE"

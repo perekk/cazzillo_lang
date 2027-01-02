@@ -1,5 +1,5 @@
 // Foreach over a grouped iterable that reads a
-// parameter: foreach [p] and foreach [p -> arr]
+// parameter: foreach [p] and foreach [p/arr]
 // inside a function. The grouped iterable block is
 // a direct child of the foreach like the body is;
 // the simulator must write the binders only for
@@ -42,7 +42,7 @@ struct Box ['arr array Number]
 'vals array [10 20]
 'e new Box ['arr vals]
 'acc 0
-'run :['p Box foreach [p -> arr] '_' 'v' [ acc: acc + v ] acc]
+'run :['p Box foreach [p/arr] '_' 'v' [ acc: acc + v ] acc]
 prin [run e] prin " DONE"
 `, "30 DONE");
 // Index binder too, and a second call: the scan
@@ -52,7 +52,7 @@ struct Box ['arr array Number]
 'vals array [10 20]
 'e new Box ['arr vals]
 'acc 0
-'run :['p Box foreach [p -> arr] 'i' 'v' [ acc: acc + v + i ] acc]
+'run :['p Box foreach [p/arr] 'i' 'v' [ acc: acc + v + i ] acc]
 prin [run e] prin " " prin [run e] prin " DONE"
 `, "31 62 DONE");
 console.log(failures === 0 ? "FOREACH GROUPED ITERABLE PARAM PROBE ALL OK" : `${failures} FAILURES`);

@@ -60,7 +60,7 @@ check("exact 2long div interval prunes",
 const field = await program("2long-exact-field", `include "lib/c64.cazz"
 struct Box ['big 2Long]
 'e new Box ['big [either 3 < 5 [3000000000 !2l] [9 !2l]]]
-'y [e -> big] shr 1 !2l
+'y [e/big] shr 1 !2l
 'acc 0
 if y < 2000000000 !2l [ acc: acc + 1 ]
 if y > 1000000000 !2l [ acc: acc + 10 ]

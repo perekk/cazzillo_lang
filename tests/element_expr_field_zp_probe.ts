@@ -3,7 +3,7 @@
 // join the field construction values and element
 // writes through the field, and an escaped field
 // or alias joins through the alias group, so a
-// binder over [[e -> rows] at 0] prunes like a
+// binder over [[e/rows] at 0] prunes like a
 // binder over [outer at 0]. A change storing a
 // wide inner array through the field widens, a
 // stored-away field proves nothing. Simulator and
@@ -48,26 +48,26 @@ const src = `'inner array [1000000000 !2l 2000000000 !2l]
 'outer array [inner]
 'e new Box ['rows outer]`;
 const field = await program("inner-through-field",
-    body(src, "[[e -> rows] at 0]"), "12 DONE");
+    body(src, "[[e/rows] at 0]"), "12 DONE");
 check("inner array through field prunes",
     wide(field) === 1, `wide compares: ${wide(field)}`);
 const alias = await program("inner-through-alias",
-    body(`${src}\n'a e -> rows`, "[a at 0]"), "12 DONE");
+    body(`${src}\n'a e/rows`, "[a at 0]"), "12 DONE");
 check("inner array through alias of field prunes",
     wide(alias) === 1, `wide compares: ${wide(alias)}`);
 const literal = await program("inner-literal-field",
     body(`'e new Box ['rows [array [[array [1000000000 !2l 2000000000 !2l]]]]]`,
-        "[[e -> rows] at 0]"), "12 DONE");
+        "[[e/rows] at 0]"), "12 DONE");
 check("inner array through literal field prunes",
     wide(literal) === 1, `wide compares: ${wide(literal)}`);
 const changed = await program("change-inner-through-field",
-    body(`${src}\n'wide-inner array [20000000000 !2l 21000000000 !2l]\nchange [e -> rows] 0 wide-inner`,
-        "[[e -> rows] at 0]"), "20 DONE");
+    body(`${src}\n'wide-inner array [20000000000 !2l 21000000000 !2l]\nchange [e/rows] 0 wide-inner`,
+        "[[e/rows] at 0]"), "20 DONE");
 check("wide inner stored through field widens",
     wide(changed) === 2, `wide compares: ${wide(changed)}`);
 const stored = await program("field-stored-away-inner",
-    body(`${src}\n'holder array [e -> rows]\n'wide-inner array [20000000000 !2l 21000000000 !2l]\nchange [holder at 0] 0 wide-inner`,
-        "[[e -> rows] at 0]"), "20 DONE");
+    body(`${src}\n'holder array [e/rows]\n'wide-inner array [20000000000 !2l 21000000000 !2l]\nchange [holder at 0] 0 wide-inner`,
+        "[[e/rows] at 0]"), "20 DONE");
 check("stored away field proves nothing",
     wide(stored) === 2, `wide compares: ${wide(stored)}`);
 console.log(failures === 0 ? "ELEMENT EXPR FIELD ZP PROBE ALL OK" : `${failures} FAILURES`);

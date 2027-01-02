@@ -81,9 +81,9 @@ struct Box ['pos Number]
 'v 0
 'acc 0
 while v < 10 [
-  if [e -> pos > 10] or [either v < 20 [false] [true]] [ dec e -> pos ]
+  if [e/pos > 10] or [either v < 20 [false] [true]] [ dec e/pos ]
   inc v ]
-if e -> pos >= 10 [ acc: acc + 1 ]
+if e/pos >= 10 [ acc: acc + 1 ]
 prin acc prin " DONE"
 `, "1 DONE");
 check("field dec under or either-stamp prunes tail test",

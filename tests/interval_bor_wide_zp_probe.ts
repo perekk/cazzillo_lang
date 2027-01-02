@@ -11,9 +11,9 @@ Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['big Long 'pos Number]
 'check :['e Ent 'acc 0 'lg 70000 !l
   loop 'i' 10 '[
-    acc: acc + [e -> big bor lg] !n
-    acc: acc + [e -> big bxor lg] !n
-    e -> big: e -> big + 3 !l ]
+    acc: acc + [e/big bor lg] !n
+    acc: acc + [e/big bxor lg] !n
+    e/big: e/big + 3 !l ]
   acc]
 'ent new Ent ['big 69995 !l 'pos 50]
 prin check ent prin " DONE"

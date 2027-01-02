@@ -12,13 +12,13 @@ struct Ent ['flags Number 'life Byte]
   loop 'i' 100 '[ flags: flags + 17
     if [flags band 0x30] = 0 [ acc: acc + 1 ]
     if [flags band 0xff0f] > 0 [ acc: acc + 2 ]
-    if [e -> flags band 0x0f00] = 0 [ acc: acc + 4 ]
-    b: [e -> flags band 0x30] = 0
+    if [e/flags band 0x0f00] = 0 [ acc: acc + 4 ]
+    b: [e/flags band 0x30] = 0
     if b [ acc: acc + 8 ]
     b: [flags band 0xff00] > 0
     if b [ acc: acc + 16 ]
     if bit flags [ acc: acc + 32 ]
-    e -> flags: e -> flags + 256 ]
+    e/flags: e/flags + 256 ]
   acc]
 'ent new Ent ['flags 0x1200 'life 7 !<]
 prin check ent prin " DONE"

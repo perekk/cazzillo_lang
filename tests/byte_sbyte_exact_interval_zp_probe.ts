@@ -50,8 +50,8 @@ const byteField = await program("byte-field-cast", `include "lib/c64.cazz"
 struct Box ['b Byte]
 'e new Box ['b [either 3 < 5 [7 !<] [200 !<]]]
 'acc 0
-if [e -> b !n] < 8 [ acc: acc + 1 ]
-if [e -> b !n] > 6 [ acc: acc + 10 ]
+if [e/b !n] < 8 [ acc: acc + 1 ]
+if [e/b !n] > 6 [ acc: acc + 10 ]
 prin acc prin " DONE"
 `, "11 DONE");
 check("exact byte field cast interval prunes",

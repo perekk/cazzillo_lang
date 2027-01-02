@@ -58,7 +58,7 @@ const decInterval = await program("dec-or-interval",
 check("dec or interval-false side proves lo",
     !decInterval.includes("against #5"), "x < 5 compare stayed live");
 const decField = await program("dec-or-exact-field",
-    `${setup}struct Box ['b Bool]\n'e new Box ['b [9 < 1]]\nwhile n < 30 [\n  if [x > 10] or [e -> b] [ dec x ]\n  inc n ]\n${tail}`,
+    `${setup}struct Box ['b Bool]\n'e new Box ['b [9 < 1]]\nwhile n < 30 [\n  if [x > 10] or [e/b] [ dec x ]\n  inc n ]\n${tail}`,
     "1 DONE");
 check("dec or exact-false field proves lo",
     !decField.includes("against #5"), "x < 5 compare stayed live");

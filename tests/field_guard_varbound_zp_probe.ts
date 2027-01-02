@@ -1,5 +1,5 @@
 // Loop guard on a struct Long field with a variable
-// bound: while e -> big < lim stamps field reads once
+// bound: while e/big < lim stamps field reads once
 // lim's interval is proven, and the stamped read passed
 // to a callee carries its bound into the parameter join,
 // so the callee's wider test prunes. An unproven bound
@@ -39,10 +39,10 @@ struct Ent ['big Long]
   if v < 100000 !l [ acc: acc + 1 ]
   acc]
 'check :['e Ent 'lim Long 'acc 0
-  e -> big: acc * 1000 !l
-  while e -> big < lim [
-    acc: acc + test e -> big
-    e -> big: e -> big + 10000 !l ]
+  e/big: acc * 1000 !l
+  while e/big < lim [
+    acc: acc + test e/big
+    e/big: e/big + 10000 !l ]
   acc]
 'ent new Ent ['big 0 !l]
 prin check ent ${limArg} prin " DONE"

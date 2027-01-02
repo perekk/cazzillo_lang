@@ -144,10 +144,10 @@ struct XEvent [
 ]
 
 'x11-connected? :['d XDisplay
-  [d -> reason] = ""
+  [d/reason] = ""
 ]
-'x11-error :['d XDisplay d -> reason ]
-'x11-last-error-code :['d XDisplay d -> last-error-code ]
+'x11-error :['d XDisplay d/reason ]
+'x11-last-error-code :['d XDisplay d/last-error-code ]
 
 ; Internal: a fresh String of n zero bytes, the
 ; packed buffer requests are built in. Built by
@@ -198,7 +198,7 @@ struct XEvent [
   'got 0
   'failed false
   while [got < n] and [failed !] [
-    'raw socket-recv-into [d -> sock] buf
+    'raw socket-recv-into [d/sock] buf
       off + got n - got
     either raw = 0 [
       failed: true
@@ -229,48 +229,48 @@ struct XEvent [
 ; both ways on an event flood, and every old
 ; queue string escaped and was never freed.
 'x11-queue-event :['d XDisplay 'pkt String
-  if [d -> queue-head] + [d -> queue-len] + 32
-      > [d -> queue] # [
-    either [d -> queue-len] + 32 <= [d -> queue] # [
-      drop os-copy-block [d -> queue] !addr
-        [d -> queue] !addr + [d -> queue-head]
-        [d -> queue-len]
-      d -> queue-head: 0
+  if [d/queue-head] + [d/queue-len] + 32
+      > [d/queue] # [
+    either [d/queue-len] + 32 <= [d/queue] # [
+      drop os-copy-block [d/queue] !addr
+        [d/queue] !addr + [d/queue-head]
+        [d/queue-len]
+      d/queue-head: 0
     ] [
-      'cap either [d -> queue] # * 2 > 1024 [
-        [d -> queue] # * 2
+      'cap either [d/queue] # * 2 > 1024 [
+        [d/queue] # * 2
       ] [
         1024
       ]
-      if cap < [d -> queue-len] + 32 [
-        cap: [d -> queue-len] + 32
+      if cap < [d/queue-len] + 32 [
+        cap: [d/queue-len] + 32
       ]
       'bigger x11-zeros cap
       drop os-copy-block bigger !addr
-        [d -> queue] !addr + [d -> queue-head]
-        [d -> queue-len]
-      d -> queue: bigger
-      d -> queue-head: 0
+        [d/queue] !addr + [d/queue-head]
+        [d/queue-len]
+      d/queue: bigger
+      d/queue-head: 0
     ]
   ]
   drop os-copy-block
-    [d -> queue] !addr + [d -> queue-head]
-      + [d -> queue-len]
+    [d/queue] !addr + [d/queue-head]
+      + [d/queue-len]
     pkt !addr 32
-  d -> queue-len: [d -> queue-len] + 32
+  d/queue-len: [d/queue-len] + 32
   true
 ]
 
 ; Internal: send one request buffer whole.
 'x11-send :['d XDisplay 'buf String
-  socket-send [d -> sock] buf
+  socket-send [d/sock] buf
 ]
 
 ; Internal: allocate a resource id from the
 ; server-granted base/mask range.
 'x11-new-id :['d XDisplay
-  'id [d -> rid-base] bor [d -> rid-next]
-  d -> rid-next: [d -> rid-next] + 1
+  'id [d/rid-base] bor [d/rid-next]
+  d/rid-next: [d/rid-next] + 1
   id
 ]
 
@@ -422,15 +422,15 @@ struct XEvent [
 ; skipping whole screens; a screen beyond the
 ; server's count leaves the first, declared.
 'x11-parse-setup :['d XDisplay 'body String 'screen Number
-  d -> rid-base: x11-get body 4 4
-  d -> rid-mask: x11-get body 8 4
-  d -> rid-next: 0
+  d/rid-base: x11-get body 4 4
+  d/rid-mask: x11-get body 8 4
+  d/rid-next: 0
   'vendor-len x11-get body 16 2
-  d -> max-request: x11-get body 18 2
+  d/max-request: x11-get body 18 2
   'num-screens [peek [body !addr + 20]] !n
   'num-formats [peek [body !addr + 21]] !n
-  d -> min-keycode: [peek [body !addr + 26]] !n
-  d -> max-keycode: [peek [body !addr + 27]] !n
+  d/min-keycode: [peek [body !addr + 26]] !n
+  d/max-keycode: [peek [body !addr + 27]] !n
   'off 32
   off: off + [vendor-len + 3] / 4 * 4
   'fmt-off off
@@ -447,13 +447,13 @@ struct XEvent [
     'root-depth [peek [body !addr + off + 38]] !n
     'num-depths [peek [body !addr + off + 39]] !n
     if s = want [
-      d -> root: root
-      d -> white: white
-      d -> black: black
-      d -> screen-w: w
-      d -> screen-h: h
-      d -> root-visual: visual
-      d -> depth: root-depth
+      d/root: root
+      d/white: white
+      d/black: black
+      d/screen-w: w
+      d/screen-h: h
+      d/root-visual: visual
+      d/depth: root-depth
     ]
     off: off + 40
     'di 0
@@ -465,9 +465,9 @@ struct XEvent [
       while vi < num-visuals [
         if [s = want] and [dep = root-depth] and
            [ [x11-get body off 4] = visual] [
-          d -> red-mask: x11-get body off + 8 4
-          d -> green-mask: x11-get body off + 12 4
-          d -> blue-mask: x11-get body off + 16 4
+          d/red-mask: x11-get body off + 8 4
+          d/green-mask: x11-get body off + 12 4
+          d/blue-mask: x11-get body off + 16 4
         ]
         off: off + 24
         inc vi
@@ -479,10 +479,10 @@ struct XEvent [
   'fi 0
   while fi < num-formats [
     if [peek [body !addr + fmt-off + fi * 8]] !n =
-        [d -> depth] [
-      d -> format-bpp:
+        [d/depth] [
+      d/format-bpp:
         [peek [body !addr + fmt-off + fi * 8 + 1]] !n
-      d -> format-pad:
+      d/format-pad:
         [peek [body !addr + fmt-off + fi * 8 + 2]] !n
     ]
     inc fi
@@ -513,7 +513,7 @@ struct XEvent [
     tcp-connect host 6000 + x11-display-number
   ]
   either socket-open? sock [
-    d -> sock: sock
+    d/sock: sock
     'cookie x11-cookie x11-display-number
     'auth-name either cookie # > 0 [
       "MIT-MAGIC-COOKIE-1"
@@ -531,37 +531,37 @@ struct XEvent [
     either sent [
       'head x11-read-exact d 8
       either head # < 8 [
-        d -> reason: "x11: server closed the handshake"
+        d/reason: "x11: server closed the handshake"
       ] [
         'status [peek head !addr] !n
         'extra x11-get head 6 2
         'body x11-read-exact d extra * 4
         either body # < extra * 4 [
-          d -> reason: "x11: short setup reply"
+          d/reason: "x11: short setup reply"
         ] [
           either status = 1 [
             x11-parse-setup d body x11-display-screen
           ] [
             either status = 0 [
               'reason-len [peek [head !addr + 1]] !n
-              d -> reason: "x11: " .
+              d/reason: "x11: " .
                 x11-sub body 0 reason-len
             ] [
-              d -> reason:
+              d/reason:
                 "x11: authenticate demanded, unsupported"
             ]
           ]
         ]
       ]
     ] [
-      d -> reason: "x11: handshake send failed"
+      d/reason: "x11: handshake send failed"
     ]
   ] [
-    d -> reason: "x11: cannot connect to " . name
+    d/reason: "x11: cannot connect to " . name
   ]
-  if [d -> reason] # > 0 [
-    if socket-open? [d -> sock] [
-      drop socket-close [d -> sock]
+  if [d/reason] # > 0 [
+    if socket-open? [d/sock] [
+      drop socket-close [d/sock]
     ]
   ]
   d
@@ -578,8 +578,8 @@ struct XEvent [
 ]
 
 'x11-close :['d XDisplay
-  either socket-open? [d -> sock] [
-    socket-close [d -> sock]
+  either socket-open? [d/sock] [
+    socket-close [d/sock]
   ] [
     false
   ]
@@ -617,9 +617,9 @@ struct XEvent [
   ]
 ]
 'x11-color :['d XDisplay 'r Number 'g Number 'b Number
-  [x11-channel [d -> red-mask] r]
-    bor [x11-channel [d -> green-mask] g]
-    bor [x11-channel [d -> blue-mask] b]
+  [x11-channel [d/red-mask] r]
+    bor [x11-channel [d/green-mask] g]
+    bor [x11-channel [d/blue-mask] b]
 ]
 
 ; ----------------------------------------------------------------
@@ -645,19 +645,19 @@ struct XEvent [
     'win x11-new-id d
     'req x11-zeros 40
     poke req !addr 1 !<
-    poke [req !addr + 1] [d -> depth] !<
+    poke [req !addr + 1] [d/depth] !<
     x11-put req 2 10 2
     x11-put req 4 win 4
-    x11-put req 8 [d -> root] 4
+    x11-put req 8 [d/root] 4
     x11-put req 12 0 2
     x11-put req 14 0 2
     x11-put req 16 w 2
     x11-put req 18 h 2
     x11-put req 20 0 2
     x11-put req 22 1 2
-    x11-put req 24 [d -> root-visual] 4
+    x11-put req 24 [d/root-visual] 4
     x11-put req 28 2050 4
-    x11-put req 32 [d -> black] 4
+    x11-put req 32 [d/black] 4
     x11-put req 36 163919 4
     drop x11-send d req
     win
@@ -676,7 +676,7 @@ struct XEvent [
     'pix x11-new-id d
     'req x11-zeros 16
     poke req !addr 53 !<
-    poke [req !addr + 1] [d -> depth] !<
+    poke [req !addr + 1] [d/depth] !<
     x11-put req 2 4 2
     x11-put req 4 pix 4
     x11-put req 8 drawable 4
@@ -797,12 +797,12 @@ struct XEvent [
 ; and scanline pad are server facts, never
 ; assumed. 0 when the format is unknown.
 'x11-image-row-bytes :['d XDisplay 'w Number
-  either [[d -> format-bpp] = 0] or
-      [[d -> format-pad] = 0] [
+  either [[d/format-bpp] = 0] or
+      [[d/format-pad] = 0] [
     0
   ] [
-    'bits w * [d -> format-bpp]
-    'pad d -> format-pad
+    'bits w * [d/format-bpp]
+    'pad d/format-pad
     [bits + pad - 1] / pad * pad / 8
   ]
 ]
@@ -817,8 +817,8 @@ struct XEvent [
     'x Number 'y Number 'w Number 'h Number
     'data String
   'row x11-image-row-bytes d w
-  'limit either [d -> max-request] > 0 [
-    [d -> max-request] * 4
+  'limit either [d/max-request] > 0 [
+    [d/max-request] * 4
   ] [
     262140
   ]
@@ -843,7 +843,7 @@ struct XEvent [
       x11-put req 16 x % 65536 2
       x11-put req 18 y + done % 65536 2
       poke [req !addr + 20] 0 !<
-      poke [req !addr + 21] [d -> depth] !<
+      poke [req !addr + 21] [d/depth] !<
       'body x11-pad4 x11-sub data done * row bytes
       ok: x11-send d req . body
       done: done + chunk
@@ -889,7 +889,7 @@ struct XEvent [
 ; its extra length in words at offset 4 and is
 ; read whole; events and errors are 32 bytes.
 'x11-read-packet :['d XDisplay 'timeout Number
-  either socket-readable? [d -> sock] timeout [
+  either socket-readable? [d/sock] timeout [
     'head x11-read-exact d 32
     either head # < 32 [
       ""
@@ -921,9 +921,9 @@ struct XEvent [
 ; and queue it as an event, so it is both visible
 ; in the fields and delivered in order.
 'x11-note-error :['d XDisplay 'pkt String
-  d -> last-error-code: [peek [pkt !addr + 1]] !n
-  d -> last-error-seq: x11-get pkt 2 2
-  d -> last-error-bad: x11-get pkt 4 4
+  d/last-error-code: [peek [pkt !addr + 1]] !n
+  d/last-error-seq: x11-get pkt 2 2
+  d/last-error-bad: x11-get pkt 4 4
   drop x11-queue-event d pkt
 ]
 
@@ -932,9 +932,9 @@ struct XEvent [
 ; timeout passes or the connection closes. A
 ; reply stashed by x11-next-event is taken first.
 'x11-wait-reply :['d XDisplay 'timeout Number
-  either [d -> reply] # > 0 [
-    'stash d -> reply
-    d -> reply: ""
+  either [d/reply] # > 0 [
+    'stash d/reply
+    d/reply: ""
     stash
   ] [
     'out ""
@@ -1099,12 +1099,12 @@ struct XEvent [
 ; reports what each keycode means on the
 ; current layout, groups included.
 'x11-xkb-get-map :['d XDisplay
-  if [d -> xkb-opcode] = 0 [
-    d -> xkb-opcode:
+  if [d/xkb-opcode] = 0 [
+    d/xkb-opcode:
       x11-query-extension d "XKEYBOARD"
-    if [d -> xkb-opcode] > 0 [
+    if [d/xkb-opcode] > 0 [
       'use x11-zeros 8
-      poke use !addr [d -> xkb-opcode] !<
+      poke use !addr [d/xkb-opcode] !<
       poke [use !addr + 1] 0 !<
       x11-put use 2 2 2
       x11-put use 4 1 2
@@ -1113,20 +1113,20 @@ struct XEvent [
       'ureply x11-wait-reply d 5000
       if [ureply # < 32] or
           [[peek [ureply !addr + 1]] !n = 0] [
-        d -> xkb-opcode: 0
+        d/xkb-opcode: 0
       ]
     ]
   ]
-  either [d -> xkb-opcode] > 0 [
+  either [d/xkb-opcode] > 0 [
     'req x11-zeros 28
-    poke req !addr [d -> xkb-opcode] !<
+    poke req !addr [d/xkb-opcode] !<
     poke [req !addr + 1] 8 !<
     x11-put req 2 7 2
     x11-put req 4 256 2
     x11-put req 6 2 2
-    poke [req !addr + 12] [d -> min-keycode] !<
+    poke [req !addr + 12] [d/min-keycode] !<
     poke [req !addr + 13]
-      [[d -> max-keycode] - [d -> min-keycode] + 1] !<
+      [[d/max-keycode] - [d/min-keycode] + 1] !<
     drop x11-send d req
     x11-wait-reply d 5000
   ] [
@@ -1146,46 +1146,46 @@ struct XEvent [
 ; optimisation, never a requirement. The
 ; segment id is removed right after the server
 ; attaches, so no segment leaks past exit.
-'x11-shm-addr :['d XDisplay d -> shm-addr ]
+'x11-shm-addr :['d XDisplay d/shm-addr ]
 'x11-shm-detach :['d XDisplay
-  if [d -> shm-seg] > 0 [
-    if [d -> shm-opcode] > 0 [
+  if [d/shm-seg] > 0 [
+    if [d/shm-opcode] > 0 [
       'req x11-zeros 8
-      poke req !addr [d -> shm-opcode] !<
+      poke req !addr [d/shm-opcode] !<
       poke [req !addr + 1] 2 !<
       x11-put req 2 2 2
-      x11-put req 4 [d -> shm-seg] 4
+      x11-put req 4 [d/shm-seg] 4
       drop x11-send d req
     ]
-    d -> shm-seg: 0
+    d/shm-seg: 0
   ]
-  if [d -> shm-addr] > 0 [
-    drop shm-detach [d -> shm-addr]
-    d -> shm-addr: 0
+  if [d/shm-addr] > 0 [
+    drop shm-detach [d/shm-addr]
+    d/shm-addr: 0
   ]
-  d -> shm-size: 0
+  d/shm-size: 0
   true
 ]
 'x11-shm-ensure :['d XDisplay 'size Number
-  either [d -> shm-addr] > 0 and
-      [[d -> shm-size] >= size] [
+  either [d/shm-addr] > 0 and
+      [[d/shm-size] >= size] [
     true
   ] [
     drop x11-shm-detach d
-    if [d -> shm-opcode] = 0 [
-      d -> shm-opcode:
+    if [d/shm-opcode] = 0 [
+      d/shm-opcode:
         x11-query-extension d "MIT-SHM"
-      if [d -> shm-opcode] > 0 [
+      if [d/shm-opcode] > 0 [
         'q x11-zeros 4
-        poke q !addr [d -> shm-opcode] !<
+        poke q !addr [d/shm-opcode] !<
         poke [q !addr + 1] 0 !<
         x11-put q 2 1 2
         drop x11-send d q
         'qr x11-wait-reply d 5000
-        if qr # < 32 [ d -> shm-opcode: 0 ]
+        if qr # < 32 [ d/shm-opcode: 0 ]
       ]
     ]
-    either [d -> shm-opcode] = 0 [
+    either [d/shm-opcode] = 0 [
       false
     ] [
       'id shm-create size
@@ -1199,26 +1199,26 @@ struct XEvent [
         ] [
           'seg x11-new-id d
           'req x11-zeros 16
-          poke req !addr [d -> shm-opcode] !<
+          poke req !addr [d/shm-opcode] !<
           poke [req !addr + 1] 1 !<
           x11-put req 2 4 2
           x11-put req 4 seg 4
           x11-put req 8 id !n 4
           poke [req !addr + 12] 0 !<
-          'err-before d -> last-error-code
+          'err-before d/last-error-code
           drop x11-send d req
           either [x11-sync d] and
-              [[d -> last-error-code] = err-before] [
+              [[d/last-error-code] = err-before] [
             drop shm-remove id
-            d -> shm-seg: seg
-            d -> shm-id: id !n
-            d -> shm-addr: addr
-            d -> shm-size: size
+            d/shm-seg: seg
+            d/shm-id: id !n
+            d/shm-addr: addr
+            d/shm-size: size
             true
           ] [
             drop shm-detach addr
             drop shm-remove id
-            d -> shm-opcode: 0
+            d/shm-opcode: 0
             false
           ]
         ]
@@ -1228,9 +1228,9 @@ struct XEvent [
 ]
 'x11-shm-put-image :['d XDisplay 'win Number
     'gc Number 'w Number 'h Number
-  either [d -> shm-seg] > 0 [
+  either [d/shm-seg] > 0 [
     'req x11-zeros 40
-    poke req !addr [d -> shm-opcode] !<
+    poke req !addr [d/shm-opcode] !<
     poke [req !addr + 1] 3 !<
     x11-put req 2 10 2
     x11-put req 4 win 4
@@ -1243,10 +1243,10 @@ struct XEvent [
     x11-put req 22 h 2
     x11-put req 24 0 2
     x11-put req 26 0 2
-    poke [req !addr + 28] [d -> depth] !<
+    poke [req !addr + 28] [d/depth] !<
     poke [req !addr + 29] 2 !<
     poke [req !addr + 30] 0 !<
-    x11-put req 32 [d -> shm-seg] 4
+    x11-put req 32 [d/shm-seg] 4
     x11-put req 36 0 4
     x11-send d req
   ] [
@@ -1262,9 +1262,9 @@ struct XEvent [
     'req x11-zeros 8
     poke req !addr 101 !<
     poke [req !addr + 1]
-      [[d -> max-keycode] - [d -> min-keycode] + 1] !<
+      [[d/max-keycode] - [d/min-keycode] + 1] !<
     x11-put req 2 2 2
-    poke [req !addr + 4] [d -> min-keycode] !<
+    poke [req !addr + 4] [d/min-keycode] !<
     drop x11-send d req
     x11-wait-reply d 5000
   ] [
@@ -1313,7 +1313,7 @@ struct XEvent [
     x11-put req 20 1 4
     x11-put req 24 delete 4
     drop x11-send d req
-    d -> wm-delete: delete
+    d/wm-delete: delete
     delete
   ] [
     0
@@ -1361,33 +1361,33 @@ struct XEvent [
   ]
   if pkt # >= 32 [
     'kind [peek pkt !addr] !n
-    ev -> type: kind band 127
-    ev -> detail: [peek [pkt !addr + 1]] !n
+    ev/type: kind band 127
+    ev/detail: [peek [pkt !addr + 1]] !n
     either kind = 0 [
-      ev -> data: x11-get pkt 4 4
+      ev/data: x11-get pkt 4 4
     ] [
-      either [ev -> type] = 12 [
-        ev -> window: x11-get pkt 4 4
-        ev -> x: x11-get-signed pkt 8 2
-        ev -> y: x11-get-signed pkt 10 2
-        ev -> width: x11-get pkt 12 2
-        ev -> height: x11-get pkt 14 2
+      either [ev/type] = 12 [
+        ev/window: x11-get pkt 4 4
+        ev/x: x11-get-signed pkt 8 2
+        ev/y: x11-get-signed pkt 10 2
+        ev/width: x11-get pkt 12 2
+        ev/height: x11-get pkt 14 2
       ] [
-        either [ev -> type] = 33 [
-          ev -> window: x11-get pkt 4 4
-          ev -> atom: x11-get pkt 8 4
-          ev -> data: x11-get pkt 12 4
+        either [ev/type] = 33 [
+          ev/window: x11-get pkt 4 4
+          ev/atom: x11-get pkt 8 4
+          ev/data: x11-get pkt 12 4
         ] [
-        either [ev -> type] = 22 [
-          ev -> window: x11-get pkt 8 4
-          ev -> x: x11-get-signed pkt 16 2
-          ev -> y: x11-get-signed pkt 18 2
-          ev -> width: x11-get pkt 20 2
-          ev -> height: x11-get pkt 22 2
+        either [ev/type] = 22 [
+          ev/window: x11-get pkt 8 4
+          ev/x: x11-get-signed pkt 16 2
+          ev/y: x11-get-signed pkt 18 2
+          ev/width: x11-get pkt 20 2
+          ev/height: x11-get pkt 22 2
         ] [
-          ev -> window: x11-get pkt 12 4
-          ev -> x: x11-get-signed pkt 24 2
-          ev -> y: x11-get-signed pkt 26 2
+          ev/window: x11-get pkt 12 4
+          ev/x: x11-get-signed pkt 24 2
+          ev/y: x11-get-signed pkt 26 2
         ]
         ]
       ]
@@ -1397,11 +1397,11 @@ struct XEvent [
 ]
 
 'x11-next-event :['d XDisplay 'timeout Number
-  either [d -> queue-len] >= 32 [
-    'pkt x11-sub [d -> queue] [d -> queue-head] 32
-    d -> queue-head: [d -> queue-head] + 32
-    d -> queue-len: [d -> queue-len] - 32
-    if [d -> queue-len] = 0 [ d -> queue-head: 0 ]
+  either [d/queue-len] >= 32 [
+    'pkt x11-sub [d/queue] [d/queue-head] 32
+    d/queue-head: [d/queue-head] + 32
+    d/queue-len: [d/queue-len] - 32
+    if [d/queue-len] = 0 [ d/queue-head: 0 ]
     x11-decode-event pkt
   ] [
     'pkt x11-read-packet d timeout
@@ -1409,13 +1409,13 @@ struct XEvent [
       x11-decode-event ""
     ] [
       either [peek pkt !addr] !n = 1 [
-        d -> reply: pkt
+        d/reply: pkt
         x11-next-event d 0
       ] [
         either [peek pkt !addr] !n = 0 [
-          d -> last-error-code: [peek [pkt !addr + 1]] !n
-          d -> last-error-seq: x11-get pkt 2 2
-          d -> last-error-bad: x11-get pkt 4 4
+          d/last-error-code: [peek [pkt !addr + 1]] !n
+          d/last-error-seq: x11-get pkt 2 2
+          d/last-error-bad: x11-get pkt 4 4
           x11-decode-event pkt
         ] [
           x11-decode-event pkt

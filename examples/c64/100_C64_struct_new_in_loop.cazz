@@ -30,18 +30,18 @@ struct Entity [
 ]
 
 init_entities
-print [mobs at 3] -> pos
-print [mobs at 3] -> life
-print [mobs at 3] -> label !n
-print either [mobs at 3] -> active ["YES"] ["NO"]
-print [mobs at 49] -> label !n
+print [mobs at 3]/pos
+print [mobs at 3]/life
+print [mobs at 3]/label !n
+print either [mobs at 3]/active ["YES"] ["NO"]
+print [mobs at 49]/label !n
 
 ; missing one-byte fields are zero-filled, each with its
 ; own label: label and active omitted here
 'bare new Entity [ 'pos 2000 'life 5]
-print bare -> pos
-print bare -> label !n
-print either bare -> active ["YES"] ["NO"]
+print bare/pos
+print bare/label !n
+print either bare/active ["YES"] ["NO"]
 
 ; Regression: a function called only from a struct field
 ; initializer inside a loop (rnd in entities_in_progress).
@@ -68,8 +68,8 @@ print either bare -> active ["YES"] ["NO"]
   ]
 ]
 init_cells
-print [cells at 2] -> pos
-print [cells at 2] -> life
+print [cells at 2]/pos
+print [cells at 2]/life
 
 ; Perekk minimal shape: bracketed constant calls in the
 ; field expression of a top-level change, no loop. With
@@ -82,4 +82,4 @@ change cells 0 new Entity [
     'label 0 !<
     'active true
 ]
-print [cells at 0] -> pos
+print [cells at 0]/pos

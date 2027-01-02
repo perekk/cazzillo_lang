@@ -24547,7 +24547,7 @@ export function compileSetArrowZpRegister(ast: Token): Assembly | undefined {
             `LDA ${byte}`, "STA (TOS),Y",
         ]);
     return [
-        `; zp-registers: ${ast.childs[0].txt} -> ${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
+        `; zp-registers: ${ast.childs[0].txt}/${ast.childs[1].txt}: from a register expression, no 16-bit stack`,
         ...valueAsm,
         ...baseAsm,
         ...store,

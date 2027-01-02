@@ -1,4 +1,4 @@
-// Foreach-field grouped argument: [pt], [pt -> loc]
+// Foreach-field grouped argument: [pt], [pt/loc]
 // and [make] are ordinary value positions producing
 // a struct, accepted like the plain variable form;
 // a grouped non-struct still errors clearly.
@@ -32,7 +32,7 @@ await program("grouped-arrow", `include "lib/std.cazz"
 struct Coord ['x Number 'y Number]
 struct Point ['loc Coord]
 'pt new Point ['loc new Coord ['x 1 'y 2]]
-foreach-field [pt -> loc] nome tipo valore [prin nome prin "=" print valore at 0]
+foreach-field [pt/loc] nome tipo valore [prin nome prin "=" print valore at 0]
 `, "x=1");
 await program("grouped-call", `include "lib/std.cazz"
 struct Persona ['nome String 'eta Number]

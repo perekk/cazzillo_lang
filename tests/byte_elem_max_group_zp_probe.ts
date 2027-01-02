@@ -58,11 +58,11 @@ const alias = await program("alias-group-max",
 check("alias read keeps no-page-carry form",
     pageCarry(alias) === 0, `page-carry forms: ${pageCarry(alias)}`);
 const field = await program("field-group-max",
-    body("", "[e -> arr]"), "2200 DONE");
+    body("", "[e/arr]"), "2200 DONE");
 check("field read keeps no-page-carry form",
     pageCarry(field) === 0, `page-carry forms: ${pageCarry(field)}`);
 const changeField = await program("change-field-group-max",
-    body("change [e -> arr] 0 30 !<", "[e -> arr]"), "6200 DONE");
+    body("change [e/arr] 0 30 !<", "[e/arr]"), "6200 DONE");
 check("small change through field keeps form",
     pageCarry(changeField) === 0,
     `page-carry forms: ${pageCarry(changeField)}`);
@@ -72,7 +72,7 @@ check("big change through alias widens group",
     pageCarry(bigAlias) >= 1,
     `page-carry forms: ${pageCarry(bigAlias)}`);
 const bigField = await program("big-change-field-group-max",
-    body("change [e -> arr] 0 200 !<", "vals"), "40200 DONE");
+    body("change [e/arr] 0 200 !<", "vals"), "40200 DONE");
 check("big change through field widens source",
     pageCarry(bigField) >= 1,
     `page-carry forms: ${pageCarry(bigField)}`);

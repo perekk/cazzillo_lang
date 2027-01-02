@@ -471,10 +471,10 @@ struct Holder ['buf array Number 'n Number]
 while i < 50 [
     'a array 1000 Number
     change a 0 i
-    h -> buf: a
+    h/buf: a
     inc i
 ]
-print h -> buf at 0
+print h/buf at 0
 print i
 `);
 check("sole-owner release emitted",
@@ -1172,17 +1172,17 @@ struct Bag [
   'tag 3 !< 'big 3000000000 !l 'items nums 'ok true
 ]
 print bag
-bag -> tag: 200 !<
-inc bag -> n
-bag -> name: "BAG"
-change bag -> items 1 99
+bag/tag: 200 !<
+inc bag/n
+bag/name: "BAG"
+change bag/items 1 99
 print nums at 1
-print bag -> inner -> x + bag -> n
+print bag/inner/x + bag/n
 'bare new Bag [ 'n 9 'inner new Coord [ 'x 0 'y 0 ] ]
 print bare
 'alias bag
-alias -> n: 42
-print bag -> n
+alias/n: 42
+print bag/n
 prin-values bag print ""
 print-values bag
 `);
@@ -1237,7 +1237,7 @@ forval arr 'v' '[prin v]
 print ""
 struct Point [ 'x Number 'y Number ]
 'pts array [new Point [ 'x 7 'y 8 ] new Point [ 'x 9 'y 10 ]]
-foreach pts '_' 'p' [print p -> x + p -> y]
+foreach pts '_' 'p' [print p/x + p/y]
 print pts
 `);
 
@@ -1264,8 +1264,8 @@ await checkExpected("field and element addr native", `
 include "lib/core.cazz"
 struct Point [ 'x Number 'y Number ]
 'p new Point [ 'x 1 'y 2 ]
-poke [[p -> x] !addr] 77 !<
-print p -> x
+poke [[p/x] !addr] 77 !<
+print p/x
 'arr array [10 20]
 poke [[arr at 1] !addr] 99 !<
 print arr

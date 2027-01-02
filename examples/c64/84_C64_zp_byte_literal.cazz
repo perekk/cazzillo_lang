@@ -44,10 +44,10 @@ print g 9            ; 40, final literal adapts to the byte return
 
 struct Pair ['a Number 'b Byte]
 'p new Pair ['a 1000 'b 69]
-print p -> a         ; 1000
-print p -> b         ; 69, literal for a declared byte field
-p -> b: 70           ; assignment to a byte field
-print p -> b         ; 70
+print p/a         ; 1000
+print p/b         ; 69, literal for a declared byte field
+p/b: 70           ; assignment to a byte field
+print p/b         ; 70
 
 ; comparisons and multiplication adapt too: x < 300 and
 ; y * 300 would be range errors, widen explicitly instead
@@ -78,10 +78,10 @@ print m              ; 255, borrow into the high byte
 'gg 65536 !l
 dec gg
 print gg             ; 65535, Long borrow
-dec p -> b
-print p -> b         ; 69
-inc p -> b
-print p -> b         ; 70
+dec p/b
+print p/b         ; 69
+inc p/b
+print p/b         ; 70
 dec arr at 1
 print arr at 1       ; 98
 'i 5
@@ -98,9 +98,9 @@ prin y + [100] prin " " prin [100] + y prin " " prin y - [[100]] prin " " print 
 'gb :['b Byte if b < 1 [return b] [40]]
 y: [40]
 'q new Pair ['a [1000] 'b [69]]
-prin y prin " " prin f [40] prin " " prin gb 9 prin " " print q -> b
-q -> b: [70]
+prin y prin " " prin f [40] prin " " prin gb 9 prin " " print q/b
+q/b: [70]
 poke 1024 [65]
-prin q -> b prin " " print peek 1024
+prin q/b prin " " print peek 1024
 'bytes array [0 !< 1 2]  ; mixed initializer: byte declared, literals adapt
 prin bytes at 1 prin " " prin bytes at 2 prin " " emit 65 print ""  ; 1 2 A

@@ -148,8 +148,8 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: ent -> pos
-    ent -> pos: accN + 1
+    accN: ent/pos
+    ent/pos: accN + 1
     i: i + 1 !<]]
 store-long 51252 cia-elapsed
 

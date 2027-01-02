@@ -164,7 +164,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: ent -> pos
+    accN: ent/pos
     i: i + 1 !<
 ]]
 store-long 51248 cia-elapsed
@@ -174,8 +174,8 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: ent -> pos
-    ent -> pos: accN + 1
+    accN: ent/pos
+    ent/pos: accN + 1
     i: i + 1 !<
 ]]
 store-long 51252 cia-elapsed
@@ -185,7 +185,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    ent -> pos: ent -> pos + 1
+    ent/pos: ent/pos + 1
     i: i + 1 !<
 ]]
 store-long 51256 cia-elapsed
@@ -195,7 +195,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: ent -> pos + ent -> life !n
+    accN: ent/pos + ent/life !n
     i: i + 1 !<
 ]]
 store-long 51260 cia-elapsed
@@ -205,7 +205,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: [mobs at i] -> pos
+    accN: [mobs at i]/pos
     i: i + 1 !<
 ]]
 store-long 51264 cia-elapsed
@@ -215,7 +215,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: [mobs at i] -> pos + [mobs at i] -> life
+    accN: [mobs at i]/pos + [mobs at i]/life
     i: i + 1 !<
 ]]
 store-long 51268 cia-elapsed
@@ -226,7 +226,7 @@ loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
     'mob mobs at i
-    accN: mob -> pos + mob -> life
+    accN: mob/pos + mob/life
     i: i + 1 !<
 ]]
 store-long 51272 cia-elapsed
@@ -386,7 +386,7 @@ cia-start
 loop 'r' 100 [
   i: 0 !<
   while i < 250 !< [
-    accN: ent -> pos + i !n
+    accN: ent/pos + i !n
     i: i + 1 !<
 ]]
 store-long 51336 cia-elapsed

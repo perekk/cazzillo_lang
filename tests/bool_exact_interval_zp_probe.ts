@@ -35,8 +35,8 @@ const field = (init: string) => `include "lib/c64.cazz"
 struct Box ['b Bool]
 'e new Box ['b ${init}]
 'acc 0
-if e -> b [ acc: acc + 1 ]
-if [e -> b !n] < 1 [ acc: acc + 10 ]
+if e/b [ acc: acc + 1 ]
+if [e/b !n] < 1 [ acc: acc + 10 ]
 prin acc prin " DONE"
 `;
 const exactFalse = await program("field-either-exact-false",
@@ -69,7 +69,7 @@ struct Box ['b Bool]
 'acc 0
 'i 0
 while i < 10 [
-  acc: acc + [arr at [e -> b !<]]
+  acc: acc + [arr at [e/b !<]]
   inc i ]
 prin acc prin " DONE"
 `, "100 DONE");

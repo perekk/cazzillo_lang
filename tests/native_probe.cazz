@@ -31,7 +31,7 @@ check "native screen size"
 'guard 0
 while [seen = 0] and [guard < 50] [
   'ev native-next-event n 200
-  if [ev -> type] = 12 [ seen: 1 ]
+  if [ev/type] = 12 [ seen: 1 ]
   inc guard
 ]
 check "native expose seen" seen = 1
@@ -41,7 +41,7 @@ check "native expose seen" seen = 1
 'guardq 0
 while [quiet = 0] and [guardq < 50] [
   'evq native-next-event n 300
-  if [evq -> type] = 0 [ quiet: 1 ]
+  if [evq/type] = 0 [ quiet: 1 ]
   inc guardq
 ]
 drop native-background n 0x202830
@@ -95,7 +95,7 @@ while ty < 382 [
 ]
 check "native text ink" ink > 20
 check "native no x error"
-  [x11-last-error-code [n -> display]] = 0
+  [x11-last-error-code [n/display]] = 0
 ; Core font by pattern: default metrics are
 ; measured at open, "fixed" always exists on
 ; an X server, a bogus pattern is false and
@@ -120,7 +120,7 @@ check "native font bogus keeps current"
 check "native font width after set"
   [native-text-width n "ciao"] > 0
 check "native no x error font"
-  [x11-last-error-code [n -> display]] = 0
+  [x11-last-error-code [n/display]] = 0
 ; Double buffering, explicit: drawing lands on
 ; the pixmap and the window keeps the old frame
 ; until native-present copies it over.
@@ -401,7 +401,7 @@ drop native-resize n 800 500
 'guard2 0
 while [resized = 0] and [guard2 < 50] [
   'ev2 native-next-event n 200
-  if [ev2 -> type] = 22 [ resized: 1 ]
+  if [ev2/type] = 22 [ resized: 1 ]
   inc guard2
 ]
 check "native configure notify" resized = 1
@@ -414,7 +414,7 @@ check "native size current"
 'guard3 0
 while [quiet2 = 0] and [guard3 < 50] [
   'ev3 native-next-event n 300
-  if [ev3 -> type] = 0 [ quiet2: 1 ]
+  if [ev3/type] = 0 [ quiet2: 1 ]
   inc guard3
 ]
 drop native-background n 0x202830
@@ -426,7 +426,7 @@ drop native-sync n
 check "native buffered after resize"
   [native-read-rgb n 720 440] = 0xff0000
 check "native no x error buffered"
-  [x11-last-error-code [n -> display]] = 0
+  [x11-last-error-code [n/display]] = 0
 drop native-close n
 either fails = 0 [
   print "NATIVE PROBE ALL OK"

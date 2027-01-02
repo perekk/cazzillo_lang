@@ -78,52 +78,52 @@ const HEAD = `include "lib/std.cazz"\nstruct Box [\n  'w Number\n  'h Number\n]\
 const cases: { name: string; source: string; output: string; error?: string }[] = [
     {
         name: "parameter same name as field, bare word",
-        source: `${HEAD}'make :['w Number 'h Number new Box ['w w 'h h]]\n'b make 640 400\nprint b -> w print b -> h\n`,
+        source: `${HEAD}'make :['w Number 'h Number new Box ['w w 'h h]]\n'b make 640 400\nprint b/w print b/h\n`,
         output: "640\n400",
     },
     {
         name: "parameter same name inside expression",
-        source: `${HEAD}'make :['w Number new Box ['w w + 1 'h 2]]\n'b make 640\nprint b -> w print b -> h\n`,
+        source: `${HEAD}'make :['w Number new Box ['w w + 1 'h 2]]\n'b make 640\nprint b/w print b/h\n`,
         output: "641\n2",
     },
     {
         name: "same-name second field after literal",
-        source: `${HEAD}'make :['h Number new Box ['w 1 'h h]]\n'b make 400\nprint b -> w print b -> h\n`,
+        source: `${HEAD}'make :['h Number new Box ['w 1 'h h]]\n'b make 400\nprint b/w print b/h\n`,
         output: "1\n400",
     },
     {
         name: "three fields, no shift",
-        source: `include "lib/std.cazz"\nstruct Tri ['a Number 'b Number 'c Number]\n'make :['a Number 'b Number 'c Number new Tri ['a a 'b b 'c c]]\n't make 10 20 30\nprint t -> a print t -> b print t -> c\n`,
+        source: `include "lib/std.cazz"\nstruct Tri ['a Number 'b Number 'c Number]\n'make :['a Number 'b Number 'c Number new Tri ['a a 'b b 'c c]]\n't make 10 20 30\nprint t/a print t/b print t/c\n`,
         output: "10\n20\n30",
     },
     {
         name: "parameter under a different field name",
-        source: `${HEAD}'make :['width Number new Box ['w width 'h 2]]\n'b make 640\nprint b -> w\n`,
+        source: `${HEAD}'make :['width Number new Box ['w width 'h 2]]\n'b make 640\nprint b/w\n`,
         output: "640",
     },
     {
         name: "local same name as field, bare word",
-        source: `${HEAD}'make :['w 7 new Box ['w w 'h 2]]\n'b make\nprint b -> w\n`,
+        source: `${HEAD}'make :['w 7 new Box ['w w 'h 2]]\n'b make\nprint b/w\n`,
         output: "7",
     },
     {
         name: "global same name as field, bare word",
-        source: `${HEAD}'w 9\n'b new Box ['w w 'h 2]\nprint b -> w print w\n`,
+        source: `${HEAD}'w 9\n'b new Box ['w w 'h 2]\nprint b/w print w\n`,
         output: "9\n9",
     },
     {
         name: "parameter read before construction intact",
-        source: `${HEAD}'make :['w Number print w new Box ['w w 'h 2]]\n'b make 640\nprint b -> w\n`,
+        source: `${HEAD}'make :['w Number print w new Box ['w w 'h 2]]\n'b make 640\nprint b/w\n`,
         output: "640\n640",
     },
     {
         name: "later field reads earlier field name, outer word",
-        source: `${HEAD}'make :['w Number new Box ['w 1 'h w]]\n'b make 640\nprint b -> w print b -> h\n`,
+        source: `${HEAD}'make :['w Number new Box ['w 1 'h w]]\n'b make 640\nprint b/w print b/h\n`,
         output: "1\n640",
     },
     {
         name: "nested construction same field names",
-        source: `${HEAD}struct Wrap ['inner Box 'w Number]\n'make :['w Number 'h Number new Wrap ['inner new Box ['w w 'h h] 'w w]]\n'x make 640 400\nprint x -> inner -> w print x -> inner -> h print x -> w\n`,
+        source: `${HEAD}struct Wrap ['inner Box 'w Number]\n'make :['w Number 'h Number new Wrap ['inner new Box ['w w 'h h] 'w w]]\n'x make 640 400\nprint x/inner/w print x/inner/h print x/w\n`,
         output: "640\n400\n640",
     },
     {
@@ -140,7 +140,7 @@ const cases: { name: string; source: string; output: string; error?: string }[] 
     },
     {
         name: "field name alone is not a variable",
-        source: `${HEAD}'b new Box ['w 5 'h w]\nprint b -> h\n`,
+        source: `${HEAD}'b new Box ['w 5 'h w]\nprint b/h\n`,
         output: "",
         error: "unknown word 'w'",
     },

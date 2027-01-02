@@ -138,11 +138,11 @@ struct NativeSurface [
 ; and metrics untouched when no reply lands.
 'native-font-metrics :['n Native
     'fontable Number
-  'reply x11-query-font [n -> display] fontable
+  'reply x11-query-font [n/display] fontable
   either reply # >= 60 [
-    n -> font-ascent:
+    n/font-ascent:
       x11-get-signed reply 52 2
-    n -> font-descent:
+    n/font-descent:
       x11-get-signed reply 54 2
     true
   ] [
@@ -160,43 +160,43 @@ struct NativeSurface [
     'font-ascent 0 'font-descent 0
   ]
   if x11-connected? d [
-    n -> win: x11-create-window d width height
-    n -> gc: x11-create-gc d [n -> win]
-    drop native-font-metrics n [n -> gc]
-    drop x11-set-title d [n -> win] title
-    n -> delete: x11-set-wm-delete d [n -> win]
-    drop x11-map-window d [n -> win]
+    n/win: x11-create-window d width height
+    n/gc: x11-create-gc d [n/win]
+    drop native-font-metrics n [n/gc]
+    drop x11-set-title d [n/win] title
+    n/delete: x11-set-wm-delete d [n/win]
+    drop x11-map-window d [n/win]
   ]
   n
 ]
 'native-connected? :['n Native
-  x11-connected? [n -> display]
+  x11-connected? [n/display]
 ]
 'native-close :['n Native
-  if [n -> font] > 0 [
-    drop x11-close-font [n -> display]
-      [n -> font]
-    n -> font: 0
+  if [n/font] > 0 [
+    drop x11-close-font [n/display]
+      [n/font]
+    n/font: 0
   ]
-  if [n -> buffered] = 1 [
-    drop x11-free-pixmap [n -> display]
-      [n -> pix]
-    n -> buffered: 0
-    n -> pix: 0
+  if [n/buffered] = 1 [
+    drop x11-free-pixmap [n/display]
+      [n/pix]
+    n/buffered: 0
+    n/pix: 0
   ]
-  x11-close [n -> display]
+  x11-close [n/display]
 ]
 ; Internal: where drawing lands, the pixmap
 ; while buffered, the window otherwise.
 'native-target :['n Native
-  either [n -> target] = 0 [
-    either [n -> buffered] = 1 [
-      n -> pix
+  either [n/target] = 0 [
+    either [n/buffered] = 1 [
+      n/pix
     ] [
-      n -> win
+      n/win
     ]
   ] [
-    n -> target
+    n/target
   ]
 ]
 ; Create a program-owned pixmap surface at w x h.
@@ -208,30 +208,30 @@ struct NativeSurface [
   'surf new NativeSurface [
     'pix 0 'w w 'h h
   ]
-  if x11-connected? [n -> display] [
-    surf -> pix: x11-create-pixmap
-      [n -> display] [n -> win] w h
+  if x11-connected? [n/display] [
+    surf/pix: x11-create-pixmap
+      [n/display] [n/win] w h
   ]
   surf
 ]
 'native-surface? :['surf NativeSurface
-  [[surf -> pix] = 0] !
+  [[surf/pix] = 0] !
 ]
 ; Redirect drawing onto the surface. False when
 ; the surface has no pixmap; target unchanged.
 'native-draw-surface :['n Native
     'surf NativeSurface
-  either [surf -> pix] = 0 [
+  either [surf/pix] = 0 [
     false
   ] [
-    n -> target: surf -> pix
+    n/target: surf/pix
     true
   ]
 ]
 ; Drawing back to the window (or the double
 ; buffer pixmap while buffered).
 'native-draw-window :['n Native
-  n -> target: 0
+  n/target: 0
   true
 ]
 ; Internal: whole surface onto dest at x y.
@@ -239,19 +239,19 @@ struct NativeSurface [
 'native-surface-blit-to :['n Native
     'surf NativeSurface 'dest Number
     'x Number 'y Number
-  either [surf -> pix] = 0 [
+  either [surf/pix] = 0 [
     false
   ] [
-    x11-copy-area [n -> display] [surf -> pix]
-      dest [n -> gc] 0 0
-      [surf -> w] [surf -> h] x y
+    x11-copy-area [n/display] [surf/pix]
+      dest [n/gc] 0 0
+      [surf/w] [surf/h] x y
   ]
 ]
 ; Copy the whole surface onto the window at x y,
 ; buffered or not. False when no pixmap.
 'native-surface-blit :['n Native
     'surf NativeSurface 'x Number 'y Number
-  native-surface-blit-to n surf [n -> win] x y
+  native-surface-blit-to n surf [n/win] x y
 ]
 ; Copy the whole surface onto the double buffer
 ; pixmap at x y: composed off-screen, shown at
@@ -260,8 +260,8 @@ struct NativeSurface [
 ; declared like native-present.
 'native-surface-blit-buffer :['n Native
     'surf NativeSurface 'x Number 'y Number
-  either [n -> buffered] = 1 [
-    native-surface-blit-to n surf [n -> pix] x y
+  either [n/buffered] = 1 [
+    native-surface-blit-to n surf [n/pix] x y
   ] [
     false
   ]
@@ -277,22 +277,22 @@ struct NativeSurface [
     'surf NativeSurface 'dest Number
     'sx Number 'sy Number
     'w Number 'h Number 'x Number 'y Number
-  either [[surf -> pix] = 0] !
-      and [sx < [surf -> w]]
-      and [sy < [surf -> h]]
+  either [[surf/pix] = 0] !
+      and [sx < [surf/w]]
+      and [sy < [surf/h]]
       and [w > 0] and [h > 0] [
-    'cw either sx + w > [surf -> w] [
-      [surf -> w] - sx
+    'cw either sx + w > [surf/w] [
+      [surf/w] - sx
     ] [
       w
     ]
-    'ch either sy + h > [surf -> h] [
-      [surf -> h] - sy
+    'ch either sy + h > [surf/h] [
+      [surf/h] - sy
     ] [
       h
     ]
-    x11-copy-area [n -> display] [surf -> pix]
-      dest [n -> gc] sx sy cw ch x y
+    x11-copy-area [n/display] [surf/pix]
+      dest [n/gc] sx sy cw ch x y
   ] [
     false
   ]
@@ -302,7 +302,7 @@ struct NativeSurface [
 'native-surface-blit-rect :['n Native
     'surf NativeSurface 'sx Number 'sy Number
     'w Number 'h Number 'x Number 'y Number
-  native-surface-blit-rect-to n surf [n -> win]
+  native-surface-blit-rect-to n surf [n/win]
     sx sy w h x y
 ]
 ; One source rectangle of the surface onto the
@@ -312,8 +312,8 @@ struct NativeSurface [
 'native-surface-blit-rect-buffer :['n Native
     'surf NativeSurface 'sx Number 'sy Number
     'w Number 'h Number 'x Number 'y Number
-  either [n -> buffered] = 1 [
-    native-surface-blit-rect-to n surf [n -> pix]
+  either [n/buffered] = 1 [
+    native-surface-blit-rect-to n surf [n/pix]
       sx sy w h x y
   ] [
     false
@@ -321,42 +321,42 @@ struct NativeSurface [
 ]
 'native-surface-free :['n Native
     'surf NativeSurface
-  either [surf -> pix] = 0 [
+  either [surf/pix] = 0 [
     false
   ] [
-    if [n -> target] = [surf -> pix] [
-      n -> target: 0
+    if [n/target] = [surf/pix] [
+      n/target: 0
     ]
-    drop x11-free-pixmap [n -> display]
-      [surf -> pix]
-    surf -> pix: 0
+    drop x11-free-pixmap [n/display]
+      [surf/pix]
+    surf/pix: 0
     true
   ]
 ]
 'native-buffered? :['n Native
-  [n -> buffered] = 1
+  [n/buffered] = 1
 ]
-'native-width :['n Native n -> w ]
-'native-height :['n Native n -> h ]
+'native-width :['n Native n/w ]
+'native-height :['n Native n/h ]
 'native-screen-width :['n Native
-  [n -> display] -> screen-w
+  [n/display]/screen-w
 ]
 'native-screen-height :['n Native
-  [n -> display] -> screen-h
+  [n/display]/screen-h
 ]
 'native-sync :['n Native
-  x11-sync [n -> display]
+  x11-sync [n/display]
 ]
 'native-resize :['n Native 'w Number 'h Number
-  x11-resize-window [n -> display] [n -> win] w h
+  x11-resize-window [n/display] [n/win] w h
 ]
 'native-set-title :['n Native 'title String
-  x11-set-title [n -> display] [n -> win] title
+  x11-set-title [n/display] [n/win] title
 ]
 
 ; Internal: RGB24 to the server pixel.
 'native-pixel :['n Native 'rgb Number
-  x11-color [n -> display]
+  x11-color [n/display]
     [rgb shr 16] band 255
     [rgb shr 8] band 255
     rgb band 255
@@ -364,33 +364,33 @@ struct NativeSurface [
 ; Current colour, RGB24. Sets the GC foreground
 ; at once; every drawing word below uses it.
 'native-color :['n Native 'rgb Number
-  n -> fg: rgb
-  drop x11-set-foreground [n -> display]
-    [n -> gc] native-pixel n rgb
+  n/fg: rgb
+  drop x11-set-foreground [n/display]
+    [n/gc] native-pixel n rgb
   rgb
 ]
 ; Background colour, RGB24: what native-clear
 ; fills with and the cell behind native-text
 ; glyphs (GC background, mask 8).
 'native-background :['n Native 'rgb Number
-  n -> bg: rgb
+  n/bg: rgb
   'req x11-zeros 16
   poke req !addr 56 !<
   x11-put req 2 4 2
-  x11-put req 4 [n -> gc] 4
+  x11-put req 4 [n/gc] 4
   x11-put req 8 8 4
   x11-put req 12 native-pixel n rgb 4
-  drop x11-send [n -> display] req
+  drop x11-send [n/display] req
   rgb
 ]
 'native-clear :['n Native
-  drop x11-set-foreground [n -> display]
-    [n -> gc] native-pixel n [n -> bg]
-  drop x11-fill-rect [n -> display]
+  drop x11-set-foreground [n/display]
+    [n/gc] native-pixel n [n/bg]
+  drop x11-fill-rect [n/display]
     native-target n
-    [n -> gc] 0 0 [n -> w] [n -> h]
-  drop x11-set-foreground [n -> display]
-    [n -> gc] native-pixel n [n -> fg]
+    [n/gc] 0 0 [n/w] [n/h]
+  drop x11-set-foreground [n/display]
+    [n/gc] native-pixel n [n/fg]
   true
 ]
 ; Turn double buffering on or off, explicitly.
@@ -402,17 +402,17 @@ struct NativeSurface [
 ; now in force.
 'native-double-buffer :['n Native 'on Bool
   either on [
-    either [n -> buffered] = 1 [
+    either [n/buffered] = 1 [
       true
     ] [
-      either x11-connected? [n -> display] [
-        n -> pix: x11-create-pixmap
-          [n -> display] [n -> win]
-          [n -> w] [n -> h]
-        either [n -> pix] = 0 [
+      either x11-connected? [n/display] [
+        n/pix: x11-create-pixmap
+          [n/display] [n/win]
+          [n/w] [n/h]
+        either [n/pix] = 0 [
           false
         ] [
-          n -> buffered: 1
+          n/buffered: 1
           drop native-clear n
           true
         ]
@@ -421,11 +421,11 @@ struct NativeSurface [
       ]
     ]
   ] [
-    if [n -> buffered] = 1 [
-      drop x11-free-pixmap [n -> display]
-        [n -> pix]
-      n -> buffered: 0
-      n -> pix: 0
+    if [n/buffered] = 1 [
+      drop x11-free-pixmap [n/display]
+        [n/pix]
+      n/buffered: 0
+      n/pix: 0
     ]
     false
   ]
@@ -435,10 +435,10 @@ struct NativeSurface [
 ; buffered: there is nothing to present and
 ; immediate drawing already showed, declared.
 'native-present :['n Native
-  either [n -> buffered] = 1 [
-    x11-copy-area [n -> display] [n -> pix]
-      [n -> win] [n -> gc] 0 0
-      [n -> w] [n -> h] 0 0
+  either [n/buffered] = 1 [
+    x11-copy-area [n/display] [n/pix]
+      [n/win] [n/gc] 0 0
+      [n/w] [n/h] 0 0
   ] [
     false
   ]
@@ -451,22 +451,22 @@ struct NativeSurface [
 ; declared like native-present.
 'native-present-rect :['n Native 'x Number
     'y Number 'w Number 'h Number
-  either [[n -> buffered] = 1]
-      and [x < [n -> w]]
-      and [y < [n -> h]]
+  either [[n/buffered] = 1]
+      and [x < [n/w]]
+      and [y < [n/h]]
       and [w > 0] and [h > 0] [
-    'cw either x + w > [n -> w] [
-      [n -> w] - x
+    'cw either x + w > [n/w] [
+      [n/w] - x
     ] [
       w
     ]
-    'ch either y + h > [n -> h] [
-      [n -> h] - y
+    'ch either y + h > [n/h] [
+      [n/h] - y
     ] [
       h
     ]
-    x11-copy-area [n -> display] [n -> pix]
-      [n -> win] [n -> gc] x y cw ch x y
+    x11-copy-area [n/display] [n/pix]
+      [n/win] [n/gc] x y cw ch x y
   ] [
     false
   ]
@@ -486,7 +486,7 @@ struct NativeSurface [
 ; rectangles represented, not CopyAreas sent.
 'native-present-rects :['n Native
     'rects array Number
-  either [n -> buffered] = 1 [
+  either [n/buffered] = 1 [
     'done 0
     'pending 0
     'have 0
@@ -500,15 +500,15 @@ struct NativeSurface [
       'y rects at [i + 1]
       'w rects at [i + 2]
       'h rects at [i + 3]
-      if [x < [n -> w]] and [y < [n -> h]]
+      if [x < [n/w]] and [y < [n/h]]
           and [w > 0] and [h > 0] [
-        'cw either w > [n -> w] - x [
-          [n -> w] - x
+        'cw either w > [n/w] - x [
+          [n/w] - x
         ] [
           w
         ]
-        'ch either h > [n -> h] - y [
-          [n -> h] - y
+        'ch either h > [n/h] - y [
+          [n/h] - y
         ] [
           h
         ]
@@ -552,8 +552,8 @@ struct NativeSurface [
           inc pending
         ] [
           if have = 1 [
-            if x11-copy-area [n -> display]
-                [n -> pix] [n -> win] [n -> gc]
+            if x11-copy-area [n/display]
+                [n/pix] [n/win] [n/gc]
                 ax ay aw ah ax ay [
               done: done + pending
             ]
@@ -569,8 +569,8 @@ struct NativeSurface [
       i: i + 4
     ]
     if have = 1 [
-      if x11-copy-area [n -> display]
-          [n -> pix] [n -> win] [n -> gc]
+      if x11-copy-area [n/display]
+          [n/pix] [n/win] [n/gc]
           ax ay aw ah ax ay [
         done: done + pending
       ]
@@ -582,8 +582,8 @@ struct NativeSurface [
 ]
 'native-fill-rect :['n Native 'x Number
     'y Number 'w Number 'h Number
-  x11-fill-rect [n -> display] native-target n
-    [n -> gc] x y w h
+  x11-fill-rect [n/display] native-target n
+    [n/gc] x y w h
 ]
 ; Internal: one-shape Poly* request, 12-byte
 ; header plus one 8-byte shape at offset 12.
@@ -593,12 +593,12 @@ struct NativeSurface [
   poke req !addr opcode !<
   x11-put req 2 5 2
   x11-put req 4 native-target n 4
-  x11-put req 8 [n -> gc] 4
+  x11-put req 8 [n/gc] 4
   x11-put req 12 x % 65536 2
   x11-put req 14 y % 65536 2
   x11-put req 16 w % 65536 2
   x11-put req 18 h % 65536 2
-  x11-send [n -> display] req
+  x11-send [n/display] req
 ]
 ; Outline rectangle (PolyRectangle): the server
 ; draws the border inside w x h, declared.
@@ -611,10 +611,10 @@ struct NativeSurface [
   poke req !addr 64 !<
   x11-put req 2 4 2
   x11-put req 4 native-target n 4
-  x11-put req 8 [n -> gc] 4
+  x11-put req 8 [n/gc] 4
   x11-put req 12 x % 65536 2
   x11-put req 14 y % 65536 2
-  x11-send [n -> display] req
+  x11-send [n/display] req
 ]
 'native-line :['n Native 'x1 Number 'y1 Number
     'x2 Number 'y2 Number
@@ -623,12 +623,12 @@ struct NativeSurface [
   poke [req !addr + 1] 0 !<
   x11-put req 2 5 2
   x11-put req 4 native-target n 4
-  x11-put req 8 [n -> gc] 4
+  x11-put req 8 [n/gc] 4
   x11-put req 12 x1 % 65536 2
   x11-put req 14 y1 % 65536 2
   x11-put req 16 x2 % 65536 2
   x11-put req 18 y2 % 65536 2
-  x11-send [n -> display] req
+  x11-send [n/display] req
 ]
 ; Internal: one arc, angles in 64ths of a
 ; degree from 3 o'clock, counter-clockwise.
@@ -638,14 +638,14 @@ struct NativeSurface [
   poke req !addr opcode !<
   x11-put req 2 6 2
   x11-put req 4 native-target n 4
-  x11-put req 8 [n -> gc] 4
+  x11-put req 8 [n/gc] 4
   x11-put req 12 [cx - r] % 65536 2
   x11-put req 14 [cy - r] % 65536 2
   x11-put req 16 r * 2 2
   x11-put req 18 r * 2 2
   x11-put req 20 0 2
   x11-put req 22 23040 2
-  x11-send [n -> display] req
+  x11-send [n/display] req
 ]
 'native-circle :['n Native 'cx Number
     'cy Number 'r Number
@@ -659,15 +659,15 @@ struct NativeSurface [
 ; Exact name of the font native-set-font
 ; opened, "" while the server default GC font
 ; is in force, declared.
-'native-font-name :['n Native n -> font-name ]
+'native-font-name :['n Native n/font-name ]
 'native-font-ascent :['n Native
-  n -> font-ascent
+  n/font-ascent
 ]
 'native-font-descent :['n Native
-  n -> font-descent
+  n/font-descent
 ]
 'native-font-height :['n Native
-  [n -> font-ascent] + [n -> font-descent]
+  [n/font-ascent] + [n/font-descent]
 ]
 ; Open the first core font matching an XLFD
 ; pattern ("fixed", "-*-fixed-*-*-*-*-20-*")
@@ -684,35 +684,35 @@ struct NativeSurface [
 ; OpenFont itself has no reply, and a handled
 ; refusal clears last-error-code.
 'native-set-font :['n Native 'pattern String
-  'matched x11-first-font [n -> display] pattern
+  'matched x11-first-font [n/display] pattern
   'chosen either matched # = 0 [pattern] [matched]
-  'font x11-open-font [n -> display] chosen
+  'font x11-open-font [n/display] chosen
   either font = 0 [
     false
   ] [
-    [n -> display] -> last-error-code: 0
+    [n/display]/last-error-code: 0
     drop native-sync n
     either [x11-last-error-code
-        [n -> display]] > 0 [
-      [n -> display] -> last-error-code: 0
+        [n/display]] > 0 [
+      [n/display]/last-error-code: 0
       false
     ] [
-      drop x11-set-gc-font [n -> display]
-        [n -> gc] font
-      [n -> display] -> last-error-code: 0
+      drop x11-set-gc-font [n/display]
+        [n/gc] font
+      [n/display]/last-error-code: 0
       drop native-sync n
       either [x11-last-error-code
-          [n -> display]] > 0 [
-        drop x11-close-font [n -> display] font
-        [n -> display] -> last-error-code: 0
+          [n/display]] > 0 [
+        drop x11-close-font [n/display] font
+        [n/display]/last-error-code: 0
         false
       ] [
-        if [n -> font] > 0 [
-          drop x11-close-font [n -> display]
-            [n -> font]
+        if [n/font] > 0 [
+          drop x11-close-font [n/display]
+            [n/font]
         ]
-        n -> font: font
-        n -> font-name: chosen
+        n/font: font
+        n/font-name: chosen
         drop native-font-metrics n font
         true
       ]
@@ -737,9 +737,9 @@ struct NativeSurface [
   poke req !addr 48 !<
   poke [req !addr + 1] [s # % 2] !<
   x11-put req 2 2 + padded # / 4 2
-  x11-put req 4 [n -> gc] 4
-  drop x11-send [n -> display] req . padded
-  'reply x11-wait-reply [n -> display] 5000
+  x11-put req 4 [n/gc] 4
+  drop x11-send [n/display] req . padded
+  'reply x11-wait-reply [n/display] 5000
   either reply # >= 32 [
     x11-get reply 16 4
   ] [
@@ -771,10 +771,10 @@ struct NativeSurface [
     poke req !addr 74 !<
     x11-put req 2 4 + padded # / 4 2
     x11-put req 4 native-target n 4
-    x11-put req 8 [n -> gc] 4
+    x11-put req 8 [n/gc] 4
     x11-put req 12 cx % 65536 2
     x11-put req 14 y % 65536 2
-    ok: x11-send [n -> display] req . padded
+    ok: x11-send [n/display] req . padded
     if chunk = 254 [
       cx: cx + native-text-width n
         x11-sub s done chunk
@@ -813,14 +813,14 @@ struct NativeSurface [
 ; Read one pixel back as RGB24 (GetImage).
 'native-read-rgb :['n Native 'x Number
     'y Number
-  'pixel x11-read-pixel [n -> display]
-    [n -> win] x y
-  'd n -> display
-  [[native-channel-back [d -> red-mask]
+  'pixel x11-read-pixel [n/display]
+    [n/win] x y
+  'd n/display
+  [[native-channel-back [d/red-mask]
       pixel] shl 16]
     bor [[native-channel-back
-      [d -> green-mask] pixel] shl 8]
-    bor [native-channel-back [d -> blue-mask]
+      [d/green-mask] pixel] shl 8]
+    bor [native-channel-back [d/blue-mask]
       pixel]
 ]
 
@@ -830,24 +830,24 @@ struct NativeSurface [
 ; KeyPress 2, ButtonPress 4, close below).
 'native-next-event :['n Native
     'timeout Number
-  'ev x11-next-event [n -> display] timeout
-  if [ev -> type] = 22 [
-    n -> w: ev -> width
-    n -> h: ev -> height
+  'ev x11-next-event [n/display] timeout
+  if [ev/type] = 22 [
+    n/w: ev/width
+    n/h: ev/height
     ; Buffered: the pixmap follows the window
     ; size, content lost, declared in the head.
-    if [n -> buffered] = 1 [
-      drop x11-free-pixmap [n -> display]
-        [n -> pix]
-      n -> pix: x11-create-pixmap
-        [n -> display] [n -> win]
-        [n -> w] [n -> h]
-      if [n -> pix] = 0 [ n -> buffered: 0 ]
+    if [n/buffered] = 1 [
+      drop x11-free-pixmap [n/display]
+        [n/pix]
+      n/pix: x11-create-pixmap
+        [n/display] [n/win]
+        [n/w] [n/h]
+      if [n/pix] = 0 [ n/buffered: 0 ]
     ]
   ]
   ev
 ]
 'native-close-event? :['n Native 'ev XEvent
-  [[ev -> type] = 33]
-    and [[ev -> data] = [n -> delete]]
+  [[ev/type] = 33]
+    and [[ev/data] = [n/delete]]
 ]

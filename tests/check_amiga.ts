@@ -919,12 +919,12 @@ struct Point [
     'tags array [7 8]
 ]
 print p
-prin p -> label
+prin p/label
 prin " "
-print [p -> loc] -> x
-p -> label: "P2"
-'c p -> loc
-inc c -> x
+print [p/loc]/x
+p/label: "P2"
+'c p/loc
+inc c/x
 print c
 'missing new Coord [
     'x 5
@@ -943,7 +943,7 @@ print-values pts
 prin-values p
 print ""
 foreach pts '_' 'pt' [
-    print pt -> label
+    print pt/label
 ]
 `);
 

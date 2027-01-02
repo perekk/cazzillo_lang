@@ -1,5 +1,5 @@
 // Loop guard on a struct 2Long field with a bound past
-// 2^32: while e -> huge < lim64 stamps field reads below
+// 2^32: while e/huge < lim64 stamps field reads below
 // lim64 once its interval is proven, and the stamped read
 // passed to a callee carries its bound into the parameter
 // join, so the callee's wider 64-bit test prunes. A
@@ -41,10 +41,10 @@ struct Ent ['huge 2Long]
   if v < 10000000000 !2l [ acc: acc + 1 ]
   acc]
 'check :['e Ent ${extra} 'acc 0
-  e -> huge: acc !2l * 1000000000 !2l
-  while e -> huge < ${guard} [
-    acc: acc + test e -> huge
-    e -> huge: e -> huge + 2000000000 !2l ]
+  e/huge: acc !2l * 1000000000 !2l
+  while e/huge < ${guard} [
+    acc: acc + test e/huge
+    e/huge: e/huge + 2000000000 !2l ]
   acc]
 'ent new Ent ['huge 0 !2l]
 `;

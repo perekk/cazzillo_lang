@@ -518,7 +518,7 @@ def LIGHT_GREY 15
 'gfx-blit-mode-value 0 !<
 
 'blit-mode :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
     '[gfx-blit-mode-value: 0 !<]
   ] [
@@ -2615,7 +2615,7 @@ def LIGHT_GREY 15
 
 ; --- public overloads, direct lores bodies -----------
 'graphics :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "'lores'" or name = "lores" [
     '[gfx-lores-on]
   ] [

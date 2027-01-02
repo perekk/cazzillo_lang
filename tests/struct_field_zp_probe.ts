@@ -19,33 +19,33 @@ struct Inner ['v Number]
 struct Ent ['pos Number 'life Byte 'score Long 'name String 'inner Inner]
 'ent new Ent ['pos 1234 'life 7 !< 'score 99 !l 'name "ciao" 'inner new Inner ['v 55]]
 'alias ent
-alias -> pos: alias -> pos + 1
-prin ent -> pos prin " "
-prin ent -> life !n + ent -> pos prin " "
-prin ent -> pos - ent -> life !n prin " "
-'accL ent -> score
+alias/pos: alias/pos + 1
+prin ent/pos prin " "
+prin ent/life !n + ent/pos prin " "
+prin ent/pos - ent/life !n prin " "
+'accL ent/score
 prin accL prin " "
-'s ent -> name
+'s ent/name
 prin s prin " "
-'in ent -> inner
-prin in -> v prin " "
-prin ent -> inner -> v prin " "
+'in ent/inner
+prin in/v prin " "
+prin ent/inner/v prin " "
 ent: new Ent ['pos 10 'life 1 !< 'score 2 !l 'name "x" 'inner new Inner ['v 3]]
-prin alias -> pos prin " " prin ent -> pos prin " "
+prin alias/pos prin " " prin ent/pos prin " "
 struct Mob ['pos Number 'life Number]
 'mobs array 4 Mob
 loop 'k' 4 '[ change mobs k new Mob ['pos 100 + k 'life 200 + k] ]
-prin [mobs at 2] -> pos + [mobs at 2] -> life prin " "
-'bump :['e Ent 'by Number e -> pos: e -> pos + by e -> pos]
-prin bump ent 5 prin " " prin ent -> pos prin " "
+prin [mobs at 2]/pos + [mobs at 2]/life prin " "
+'bump :['e Ent 'by Number e/pos: e/pos + by e/pos]
+prin bump ent 5 prin " " prin ent/pos prin " "
 'accN 0
-loop 'i' 100 '[ accN: ent -> pos + i ent -> life: ent -> life + 1 !< ]
-prin accN prin " " prin ent -> life !n prin " "
+loop 'i' 100 '[ accN: ent/pos + i ent/life: ent/life + 1 !< ]
+prin accN prin " " prin ent/life !n prin " "
 struct Big [${bigFields} 'target Number]
 'big new Big ['target 4321]
-prin big -> target prin " "
-big -> target: big -> target + 1
-prin big -> target prin " DONE"
+prin big/target prin " "
+big/target: big/target + 1
+prin big/target prin " DONE"
 `);
 
 async function runCli(args: string[]) {

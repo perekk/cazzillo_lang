@@ -72,7 +72,7 @@ ${tab}
 'acc 0
 'i 0
 while i < 2 [
-  acc: acc + [tab at [[e -> arr] at i]]
+  acc: acc + [tab at [[e/arr] at i]]
   inc i ]
 prin acc prin " DONE"
 `, "3200 DONE");

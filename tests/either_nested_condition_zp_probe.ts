@@ -62,7 +62,7 @@ check("stamp inner either in or selects outer branch",
 const exactAnd = await program("nested-exact-and", `include "lib/c64.cazz"
 struct Box ['b Bool]
 'e new Box ['b [either 3 < 5 [true] [false]]]
-'y either [either e -> b [true] [false]] and [9 > 1] [7] [9]
+'y either [either e/b [true] [false]] and [9 > 1] [7] [9]
 'acc 0
 if y < 8 [ acc: acc + 1 ]
 if y > 6 [ acc: acc + 10 ]

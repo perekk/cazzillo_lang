@@ -21,35 +21,35 @@ include "lib/os.cazz"
 ]
 
 'epoch civil-from-epoch 0
-check "epoch year" epoch -> year = 1970
-check "epoch month" epoch -> month = 1
-check "epoch day" epoch -> day = 1
-check "epoch time" epoch -> hour + epoch -> minute + epoch -> second = 0
-check "epoch weekday thursday" epoch -> weekday = 4
+check "epoch year" epoch/year = 1970
+check "epoch month" epoch/month = 1
+check "epoch day" epoch/day = 1
+check "epoch time" epoch/hour + epoch/minute + epoch/second = 0
+check "epoch weekday thursday" epoch/weekday = 4
 
 'leap civil-from-epoch 951782400
 check "leap day 2000-02-29"
-  [leap -> year = 2000] and [leap -> month = 2] and [leap -> day = 29]
-check "leap weekday tuesday" leap -> weekday = 2
+  [leap/year = 2000] and [leap/month = 2] and [leap/day = 29]
+check "leap weekday tuesday" leap/weekday = 2
 
 'known civil-from-epoch 1767139200
 check "known 2025-12-31"
-  [known -> year = 2025] and [known -> month = 12] and [known -> day = 31]
+  [known/year = 2025] and [known/month = 12] and [known/day = 31]
 
 'century civil-from-epoch 4107542400
 check "2100 not leap, 2100-03-01"
-  [century -> year = 2100] and [century -> month = 3] and [century -> day = 1]
+  [century/year = 2100] and [century/month = 3] and [century/day = 1]
 
 't now
 check "now after 2026" t > 1767225600
 check "now no error" os-error = 0 !sn
 'd date-time
-check "date-time year range" [d -> year >= 2026] and [d -> year < 2100]
+check "date-time year range" [d/year >= 2026] and [d/year < 2100]
 check "date-time fields range"
-  [d -> month >= 1] and [d -> month <= 12]
-    and [d -> day >= 1] and [d -> day <= 31]
-    and [d -> hour <= 23] and [d -> minute <= 59]
-    and [d -> second <= 60] and [d -> weekday <= 6]
+  [d/month >= 1] and [d/month <= 12]
+    and [d/day >= 1] and [d/day <= 31]
+    and [d/hour <= 23] and [d/minute <= 59]
+    and [d/second <= 60] and [d/weekday <= 6]
 's date-time-string
 check "date-time-string shape" s # = 19
 

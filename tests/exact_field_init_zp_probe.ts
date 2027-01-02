@@ -44,7 +44,7 @@ ${setup}
   'k ${init}
 ]
 'x [peek 49152] !<
-'y x * e -> k
+'y x * e/k
 prin y prin " DONE"
 `;
 const flag = `'flag [peek 49152] = 0 !<`;
@@ -75,10 +75,10 @@ struct Other [
   'm 7
 ]
 'e new Cfg [
-  'k f -> m
+  'k f/m
 ]
 'x [peek 49152] !<
-'y x * e -> k
+'y x * e/k
 prin y prin " DONE"
 `, "0 DONE");
 check("field from exact field stays exact",
@@ -91,7 +91,7 @@ struct Cfg [
 'e new Cfg [
   'k 7
 ]
-'kk e -> k
+'kk e/k
 'x [peek 49152] !<
 'y x * kk
 prin y prin " DONE"
@@ -118,7 +118,7 @@ struct Cfg [
   'k kk / 2 !sn
   'r kk % 2 !sn
 ]
-prin e -> k prin " " prin e -> r prin " DONE"
+prin e/k prin " " prin e/r prin " DONE"
 `, "-3 -1 DONE");
 check("signed exact init compiles", signed.prg > 0, "no prg");
 console.log(failures === 0 ? "EXACT FIELD INIT ZP PROBE ALL OK" : `${failures} FAILURES`);

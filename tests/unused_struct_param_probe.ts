@@ -13,7 +13,7 @@ const sourcePath = `${dir}/unusedstructprobe.cazz`;
 Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['life Byte]
 'check :['e Ent 'f Ent 'acc 0
-  if e -> life = f -> life [ acc: acc + 2 ]
+  if e/life = f/life [ acc: acc + 2 ]
   acc]
 'ent new Ent ['life 7 !<]
 'foe new Ent ['life 7 !<]

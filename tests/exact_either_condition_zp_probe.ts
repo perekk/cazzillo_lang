@@ -57,7 +57,7 @@ struct Cfg [
 'e new Cfg [
   'k either [3 < 5] [7] [9]
 ]
-'k e -> k
+'k e/k
 'x [peek 49152] !< + 1
 'y x * k
 prin y prin " DONE"
@@ -66,7 +66,7 @@ check("field exact either feeds exact multiplier",
     field.includes("R0 * 7 by Horner"), "runtime multiply loop emitted");
 // Exact condition read from a field: the condition
 // is not a literal comparison the earlier folds see,
-// only the exact-bits analysis knows e -> b is true.
+// only the exact-bits analysis knows e/b is true.
 const fieldCond = await program("field-cond", `include "lib/c64.cazz"
 struct Cfg [
   'b Bool
@@ -75,7 +75,7 @@ struct Cfg [
   'b [3 < 5]
 ]
 'x [peek 49152] !< + 1
-'y x * [either e -> b [7] [9]]
+'y x * [either e/b [7] [9]]
 prin y prin " DONE"
 `, "7 DONE");
 check("exact field condition selects then branch",

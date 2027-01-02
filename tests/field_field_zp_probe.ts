@@ -12,18 +12,18 @@ Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['pos Number 'life Byte 'alive Bool]
 'check :['e Ent 'f Ent 'acc 0 'b false
   loop 'i' 100 '[
-    if e -> pos = f -> pos [ acc: acc + 1 ]
-    if e -> life = f -> life [ acc: acc + 2 ]
-    if e -> pos < f -> pos [ acc: acc + 4 ]
-    if e -> pos <= f -> pos [ acc: acc + 64 ]
-    if e -> pos >= f -> pos [ acc: acc + 128 ]
-    if e -> pos = e -> pos [ acc: acc + 32 ]
-    b: e -> pos = f -> pos
+    if e/pos = f/pos [ acc: acc + 1 ]
+    if e/life = f/life [ acc: acc + 2 ]
+    if e/pos < f/pos [ acc: acc + 4 ]
+    if e/pos <= f/pos [ acc: acc + 64 ]
+    if e/pos >= f/pos [ acc: acc + 128 ]
+    if e/pos = e/pos [ acc: acc + 32 ]
+    b: e/pos = f/pos
     if b [ acc: acc + 8 ]
-    b: e -> pos < f -> pos
+    b: e/pos < f/pos
     if b [ acc: acc + 16 ]
-    e -> pos: e -> pos + 1
-    f -> pos: f -> pos + 2 ]
+    e/pos: e/pos + 1
+    f/pos: f/pos + 2 ]
   acc]
 'ent new Ent ['pos 50 'life 7 !< 'alive true]
 'foe new Ent ['pos 50 'life 7 !< 'alive true]

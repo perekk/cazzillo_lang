@@ -96,12 +96,12 @@ print sbs at 1
   's -9223372036854775808 !s2l
   'name "R"
 ]
-psb r -> b psn r -> n psl r -> l prin r -> name prin " "
-r -> b: 127 !sb
-inc r -> b
-psb r -> b
-r -> s: r -> s + 1
-print r -> s = -9223372036854775807 !s2l
+psb r/b psn r/n psl r/l prin r/name prin " "
+r/b: 127 !sb
+inc r/b
+psb r/b
+r/s: r/s + 1
+print r/s = -9223372036854775807 !s2l
 prin r
 print ""
 ; composite print of arrays; either/if/while signed

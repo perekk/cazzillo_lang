@@ -4,7 +4,7 @@ include "lib/core.cazz"
 prin "STARTING STACK:" print initial_stack
 struct Point ['y Number]
 'pt1 new Point ['y 420]
-     pt1 -> y: 2   print ""
+     pt1/y: 2   print ""
 ;IN  0   3  0  0   1
 ;OUT 1   0  1  1   0
 
@@ -21,13 +21,13 @@ struct Point ['y Number]
 ]
 
 'test3 :[
-     pt1 -> y: 2
+     pt1/y: 2
 ;IN  0   3  0  0
 ;OUT 1   0  1  1
 ]
 
 'test4 :[
-     pt1 -> y
+     pt1/y
 ;IN  0   2  0  
 ;OUT 1   1  1  
 ]

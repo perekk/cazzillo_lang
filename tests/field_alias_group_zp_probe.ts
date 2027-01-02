@@ -47,43 +47,43 @@ prin acc prin " DONE"
 `;
 const src = `'vals array [1000000000 !2l 2000000000 !2l]\n'e new Box ['arr vals]`;
 const fieldFromField = await program("field-from-field",
-    body(`${src}\n'f new Box ['arr e -> arr]`, "[f -> arr]"), "12 DONE");
+    body(`${src}\n'f new Box ['arr e/arr]`, "[f/arr]"), "12 DONE");
 check("field from field prunes one wide compare",
     wide(fieldFromField) === 1, `wide compares: ${wide(fieldFromField)}`);
 const otherName = await program("field-from-field-other-name",
-    body(`${src}\n'f new Crate ['items e -> arr]`, "[f -> items]"), "12 DONE");
+    body(`${src}\n'f new Crate ['items e/arr]`, "[f/items]"), "12 DONE");
 check("field from field other name prunes",
     wide(otherName) === 1, `wide compares: ${wide(otherName)}`);
 const alias = await program("alias-of-field",
-    body(`${src}\n'a e -> arr`, "a"), "12 DONE");
+    body(`${src}\n'a e/arr`, "a"), "12 DONE");
 check("alias of field prunes like the field",
     wide(alias) === 1, `wide compares: ${wide(alias)}`);
 const setArrow = await program("set-arrow-from-field",
-    body(`${src}\n'f new Box ['arr [array [1200000000 !2l]]]\nf -> arr: e -> arr`,
-        "[f -> arr]"), "12 DONE");
+    body(`${src}\n'f new Box ['arr [array [1200000000 !2l]]]\nf/arr: e/arr`,
+        "[f/arr]"), "12 DONE");
 check("set_arrow from field prunes",
     wide(setArrow) === 1, `wide compares: ${wide(setArrow)}`);
 // Change through the alias joins: still in range.
 const change = await program("change-through-alias",
-    body(`${src}\n'a e -> arr\nchange a 0 1200000000 !2l`, "a"), "12 DONE");
+    body(`${src}\n'a e/arr\nchange a 0 1200000000 !2l`, "a"), "12 DONE");
 check("change through alias joins",
     wide(change) === 1, `wide compares: ${wide(change)}`);
 // Change through the alias past the bound widens
 // the binder over the field too.
 const changeBig = await program("change-through-alias-big",
-    body(`${src}\n'a e -> arr\nchange a 0 20000000000 !2l`, "[e -> arr]"),
+    body(`${src}\n'a e/arr\nchange a 0 20000000000 !2l`, "[e/arr]"),
     "21 DONE");
 check("big change through alias keeps test live",
     wide(changeBig) === 2, `wide compares: ${wide(changeBig)}`);
 // Stored away proves nothing.
 const stored = await program("field-stored-away",
-    body(`${src}\n'holder array [e -> arr]\nchange [holder at 0] 0 20000000000 !2l`,
-        "[e -> arr]"), "21 DONE");
+    body(`${src}\n'holder array [e/arr]\nchange [holder at 0] 0 20000000000 !2l`,
+        "[e/arr]"), "21 DONE");
 check("stored away field proves nothing",
     wide(stored) === 2, `wide compares: ${wide(stored)}`);
 // Mutating pass through the alias proves nothing.
 const mutating = await program("mutating-pass-alias",
-    body(`${src}\n'bump :['x array 2Long change x 0 20000000000 !2l]\n'a e -> arr\nbump a`,
+    body(`${src}\n'bump :['x array 2Long change x 0 20000000000 !2l]\n'a e/arr\nbump a`,
         "a"), "21 DONE");
 check("mutating pass through alias proves nothing",
     wide(mutating) === 2, `wide compares: ${wide(mutating)}`);

@@ -1159,11 +1159,11 @@ export function simGetWordValue(simEnv: SimEnvironment, token: Token, context: C
 // single interpolation surrounded by punctuation ('{var},
 // '{v}', "{n}") inherits the interpolated provenance.
 export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, context: Context): { text: string, metadata: WordMetadata } {
-    const joinParts = (parts: { text: string, metadata: WordMetadata }[], separator: string) => {
+    const joinParts = (parts: { text: string, metadata: WordMetadata }[], separator: string | string[]) => {
         let text = "";
         const segments: WordSegment[] = [];
         parts.forEach((part, i) => {
-            if (i > 0) text += separator;
+            if (i > 0) text += Array.isArray(separator) ? separator[i - 1] : separator;
             const offset = text.length;
             if (part.metadata.segments) {
                 for (const seg of part.metadata.segments) {
@@ -1178,13 +1178,20 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
     };
     const born = bornWordMetadata(simEnv, token);
     const literalPart = (text: string) => ({ text, metadata: born });
+    // A flat field path (base, arrow, field tokens not
+    // yet grouped) materialises attached, s/nome, so
+    // re-tokenising reads the path and not a division.
+    const joinTokenParts = (tokens: Token[]) => joinParts(
+        tokens.map(child => materializeTemplateToken(simEnv, child, context)),
+        tokens.slice(1).map((child, i) =>
+            child.type === "arrow" || tokens[i].type === "arrow" ? "" : " "));
 
     // A group node inside a template (a splice inside quoted
     // code for a generated macro) materialises as its childs
     // joined by spaces, keeping their provenance segments and
     // the group boundary.
     if (token.type === "group") {
-        const joined = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+        const joined = joinTokenParts(token.childs);
         const groupId = token.metadata?.groupId ?? ++S.macroGroupIndex;
         const segments = joined.segments.map(seg => ({
             ...seg,
@@ -1195,13 +1202,13 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
 
     if (isABlock(token)) {
         if (token.type === "prog") {
-            const joined = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+            const joined = joinTokenParts(token.childs);
             return { text: joined.text, metadata: { ...born, segments: joined.segments } };
         }
         const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
         // tokenToString puts no space after the prefix or
         // before the closing bracket; rebuild exactly.
-        const inner = joinParts(token.childs.map(child => materializeTemplateToken(simEnv, child, context)), " ");
+        const inner = joinTokenParts(token.childs);
         const segments: WordSegment[] = [
             { start: 0, end: prefix.length, metadata: born },
             ...inner.segments.map(seg => ({ start: seg.start + prefix.length, end: seg.end + prefix.length, metadata: seg.metadata })),
@@ -1213,7 +1220,24 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
     if (token.childs.length > 0) {
         const childParts = token.childs.map(child => materializeTemplateToken(simEnv, child, context));
         let parts: { text: string, metadata: WordMetadata }[];
-        if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
+        let separators: string | string[] = " ";
+        if (token.type === "arrow" && childParts.length === 2) {
+            // Field path, attached: base/field. A base
+            // that is not a plain name or path keeps its
+            // brackets, as in tokenToString.
+            const base = token.childs[0];
+            parts = base.type === "word" || base.type === "arrow"
+                ? [childParts[0], literalPart("/"), childParts[1]]
+                : [literalPart("["), childParts[0], literalPart("]/"), childParts[1]];
+            separators = parts.length === 3 ? ["", ""] : ["", "", ""];
+        } else if (token.type === "set_arrow" && childParts.length === 3) {
+            const base = token.childs[0];
+            parts = base.type === "word" || base.type === "arrow"
+                ? [childParts[0], literalPart("/"), childParts[1], literalPart(":"), childParts[2]]
+                : [literalPart("["), childParts[0], literalPart("]/"), childParts[1], literalPart(":"), childParts[2]];
+            separators = parts.length === 5
+                ? ["", "", "", " "] : ["", "", "", "", " "];
+        } else if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
             // As in tokenToString: the consumed result
             // type goes back into the materialised text.
             parts = [literalPart("asm " + typeToStrType(token.asmOut)), ...childParts];
@@ -1227,7 +1251,7 @@ export function materializeTemplateToken(simEnv: SimEnvironment, token: Token, c
             logError(token.loc, `'${token.txt}' Cannot determine the instruction position`);
             exit();
         }
-        const joined = joinParts(parts, " ");
+        const joined = joinParts(parts, separators);
         return { text: joined.text, metadata: { ...born, segments: joined.segments } };
     }
 

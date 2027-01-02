@@ -4262,14 +4262,21 @@ export function isABlock(token: Token): boolean {
 }
 
 export function tokenToString(token: Token): string {
+    // A flat field path (base, arrow, field tokens not
+    // yet grouped) joins attached, s/nome, so the text
+    // re-tokenises as a path and not as a division.
+    const joinFlat = (tokens: Token[]) => tokens
+        .map((child, i) => (i > 0
+            && child.type !== "arrow" && tokens[i - 1].type !== "arrow"
+            ? " " : "") + tokenToString(child)).join("");
 
     if (token.type === "group") {
-        return token.childs.map(child => tokenToString(child)).join(" ");
+        return joinFlat(token.childs);
     }
     if (isABlock(token)) {
-        if (token.type === "prog") return token.childs.map(child => tokenToString(child)).join(" ");
+        if (token.type === "prog") return joinFlat(token.childs);
         const prefix = token.type === "ref_block" ? ":[" : token.type === "word_block" ? "'[" : "[";
-        return prefix + token.childs.map(child => tokenToString(child)).join(" ") + "]";
+        return prefix + joinFlat(token.childs) + "]";
     } else if (token.type === "asm" && token.asmOut !== undefined && token.asmOut !== "void") {
         // The result type token was consumed into asmOut
         // at parse time: put it back in the text, so a
@@ -4278,6 +4285,21 @@ export function tokenToString(token: Token): string {
         // its declared result type through re-tokenising.
         return "asm " + typeToStrType(token.asmOut)
             + (token.childs.length > 0 ? " " + token.childs.map(child => tokenToString(child)).join(" ") : "");
+    } else if (token.type === "arrow" && token.childs.length === 2) {
+        // Field path: written attached, base/field, so
+        // re-tokenising the materialised text reads the
+        // path again and not a division. A base that is
+        // not a plain name or path keeps its brackets.
+        const base = token.childs[0];
+        const baseText = base.type === "word" || base.type === "arrow"
+            ? tokenToString(base) : "[" + tokenToString(base) + "]";
+        return baseText + "/" + token.childs[1].txt;
+    } else if (token.type === "set_arrow" && token.childs.length === 3) {
+        const base = token.childs[0];
+        const baseText = base.type === "word" || base.type === "arrow"
+            ? tokenToString(base) : "[" + tokenToString(base) + "]";
+        return baseText + "/" + token.childs[1].txt + ": "
+            + tokenToString(token.childs[2]);
     } else if (token.childs.length > 0) {
         if (token.position === "prefix") {
             return token.sourceTxt + " " + token.childs.map(child => tokenToString(child)).join(" ");

@@ -53,10 +53,10 @@ struct Mob [
   'pos [peek 49152] !n + 20
 ]
 'acc 0
-while e -> pos > 10 [
-  if e -> pos < 5 [ acc: acc + 100 ]
-  if e -> pos > 5 [ acc: acc + 1 ]
-  e -> pos: e -> pos - 5 ]
+while e/pos > 10 [
+  if e/pos < 5 [ acc: acc + 100 ]
+  if e/pos > 5 [ acc: acc + 1 ]
+  e/pos: e/pos - 5 ]
 prin acc prin " DONE"
 `, "2 DONE");
 check("field lower guard prunes inner compares",

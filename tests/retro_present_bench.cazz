@@ -12,7 +12,7 @@ include "lib/x11.cazz"
 include "lib/retro.cazz"
 
 'pbr retro-open "present bench" 1280 800
-'pbd pbr -> display
+'pbd pbr/display
 'pby 0
 while pby < 200 [
   'pbx 0
@@ -30,9 +30,9 @@ while pbsi < 3 [
     [either pbsi = 1 [1000] [777]]
   'pbh either pbsi = 0 [800]
     [either pbsi = 1 [700] [555]]
-  drop x11-resize-window pbd [pbr -> win] pbw pbh
+  drop x11-resize-window pbd [pbr/win] pbw pbh
   'pbev retro-next-event pbr 300
-  while [[pbev -> type] = 0] ! [
+  while [[pbev/type] = 0] ! [
     pbev: retro-next-event pbr 100
   ]
   drop retro-present pbr
@@ -58,9 +58,9 @@ while pbsj < 3 [
     [either pbsj = 1 [1000] [777]]
   'pbh2 either pbsj = 0 [800]
     [either pbsj = 1 [700] [555]]
-  drop x11-resize-window pbd [pbr -> win] pbw2 pbh2
+  drop x11-resize-window pbd [pbr/win] pbw2 pbh2
   'pbev2 retro-next-event pbr 300
-  while [[pbev2 -> type] = 0] ! [
+  while [[pbev2/type] = 0] ! [
     pbev2: retro-next-event pbr 100
   ]
   drop retro-present pbr

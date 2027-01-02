@@ -110,7 +110,7 @@ if 1 + 2 < 4 and 2 * 3 > 5 [ ... ]
 | Priority | Words | Position |
 |---:|---|---|
 | 150 | `[ ... ]` grouping / blocks | — |
-| 130 | `->` struct field | infix |
+| 130 | `/` struct field path (attached, `s/nome`) | infix |
 | 120 | `at` array element | infix |
 | 100 | `!` not, `!<` `!n` `!l` `!sb` `!sn` `!sl` `!2l` `!s2l` `!str` `!word` `!bool` `!addr` casts, `#` length | postfix |
 | 100 | `bnot` | prefix |
@@ -497,9 +497,12 @@ others. Fields may be any scalar type (`Byte` through `S2Long`, `Bool`,
 before the struct that uses it, so recursive struct types are not
 supported, and a duplicate field name is an error. Creation takes
 the fields in any order and zero-fills the missing ones. Field
-access is `pt1 -> x` and `pt1 -> x: 3`; through a nested struct or
-an array element the bracket form writes: `[bag -> inner] -> x: 3`,
-`[pts at i] -> x: 3`. There is no structural equality:
+access is `pt1/x` and `pt1/x: 3`: the attached slash is a path
+divider and the component after it is the literal field name as
+written, never a variable or a string, while division keeps its
+spaces (`a / b`). Through a nested struct the path chains,
+`bag/inner/x: 3`; through an array element the bracket form
+writes `[pts at i]/x: 3`. There is no structural equality:
 comparing two structs with `=` is a compile error. Example
 `177_C64_struct_dense.cazz` exercises all of this in one file.
 In the zp backend a `new` record whose field initializers are
@@ -508,7 +511,7 @@ included — with the classic heap layout; one unsupported field
 keeps the whole construction on the classic path. Arrays of
 structs read, write and iterate in registers too (`pts at i`,
 `change pts i new Point [...]`, `foreach pts 'i' 'p' [...]`,
-`[pts at i] -> x: 3`), including field writes of every size
+`[pts at i]/x: 3`), including field writes of every size
 class and field offsets past 255.
 A struct must declare at least one field: an empty struct is a
 compile error. Array elements are not initialized at creation, for

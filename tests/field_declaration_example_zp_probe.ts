@@ -44,8 +44,8 @@ const pageCarry = (asm: string) =>
 const interval = await program("interval-example", `include "lib/c64.cazz"
 struct Ent ['pos 1000]
 'ent new Ent ['pos 90]
-ent -> pos: 95
-prin either ent -> pos < 1000 [1] [2] prin " DONE"
+ent/pos: 95
+prin either ent/pos < 1000 [1] [2] prin " DONE"
 `, "1 DONE");
 check("example does not widen field interval",
     wide(interval) === 0, `wide compares: ${wide(interval)}`);
@@ -55,12 +55,12 @@ const tab = `'tab array [${Array.from({ length: 201 }, (_, i) => (i + 1) * 100).
 const byteMax = await program("bytemax-example", `include "lib/c64.cazz"
 struct Ent ['b 200 !<]
 'ent new Ent ['b 3 !<]
-ent -> b: 4 !<
+ent/b: 4 !<
 ${tab}
 'acc 0
 'i 0
 while i < 2 [
-  acc: acc + [tab at [ent -> b]]
+  acc: acc + [tab at [ent/b]]
   inc i ]
 prin acc prin " DONE"
 `, "1000 DONE");
@@ -71,8 +71,8 @@ check("example does not widen field byte maximum",
 const length = await program("length-set-arrow", `include "lib/c64.cazz"
 struct Box ['arr array Byte]
 'e new Box ['arr array [1 !< 2 !<]]
-e -> arr: array [1 !< 2 !< 3 !< 4 !< 5 !< 6 !<]
-prin either [e -> arr #] < 5 [1] [2] prin " DONE"
+e/arr: array [1 !< 2 !< 3 !< 4 !< 5 !< 6 !<]
+prin either [e/arr #] < 5 [1] [2] prin " DONE"
 `, "2 DONE");
 check("set_arrow length keeps compare",
     (length.match(/CMP #5\b/g) ?? []).length >= 1,

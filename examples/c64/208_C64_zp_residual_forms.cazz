@@ -18,7 +18,7 @@ foreach "ab" . "cd" '_' 'v' [prin v] print ""
 'rows array [array [1 2] array [3]] foreach rows '_' 'v' [print v]
 struct P ['x Number] struct Bag ['items array Number 'ps array P]
 'bag new Bag ['items array [10 20 30] 'ps array [new P ['x 7]]]
-change [bag -> items] 1 99 print [bag -> items] at 1
-foreach [bag -> ps] '_' 'v' [print v -> x]
+change [bag/items] 1 99 print [bag/items] at 1
+foreach [bag/ps] '_' 'v' [print v/x]
 'flag [peek 1024] = 88 'c either flag [nums] [array [9]] print c
 'fact :['n Number either n = 0 [1] [n * [fact n - 1]]] print fact 5

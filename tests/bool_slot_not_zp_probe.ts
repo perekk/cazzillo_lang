@@ -18,7 +18,7 @@ struct Ent ['alive Bool 'pos Number]
     if b [ acc: acc + 2 ]
     b: [n > 50 and m > 1] !
     if b [ acc: acc + 4 ]
-    b: e -> alive !
+    b: e/alive !
     if b [ acc: acc + 8 ]
     m: m + 1
     n: n + 7 ]

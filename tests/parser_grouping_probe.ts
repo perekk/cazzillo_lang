@@ -110,9 +110,9 @@ const CASES: Case[] = [
         source: `loop i 10 [prin i]`,
         expect: "ok",
         desired: "identical AST to the quoted form above",
-        decision: "ordinal 0 is Word -> plain word i becomes lit-word; " +
+        decision: "ordinal 0 is Word/plain word i becomes lit-word; " +
             "ordinal 2 is array Word and next grouped token is a literal " +
-            "block -> quoted, body NOT grouped as code",
+            "block/quoted, body NOT grouped as code",
     },
     {
         name: "loop, expression limit n + 2 before the block",
@@ -526,7 +526,7 @@ for (const c of COMBO) {
     if (c.flag) flagged++;
     console.log(
         `${asRecorded ? "  " : "!!"} ${c.cat} | ${c.source} | ` +
-        `was ${c.today} -> now ${c.desired} | ${c.note}` +
+        `was ${c.today}/now ${c.desired} | ${c.note}` +
         (c.flag ? `\n     FLAG: ${c.flag}` : ""));
     if (verbose) console.log(`     ast: ${r.ast}`);
 }

@@ -168,25 +168,25 @@ prin arr at 0 prin " " prin arr at 1 prin " " prin sumq arr prin " "
 foreach sarr 'i' 'v' [acc: acc + v + i !s2l]
 prin acc prin " "
 'r mkrec 7
-prin r -> n prin " " prin r -> u prin " " prin r -> s prin " "
-inc r -> u
-r -> s: -9 !s2l
+prin r/n prin " " prin r/u prin " " prin r/s prin " "
+inc r/u
+r/s: -9 !s2l
 prin r prin " "
 prin sarr prin " "
 'bag new Bag ['items array [10 !2l 20 !2l] 'rec r]
-change [bag -> items] 0 999 !2l
-prin [bag -> items] at 0 prin " " prin bag -> rec -> u prin " "
+change [bag/items] 0 999 !2l
+prin [bag/items] at 0 prin " " prin bag/rec/u prin " "
 'd 15 !d / 10
-prin d -> raw prin " "
+prin d/raw prin " "
 inc d
-prin d -> raw prin " "
-d -> raw: 2500000 !s2l
-prin d -> raw prin " "
+prin d/raw prin " "
+d/raw: 2500000 !s2l
+prin d/raw prin " "
 'fat new Fat ['tot [1 !d] 'righe 7]
-prin fat -> righe prin " " prin fat -> tot -> raw prin " "
+prin fat/righe prin " " prin fat/tot/raw prin " "
 'prezzi array [1 !d 2 !d]
 change prezzi 1 3 !d
-prin [prezzi at 1] -> raw prin " "
+prin [prezzi at 1]/raw prin " "
 prin 1 !d < 2 !d prin " "
 prin 2 !d < 1 !d prin " DONE"
 `);

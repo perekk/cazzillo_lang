@@ -39,10 +39,10 @@ const wide = (asm: string) =>
 // Mutated through a callee: the wide test compares.
 const mutated = await program("mutated", `include "lib/c64.cazz"
 struct Ent ['pos 0]
-'bump :['e Ent e -> pos: 5000]
+'bump :['e Ent e/pos: 5000]
 'check :['e Ent
   bump e
-  either e -> pos < 1000 [1] [2]]
+  either e/pos < 1000 [1] [2]]
 'ent new Ent ['pos 90]
 prin check ent prin " DONE"
 `, "2 DONE");
@@ -54,7 +54,7 @@ const variable = await program("variable", `include "lib/c64.cazz"
 struct Ent ['pos 0]
 'seed [peek 49152] !< * 20
 'ent new Ent ['pos seed]
-prin either ent -> pos < 1000 [1] [2] prin " DONE"
+prin either ent/pos < 1000 [1] [2] prin " DONE"
 `, "1 DONE");
 check("variable-built field keeps wide compare",
     wide(variable) === 1, `wide compares: ${wide(variable)}`);
@@ -63,7 +63,7 @@ check("variable-built field keeps wide compare",
 const exact = await program("exact", `include "lib/c64.cazz"
 struct Ent ['pos 0]
 'ent new Ent ['pos 90]
-prin either ent -> pos < 1000 [1] [2] prin " DONE"
+prin either ent/pos < 1000 [1] [2] prin " DONE"
 `, "1 DONE");
 check("unmutated field still exact",
     wide(exact) === 0, `wide compares: ${wide(exact)}`);

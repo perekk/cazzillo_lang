@@ -12,13 +12,13 @@ Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['sb SByte 'pos Number]
 'check :['e Ent 'acc 0 'n 5000
   loop 'i' 10 '[
-    if e -> sb <= -60 !sb [ acc: acc + 1 ]
-    if e -> sb >= -60 !sb [ acc: acc + 2 ]
+    if e/sb <= -60 !sb [ acc: acc + 1 ]
+    if e/sb >= -60 !sb [ acc: acc + 2 ]
     if n <= 8191 [ acc: acc + 4 ]
     if n >= 5120 [ acc: acc + 8 ]
     if n > 5120 [ acc: acc + 16 ]
     if n <= 5120 [ acc: acc + 32 ]
-    e -> sb: e -> sb + 7 !sb
+    e/sb: e/sb + 7 !sb
     n: n + 40 ]
   acc]
 'ent new Ent ['sb -90 !sb 'pos 50]

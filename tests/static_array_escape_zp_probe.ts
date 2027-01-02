@@ -161,7 +161,7 @@ struct Box ['arr array Byte]
 'vals array [10 !< 20 !<]
 'e new Box ['arr vals]
 change vals 0 99 !<
-prin [[e -> arr] at 0] prin " DONE"
+prin [[e/arr] at 0] prin " DONE"
 `, "99 DONE", 0);
 await program("escape-either", H + `
 'vals array [10 !< 20 !<]
@@ -174,9 +174,9 @@ await program("escape-set-arrow", H + `
 struct Box ['arr array Byte]
 'e new Box ['arr array [1 !<]]
 'vals array [10 !< 20 !<]
-e -> arr: vals
+e/arr: vals
 change vals 0 99 !<
-prin [[e -> arr] at 0] prin " DONE"
+prin [[e/arr] at 0] prin " DONE"
 `, "99 DONE", 0);
 await program("escape-change-value", H + `
 'rows array [array [1 !<] array [2 !<]]
@@ -197,16 +197,16 @@ struct Outer ['inner Inner]
 'make :[ new Outer ['inner new Inner ['arr array [10 !< 20 !<]]] ]
 'e make
 'f make
-change [e -> inner -> arr] 0 99 !<
-prin [[f -> inner -> arr] at 0] prin " DONE"
+change [e/inner/arr] 0 99 !<
+prin [[f/inner/arr] at 0] prin " DONE"
 `, "10 DONE", 0);
 await program("either-field", H + `
 struct Box ['arr array Byte]
 'make :['c Bool new Box ['arr either c [array [10 !< 20 !<]] [array [30 !< 40 !<]]] ]
 'e make true
 'f make true
-change [e -> arr] 0 99 !<
-prin [[f -> arr] at 0] prin " DONE"
+change [e/arr] 0 99 !<
+prin [[f/arr] at 0] prin " DONE"
 `, "10 DONE", 0);
 // Rom-array field keeps its shared ROM table, no RAM buffer.
 await program("rom-field", H + `
@@ -214,7 +214,7 @@ struct Box ['arr rom-array Byte]
 'make :[ new Box ['arr rom-array Byte [10 20 30]] ]
 'e make
 'f make
-prin [[e -> arr] at 0] prin [[f -> arr] at 0] prin " DONE"
+prin [[e/arr] at 0] prin [[f/arr] at 0] prin " DONE"
 `, "1010 DONE", 0);
 
 // Change value snapshot across a value call that reassigns.

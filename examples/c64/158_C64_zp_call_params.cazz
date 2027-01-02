@@ -17,7 +17,7 @@ struct Point [
 'chain3 :['a Number 'b Number 'c Number a + b + c]
 'bytef :['a Byte 'b Byte a + b]
 'log :['msg String 'num Number [prin msg prin "=" print num]]
-'sumxy :['q Point q -> x + q -> y]
+'sumxy :['q Point q/x + q/y]
 'acc 0
 'bump :['n Number acc: acc + n]
 'i 0

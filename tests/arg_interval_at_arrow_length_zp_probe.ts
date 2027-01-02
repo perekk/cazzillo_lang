@@ -124,14 +124,14 @@ check("at array parameter body read prunes one wide compare",
 // back for it converges to the initial value.
 const arrowCyclic = await program("arrow-cyclic",
     body("struct Box ['big 2Long]",
-        "'e new Box ['big x] f [e -> big] n - 1"),
+        "'e new Box ['big x] f [e/big] n - 1"),
     "3 DONE");
 check("arrow field cycle prunes both wide compares",
     wide(arrowCyclic) === 0, `wide compares: ${wide(arrowCyclic)}`);
 // Growth through the field still widens.
 const arrowGrow = await program("arrow-grow",
     body("struct Box ['big 2Long]",
-        "'e new Box ['big x + 1 !2l] f [e -> big] n - 1"),
+        "'e new Box ['big x + 1 !2l] f [e/big] n - 1"),
     "3 DONE");
 check("arrow field growth proves nothing",
     wide(arrowGrow) === 2, `wide compares: ${wide(arrowGrow)}`);

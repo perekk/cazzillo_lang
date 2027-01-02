@@ -18,8 +18,8 @@ loop 'i' N '[
 loop 'step' 10 '[
   loop 'i' N '[
     'mob mobs at i
-    poke mob -> pos 32 !<
-    mob -> pos: mob -> pos + increment i
-    if mob -> pos < 1024 [mob -> pos: mob -> pos + 1000]
-    if mob -> pos > 2023 [mob -> pos: mob -> pos - 1000]
-    poke mob -> pos mob -> label]]
+    poke mob/pos 32 !<
+    mob/pos: mob/pos + increment i
+    if mob/pos < 1024 [mob/pos: mob/pos + 1000]
+    if mob/pos > 2023 [mob/pos: mob/pos - 1000]
+    poke mob/pos mob/label]]

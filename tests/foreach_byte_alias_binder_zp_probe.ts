@@ -91,7 +91,7 @@ struct Box ['arr array Byte]
 'vals byte-array [10 20]
 'e new Box ['arr vals]
 'acc 0
-foreach [e -> arr] '_' 'v' [
+foreach [e/arr] '_' 'v' [
   if v < 100 [ acc: acc + 1 ]
   if v > 15 [ acc: acc + 10 ] ]
 prin acc prin " DONE"

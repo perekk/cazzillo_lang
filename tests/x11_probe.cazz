@@ -26,8 +26,8 @@ include "lib/x11.cazz"
 
 'd x11-open
 check "connect" x11-connected? d
-check "screen size" [d -> screen-w] > 0
-check "depth" [d -> depth] >= 8
+check "screen size" [d/screen-w] > 0
+check "depth" [d/depth] >= 8
 'win x11-create-window d 320 200
 check "create window" win > 0
 'gc x11-create-gc d win
@@ -43,12 +43,12 @@ check "no x error" [x11-last-error-code d] = 0
 'pixel x11-read-pixel d win 20 20
 check "pixel red" pixel = red
 'outside x11-read-pixel d win 300 190
-check "pixel background" outside = [d -> black]
+check "pixel background" outside = [d/black]
 'exposed false
 'tries 0
 while [exposed !] and [tries < 20] [
   'ev x11-next-event d 500
-  if [ev -> type] = 12 [ exposed: true ]
+  if [ev/type] = 12 [ exposed: true ]
   inc tries
 ]
 check "expose event" exposed
@@ -58,7 +58,7 @@ check "copy area" x11-copy-area d win win gc
   10 10 50 25 150 100
 check "sync after copy" x11-sync d
 'ev2 x11-next-event d 200
-check "copy no expose event" [ev2 -> type] = 0
+check "copy no expose event" [ev2/type] = 0
 check "exposures on"
   x11-set-graphics-exposures d gc true
 check "copy area exposures" x11-copy-area d
@@ -66,8 +66,8 @@ check "copy area exposures" x11-copy-area d
 check "sync exposures" x11-sync d
 'ev3 x11-next-event d 1000
 check "copy expose event"
-  either [ev3 -> type] = 14 [true]
-    [[ev3 -> type] = 13]
+  either [ev3/type] = 14 [true]
+    [[ev3/type] = 13]
 ; Event flood through the queue (Lorenzo):
 ; 2000 copies with exposures on queue 2000
 ; packets during the sync; draining delivers
@@ -79,19 +79,19 @@ while flood < 2000 [
   inc flood
 ]
 check "flood sync" x11-sync d
-check "flood queued" [d -> queue-len] = 64000
+check "flood queued" [d/queue-len] = 64000
 'drained 0
 'tries2 0
 while [drained < 2000] and [tries2 < 2100] [
   'ev4 x11-next-event d 1000
-  if either [ev4 -> type] = 14 [true]
-      [[ev4 -> type] = 13] [
+  if either [ev4/type] = 14 [true]
+      [[ev4/type] = 13] [
     inc drained
   ]
   inc tries2
 ]
 check "flood drained" drained = 2000
-check "flood queue empty" [d -> queue-len] = 0
+check "flood queue empty" [d/queue-len] = 0
 check "close" x11-close d
 
 either fails = 0 [

@@ -35,10 +35,10 @@ struct Ent ['big Long]
   acc]
 'setup :['p Long lim: p 0]
 'check :['e Ent 'bound Long 'acc 0
-  e -> big: acc * 1000 !l
-  while e -> big < bound [
-    acc: acc + setup e -> big
-    e -> big: e -> big + 10000 !l ]
+  e/big: acc * 1000 !l
+  while e/big < bound [
+    acc: acc + setup e/big
+    e/big: e/big + 10000 !l ]
   acc]
 'ent new Ent ['big 0 !l]
 'flag [peek 49152] = 0 !<

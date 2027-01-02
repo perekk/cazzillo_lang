@@ -78,10 +78,10 @@ struct Mob [
 'e new Mob [
   'pos [peek 49152] !n + 20
 ]
-while e -> pos > 10 [ dec e -> pos ]
+while e/pos > 10 [ dec e/pos ]
 'acc 0
-if e -> pos < 5 [ acc: acc + 100 ]
-if e -> pos > 5 [ acc: acc + 1 ]
+if e/pos < 5 [ acc: acc + 100 ]
+if e/pos > 5 [ acc: acc + 1 ]
 prin acc prin " DONE"
 `, "1 DONE");
 check("field guarded dec lo prunes",

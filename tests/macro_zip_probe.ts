@@ -65,8 +65,8 @@ function probe(source: string): Result {
 const HEAD = `include "lib/std.cazz"
 struct Persona ['nome String 'eta Number]
 'zip :[postfix priority 40 'campi array Syntax any 'defines Syntax any 'tipo Syntax any 'as Syntax any 'valori array Syntax any
-  if [defines -> parola !str = "'defines'"] ! [error defines "zip: expected defines between the fields and the type"]
-  if [as -> parola !str = "'as'"] ! [error as "zip: expected as between the type and the values"]
+  if [defines/parola !str = "'defines'"] ! [error defines "zip: expected defines between the fields and the type"]
+  if [as/parola !str = "'as'"] ! [error as "zip: expected as between the type and the values"]
   if [campi # = valori #] ! [
     'nodo either valori # > 0 [valori at 0] [campi at 0]
     error nodo "zip: fields and values count differ"]
@@ -78,7 +78,7 @@ struct Persona ['nome String 'eta Number]
     result: '[ {result} '{campo} {valore} ] !syntax
     inc i
   ]
-  'campi-costruiti result -> figli
+  'campi-costruiti result/figli
   '[new {tipo} [{campi-costruiti}]] !syntax]
 `;
 
@@ -88,15 +88,15 @@ const cases: Case[] = [
     {
         name: "exact form",
         source: `${HEAD}'p [nome eta] defines Persona as ["davide" 57] zip
-print p -> nome
-print p -> eta`,
+print p/nome
+print p/eta`,
     },
     // Field order is the caller's, not the struct's.
     {
         name: "fields out of struct order",
         source: `${HEAD}'p [eta nome] defines Persona as [57 "davide"] zip
-print p -> nome
-print p -> eta`,
+print p/nome
+print p/eta`,
     },
     // Values are expressions in the caller context,
     // spliced once into the constructor.
@@ -105,7 +105,7 @@ print p -> eta`,
         source: `${HEAD}'nome-utente "davide"
 'anni 50
 'p [nome eta] defines Persona as [nome-utente anni + 7] zip
-print p -> eta`,
+print p/eta`,
     },
     // Assignment and value positions; code before and
     // after on neighbouring statements.
@@ -113,31 +113,31 @@ print p -> eta`,
         name: "assignment",
         source: `${HEAD}'p [nome eta] defines Persona as ["davide" 57] zip
 p: [eta nome] defines Persona as [58 "marti"] zip
-print p -> nome`,
+print p/nome`,
     },
     {
         name: "value in either",
         source: `${HEAD}'p either true [[nome eta] defines Persona as ["davide" 57] zip] [[nome eta] defines Persona as ["marti" 58] zip]
-print p -> nome`,
+print p/nome`,
     },
     {
         name: "code before and after",
         source: `${HEAD}print 1
 'p [nome eta] defines Persona as ["davide" 57] zip
-print p -> eta
+print p/eta
 print 2`,
     },
     {
         name: "explicit markers and fields",
         source: `${HEAD}'p ['nome' 'eta'] 'defines' Persona 'as' ["davide" 57] zip
-print p -> eta`,
+print p/eta`,
     },
     // A second postfix DSL macro with its own marker:
     // the mechanism is general, not sewn on zip.
     {
         name: "second postfix marker macro",
         source: `${HEAD}'pair-sum :[postfix priority 40 'sinistra array Syntax any 'with Syntax any 'destra array Syntax any
-  if [with -> parola !str = "'with'"] ! [error with "pair-sum: expected with between the blocks"]
+  if [with/parola !str = "'with'"] ! [error with "pair-sum: expected with between the blocks"]
   'a sinistra at 0
   'b destra at 0
   'c sinistra at 1
@@ -155,13 +155,13 @@ print [1 2] with [10 20] pair-sum`,
         name: "zip inside a !syntax template",
         source: `${HEAD}'crea :[ '[ [nome eta] defines Persona as ["davide" 57] zip ] !syntax]
 'p crea
-print p -> nome
-print p -> eta`,
+print p/nome
+print p/eta`,
     },
     {
         name: "second grammar macro inside a !syntax template",
         source: `${HEAD}'somma :[postfix priority 40 'nomi array Syntax any 'con Syntax any 'valori array Syntax any
-  if [con -> parola !str = "'con'"] ! [error con "somma: expected con"]
+  if [con/parola !str = "'con'"] ! [error con "somma: expected con"]
   'a valori at 0
   'b valori at 1
   '[{a} + {b}] !syntax]

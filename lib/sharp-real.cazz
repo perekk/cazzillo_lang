@@ -28,10 +28,10 @@ struct RealParts [
 ]
 
 'real-same-sign :[ 'a RealParts 'b RealParts
-    either a -> neg [
-        either b -> neg [ true ] [ false ]
+    either a/neg [
+        either b/neg [ true ] [ false ]
     ] [
-        either b -> neg [ false ] [ true ]
+        either b/neg [ false ] [ true ]
     ]
 ]
 
@@ -66,9 +66,9 @@ struct RealParts [
             real-zero-parts
         ] [
             'p new RealParts []
-            p -> neg: neg
-            p -> digits: digits
-            p -> exp: e
+            p/neg: neg
+            p/digits: digits
+            p/exp: e
             p
         ]
     ]
@@ -78,8 +78,8 @@ struct RealParts [
     'raw a !2Long
     'p new RealParts []
     'eb [raw shr 56 band 255 !2l] !sl
-    p -> exp: [either eb >= 128 [ eb - 256 ] [ eb ]] !sn
-    p -> neg: [raw shr 48 band 255 !2l] = 128 !2l
+    p/exp: [either eb >= 128 [ eb - 256 ] [ eb ]] !sn
+    p/neg: [raw shr 48 band 255 !2l] = 128 !2l
     'weight 100000000 !s2l
     'digits 0 !s2l
     loop i 5 [
@@ -89,21 +89,21 @@ struct RealParts [
         digits: digits + v !s2l * weight
         weight: weight / 100 !s2l
     ]
-    p -> digits: digits
-    if p -> digits = 0 !s2l [
-        p -> neg: false
-        p -> exp: 0
+    p/digits: digits
+    if p/digits = 0 !s2l [
+        p/neg: false
+        p/exp: 0
     ]
     p
 ]
 
 'real-encode :[ 'p RealParts
-    either p -> digits = 0 !s2l [
+    either p/digits = 0 !s2l [
         0 !2l !Real
     ] [
-        'raw [[p -> exp band 255] !2l shl 56]
-        if p -> neg [ raw: raw bor [128 !2l shl 48] ]
-        'digits p -> digits
+        'raw [[p/exp band 255] !2l shl 56]
+        if p/neg [ raw: raw bor [128 !2l shl 48] ]
+        'digits p/digits
         'weight 100000000 !s2l
         loop i 5 [
             'v digits / weight % 100 !s2l !sl
@@ -117,18 +117,18 @@ struct RealParts [
 ]
 
 'real-add-parts :[ 'a RealParts 'b RealParts
-    either a -> digits = 0 !s2l [ b ] [
-    either b -> digits = 0 !s2l [ a ] [
-    either a -> exp < b -> exp [
+    either a/digits = 0 !s2l [ b ] [
+    either b/digits = 0 !s2l [ a ] [
+    either a/exp < b/exp [
         real-add-parts b a
     ] [
-        'diff a -> exp - b -> exp
+        'diff a/exp - b/exp
         either diff > 11 [ a ] [
-            'sa a -> digits * 10 !s2l
+            'sa a/digits * 10 !s2l
             'sb either diff = 0 [
-                b -> digits * 10 !s2l
+                b/digits * 10 !s2l
             ] [
-                b -> digits / real-pow10 [diff - 1]
+                b/digits / real-pow10 [diff - 1]
             ]
             'sum either [real-same-sign a b] [
                 sa + sb
@@ -139,9 +139,9 @@ struct RealParts [
                 real-zero-parts
             ] [
                 real-normalize
-                    [either sum < 0 !s2l [ [a -> neg] ! ] [ a -> neg ]]
+                    [either sum < 0 !s2l [ [a/neg] ! ] [ a/neg ]]
                     [either sum < 0 !s2l [ 0 !s2l - sum ] [ sum ]]
-                    [a -> exp - 10]
+                    [a/exp - 10]
             ]
         ]
     ]]]
@@ -149,65 +149,65 @@ struct RealParts [
 
 'real-neg-parts :[ 'a RealParts
     'p new RealParts []
-    p -> neg: [[a -> digits = 0 !s2l] !] and [a -> neg] !
-    p -> digits: a -> digits
-    p -> exp: a -> exp
+    p/neg: [[a/digits = 0 !s2l] !] and [a/neg] !
+    p/digits: a/digits
+    p/exp: a/exp
     p
 ]
 
 'real-mul-parts :[ 'a RealParts 'b RealParts
-    either [a -> digits = 0 !s2l] or [b -> digits = 0 !s2l] [
+    either [a/digits = 0 !s2l] or [b/digits = 0 !s2l] [
         real-zero-parts
     ] [
-        'ah a -> digits / 100000 !s2l
-        'al a -> digits % 100000 !s2l
-        'bh b -> digits / 100000 !s2l
-        'bl b -> digits % 100000 !s2l
+        'ah a/digits / 100000 !s2l
+        'al a/digits % 100000 !s2l
+        'bh b/digits / 100000 !s2l
+        'bl b/digits % 100000 !s2l
         'mid ah * bl + al * bh
         'low al * bl
         'p ah * bh * 10 !s2l + mid / 10000 !s2l
         'rest [mid % 10000 !s2l] * 100000 !s2l + low
         if rest >= 500000000 !s2l [ inc p ]
         real-normalize [[real-same-sign a b] !] p
-            [a -> exp + b -> exp - 9]
+            [a/exp + b/exp - 9]
     ]
 ]
 
 'real-div-parts :[ 'a RealParts 'b RealParts
-    if b -> digits = 0 !s2l [ error "ERR REAL 38" ]
-    either a -> digits = 0 !s2l [
+    if b/digits = 0 !s2l [ error "ERR REAL 38" ]
+    either a/digits = 0 !s2l [
         real-zero-parts
     ] [
-        'rem a -> digits
+        'rem a/digits
         'q 0 !s2l
         loop i 12 [
-            'digit rem / b -> digits
+            'digit rem / b/digits
             q: q * 10 !s2l + digit
-            rem: [rem % b -> digits] * 10 !s2l
+            rem: [rem % b/digits] * 10 !s2l
         ]
         real-normalize [[real-same-sign a b] !] q
-            [a -> exp - b -> exp - 11]
+            [a/exp - b/exp - 11]
     ]
 ]
 
 'real-cmp-parts :[ 'a RealParts 'b RealParts
     either [real-same-sign a b] ! [
-        either a -> neg [ -1 ] [ 1 ]
+        either a/neg [ -1 ] [ 1 ]
     ] [
-    either a -> digits = 0 !s2l [
-        either b -> digits = 0 !s2l [ 0 ] [ either b -> neg [ 1 ] [ -1 ] ]
+    either a/digits = 0 !s2l [
+        either b/digits = 0 !s2l [ 0 ] [ either b/neg [ 1 ] [ -1 ] ]
     ] [
-    either b -> digits = 0 !s2l [
-        either a -> neg [ -1 ] [ 1 ]
+    either b/digits = 0 !s2l [
+        either a/neg [ -1 ] [ 1 ]
     ] [
-        'mag either [a -> exp = b -> exp] ! [
-            either a -> exp < b -> exp [ -1 ] [ 1 ]
+        'mag either [a/exp = b/exp] ! [
+            either a/exp < b/exp [ -1 ] [ 1 ]
         ] [
-            either a -> digits = b -> digits [ 0 ] [
-                either a -> digits < b -> digits [ -1 ] [ 1 ]
+            either a/digits = b/digits [ 0 ] [
+                either a/digits < b/digits [ -1 ] [ 1 ]
             ]
         ]
-        either a -> neg [ 0 - mag ] [ mag ]
+        either a/neg [ 0 - mag ] [ mag ]
     ]]]
 ]
 
@@ -225,11 +225,11 @@ struct RealParts [
 ]
 
 'real-format :[ 'p RealParts
-    either p -> digits = 0 !s2l [ "0" ] [
-        'digits real-trim-zeros [p -> digits !str]
-        'sign either p -> neg [ "-" ] [ "" ]
-        'plain either p -> exp >= 0 [
-            'int-len p -> exp + 1
+    either p/digits = 0 !s2l [ "0" ] [
+        'digits real-trim-zeros [p/digits !str]
+        'sign either p/neg [ "-" ] [ "" ]
+        'plain either p/exp >= 0 [
+            'int-len p/exp + 1
             either digits # <= int-len [
                 'zeros ""
                 loop i [[int-len - digits #] !n] [
@@ -243,20 +243,20 @@ struct RealParts [
             ]
         ] [
             'zeros ""
-            loop i [[0 - p -> exp - 1] !n] [
+            loop i [[0 - p/exp - 1] !n] [
                 zeros: zeros . "0"
             ]
             sign . "0." . zeros . digits
         ]
-        either [p -> exp < 10] and [plain # <= 11] [
+        either [p/exp < 10] and [plain # <= 11] [
             plain
         ] [
             'mant either digits # = 1 [ digits ] [
                 [real-substr digits 0 1] . "."
                     . [real-substr digits 1 [digits # - 1]]
             ]
-            'esign either p -> exp < 0 [ "-" ] [ " " ]
-            'eabs either p -> exp < 0 [ 0 - p -> exp ] [ p -> exp ]
+            'esign either p/exp < 0 [ "-" ] [ " " ]
+            'eabs either p/exp < 0 [ 0 - p/exp ] [ p/exp ]
             'estr eabs !str
             if estr # < 2 [ estr: "0" . estr ]
             sign . mant . "E" . esign . estr
@@ -375,27 +375,27 @@ struct RealParts [
 
 'real-sim-abs :[ 'a Real
     'p real-decode a
-    p -> neg: false
+    p/neg: false
     real-encode p
 ]
 
 'real-sim-sgn :[ 'a Real
     'p real-decode a
-    either p -> digits = 0 !s2l [ 0 !sn ] [
-        either p -> neg [ -1 !sn ] [ 1 !sn ]
+    either p/digits = 0 !s2l [ 0 !sn ] [
+        either p/neg [ -1 !sn ] [ 1 !sn ]
     ]
 ]
 
 'real-sim-int :[ 'a Real
     'p real-decode a
-    'shift p -> exp - 9
+    'shift p/exp - 9
     'v either shift >= 0 [
-        p -> digits * real-pow10 shift
+        p/digits * real-pow10 shift
     ] [
-        p -> digits / real-pow10 [0 - shift]
+        p/digits / real-pow10 [0 - shift]
     ]
     if v > 32767 !s2l [ error "ERR REAL 37" ]
-    [either p -> neg [ 0 !s2l - v ] [ v ]] !sn
+    [either p/neg [ 0 !s2l - v ] [ v ]] !sn
 ]
 
 'real-from-int-parts :[ 'n SNumber
@@ -444,9 +444,9 @@ struct RealParts [
             real-zero-parts
         ] [
             'p new RealParts []
-            p -> neg: neg
-            p -> digits: digits
-            p -> exp: e
+            p/neg: neg
+            p/digits: digits
+            p/exp: e
             p
         ]
     ]
@@ -454,33 +454,33 @@ struct RealParts [
 
 'real-hp-from-real :[ 'a Real
     'p real-decode a
-    either p -> digits = 0 !s2l [ p ] [
+    either p/digits = 0 !s2l [ p ] [
         'q new RealParts []
-        q -> neg: p -> neg
-        q -> digits: p -> digits * 10000000 !s2l
-        q -> exp: p -> exp
+        q/neg: p/neg
+        q/digits: p/digits * 10000000 !s2l
+        q/exp: p/exp
         q
     ]
 ]
 
 'real-hp-to-real :[ 'p RealParts
-    either p -> digits = 0 !s2l [
+    either p/digits = 0 !s2l [
         real-encode p
     ] [
-        'digits p -> digits / 10000000 !s2l
-        if [p -> digits % 10000000 !s2l] >= 5000000 !s2l [
+        'digits p/digits / 10000000 !s2l
+        if [p/digits % 10000000 !s2l] >= 5000000 !s2l [
             inc digits
         ]
-        real-encode [real-normalize [p -> neg] digits
-            [p -> exp - 9]]
+        real-encode [real-normalize [p/neg] digits
+            [p/exp - 9]]
     ]
 ]
 
 'real-hp-const :[ 'neg Bool 'digits S2Long 'exp SNumber
     'p new RealParts []
-    p -> neg: neg
-    p -> digits: digits
-    p -> exp: exp
+    p/neg: neg
+    p/digits: digits
+    p/exp: exp
     p
 ]
 
@@ -505,36 +505,36 @@ struct RealParts [
 
 'real-hp-neg :[ 'a RealParts
     'p new RealParts []
-    p -> neg: [[a -> digits = 0 !s2l] !] and [a -> neg] !
-    p -> digits: a -> digits
-    p -> exp: a -> exp
+    p/neg: [[a/digits = 0 !s2l] !] and [a/neg] !
+    p/digits: a/digits
+    p/exp: a/exp
     p
 ]
 
 'real-hp-add :[ 'a RealParts 'b RealParts
-    either a -> digits = 0 !s2l [ b ] [
-    either b -> digits = 0 !s2l [ a ] [
-    either a -> exp < b -> exp [
+    either a/digits = 0 !s2l [ b ] [
+    either b/digits = 0 !s2l [ a ] [
+    either a/exp < b/exp [
         real-hp-add b a
     ] [
-        'diff a -> exp - b -> exp
+        'diff a/exp - b/exp
         either diff > 18 [ a ] [
             'p10 either diff = 0 [ 1 !s2l ] [ real-pow10 diff ]
-            'sb b -> digits / p10
+            'sb b/digits / p10
             'sticky [diff > 0]
-                and [[[b -> digits % p10] = 0 !s2l] !]
+                and [[[b/digits % p10] = 0 !s2l] !]
             'sum either [real-same-sign a b] [
-                a -> digits + sb
+                a/digits + sb
             ] [
-                a -> digits - sb
+                a/digits - sb
             ]
             either sum = 0 !s2l [
                 real-zero-parts
             ] [
                 real-hp-normalize
-                    [either sum < 0 !s2l [ [a -> neg] ! ] [ a -> neg ]]
+                    [either sum < 0 !s2l [ [a/neg] ! ] [ a/neg ]]
                     [either sum < 0 !s2l [ 0 !s2l - sum ] [ sum ]]
-                    [a -> exp - 16]
+                    [a/exp - 16]
                     [sticky and [[real-same-sign a b] !]]
             ]
         ]
@@ -546,13 +546,13 @@ struct RealParts [
 ]
 
 'real-hp-mul :[ 'a RealParts 'b RealParts
-    either [a -> digits = 0 !s2l] or [b -> digits = 0 !s2l] [
+    either [a/digits = 0 !s2l] or [b/digits = 0 !s2l] [
         real-zero-parts
     ] [
-        'ah a -> digits / 100000000 !s2l
-        'al a -> digits % 100000000 !s2l
-        'bh b -> digits / 100000000 !s2l
-        'bl b -> digits % 100000000 !s2l
+        'ah a/digits / 100000000 !s2l
+        'al a/digits % 100000000 !s2l
+        'bh b/digits / 100000000 !s2l
+        'bl b/digits % 100000000 !s2l
         'mid ah * bl + al * bh
         'low al * bl
         'hi ah * bh
@@ -561,32 +561,32 @@ struct RealParts [
             + [mid % 1000000000 !s2l] * 100000000 !s2l + low
         if rest >= 50000000000000000 !s2l [ inc p ]
         real-hp-normalize [[real-same-sign a b] !] p
-            [a -> exp + b -> exp - 15] false
+            [a/exp + b/exp - 15] false
     ]
 ]
 
 'real-hp-div :[ 'a RealParts 'b RealParts
-    if b -> digits = 0 !s2l [ error "ERR REAL 38" ]
-    either a -> digits = 0 !s2l [
+    if b/digits = 0 !s2l [ error "ERR REAL 38" ]
+    either a/digits = 0 !s2l [
         real-zero-parts
     ] [
-        'rem a -> digits
+        'rem a/digits
         'q 0 !s2l
         loop i 18 [
-            'digit rem / b -> digits
+            'digit rem / b/digits
             q: q * 10 !s2l + digit
-            rem: [rem % b -> digits] * 10 !s2l
+            rem: [rem % b/digits] * 10 !s2l
         ]
         real-hp-normalize [[real-same-sign a b] !] q
-            [a -> exp - b -> exp - 17] false
+            [a/exp - b/exp - 17] false
     ]
 ]
 
 'real-hp-div-int :[ 'a RealParts 'n SNumber
-    either a -> digits = 0 !s2l [ a ] [
-        'q a -> digits / n !s2l
-        if [[a -> digits % n !s2l] * 2 !s2l] >= n !s2l [ inc q ]
-        real-hp-normalize [a -> neg] q [a -> exp - 16] false
+    either a/digits = 0 !s2l [ a ] [
+        'q a/digits / n !s2l
+        if [[a/digits % n !s2l] * 2 !s2l] >= n !s2l [ inc q ]
+        real-hp-normalize [a/neg] q [a/exp - 16] false
     ]
 ]
 
@@ -596,13 +596,13 @@ struct RealParts [
 ]
 
 'real-hp-sqr :[ 'a RealParts
-    if a -> neg [ error "ERR REAL 39" ]
-    either a -> digits = 0 !s2l [ a ] [
+    if a/neg [ error "ERR REAL 39" ]
+    either a/digits = 0 !s2l [ a ] [
         'y real-hp-const false 10000000000000000 !s2l
-            [either a -> exp >= 0 [
-                a -> exp / 2
+            [either a/exp >= 0 [
+                a/exp / 2
             ] [
-                0 - [[1 - a -> exp] / 2]
+                0 - [[1 - a/exp] / 2]
             ]]
         loop i 8 [
             y: real-hp-div-int
@@ -613,11 +613,11 @@ struct RealParts [
 ]
 
 'real-hp-ln :[ 'a RealParts
-    if [a -> neg] or [a -> digits = 0 !s2l] [
+    if [a/neg] or [a/digits = 0 !s2l] [
         error "ERR REAL 39"
     ]
-    'k a -> exp
-    'm real-hp-const false [a -> digits] 0
+    'k a/exp
+    'm real-hp-const false [a/digits] 0
     'y m
     loop i 4 [ y: real-hp-sqr y ]
     't real-hp-div
@@ -642,15 +642,15 @@ struct RealParts [
 
 'real-hp-exp :[ 'a RealParts
     'q real-hp-div a [real-hp-ln10]
-    'k either q -> digits = 0 !s2l [ 0 !sn ] [
-        'shift q -> exp - 16
+    'k either q/digits = 0 !s2l [ 0 !sn ] [
+        'shift q/exp - 16
         'v either shift >= 0 [
-            q -> digits * real-pow10 shift
+            q/digits * real-pow10 shift
         ] [
             'd real-pow10 [0 - shift]
-            [q -> digits + d / 2 !s2l] / d
+            [q/digits + d / 2 !s2l] / d
         ]
-        [either q -> neg [ 0 !s2l - v ] [ v ]] !sn
+        [either q/neg [ 0 !s2l - v ] [ v ]] !sn
     ]
     if k > 99 [ error "ERR REAL 37" ]
     if k < -100 [ error "ERR REAL 37" ]
@@ -664,21 +664,21 @@ struct RealParts [
         sum: real-hp-add sum term
         inc n
     ]
-    either sum -> digits = 0 !s2l [ sum ] [
+    either sum/digits = 0 !s2l [ sum ] [
         'p new RealParts []
-        p -> neg: sum -> neg
-        p -> digits: sum -> digits
-        p -> exp: sum -> exp + k
-        if p -> exp > 99 [ error "ERR REAL 37" ]
-        either p -> exp < -99 [ real-zero-parts ] [ p ]
+        p/neg: sum/neg
+        p/digits: sum/digits
+        p/exp: sum/exp + k
+        if p/exp > 99 [ error "ERR REAL 37" ]
+        either p/exp < -99 [ real-zero-parts ] [ p ]
     ]
 ]
 
 'real-hp-is-int :[ 'a RealParts
-    either a -> digits = 0 !s2l [ true ] [
-        either a -> exp >= 16 [ true ] [
-            either a -> exp < 0 [ false ] [
-                [a -> digits % real-pow10 [16 - a -> exp]]
+    either a/digits = 0 !s2l [ true ] [
+        either a/exp >= 16 [ true ] [
+            either a/exp < 0 [ false ] [
+                [a/digits % real-pow10 [16 - a/exp]]
                     = 0 !s2l
             ]
         ]
@@ -686,21 +686,21 @@ struct RealParts [
 ]
 
 'real-hp-to-int :[ 'a RealParts
-    'shift a -> exp - 16
+    'shift a/exp - 16
     'v either shift >= 0 [
-        a -> digits * real-pow10 shift
+        a/digits * real-pow10 shift
     ] [
-        a -> digits / real-pow10 [0 - shift]
+        a/digits / real-pow10 [0 - shift]
     ]
-    [either a -> neg [ 0 !s2l - v ] [ v ]] !sn
+    [either a/neg [ 0 !s2l - v ] [ v ]] !sn
 ]
 
 'real-hp-pow :[ 'a RealParts 'b RealParts
-    either b -> digits = 0 !s2l [
+    either b/digits = 0 !s2l [
         real-hp-one
     ] [
-    either a -> digits = 0 !s2l [
-        if b -> neg [ error "ERR REAL 38" ]
+    either a/digits = 0 !s2l [
+        if b/neg [ error "ERR REAL 38" ]
         real-zero-parts
     ] [
     either [real-hp-is-int b] [
@@ -719,7 +719,7 @@ struct RealParts [
         ]
         result
     ] [
-        if a -> neg [ error "ERR REAL 39" ]
+        if a/neg [ error "ERR REAL 39" ]
         real-hp-exp [real-hp-mul b [real-hp-ln a]]
     ]]]
 ]
@@ -781,7 +781,7 @@ struct RealParts [
 
 'real-hp-tan :[ 'a RealParts
     'c real-hp-cos a
-    if c -> digits = 0 !s2l [ error "ERR REAL 39" ]
+    if c/digits = 0 !s2l [ error "ERR REAL 39" ]
     real-hp-div [real-hp-sin a] c
 ]
 
@@ -808,7 +808,7 @@ struct RealParts [
 ]
 
 'real-hp-atan :[ 'a RealParts
-    either a -> neg [
+    either a/neg [
         real-hp-neg [real-hp-atan [real-hp-neg a]]
     ] [
     either [real-hp-cmp a [real-hp-one]] > 0 [
@@ -843,8 +843,8 @@ struct RealParts [
 ]
 
 'real-hp-deg :[ 'a RealParts
-    'sign either a -> neg [ -1 ] [ 1 ]
-    'x either a -> neg [ real-hp-neg a ] [ a ]
+    'sign either a/neg [ -1 ] [ 1 ]
+    'x either a/neg [ real-hp-neg a ] [ a ]
     'd real-hp-to-int x
     'frac real-hp-sub x [real-hp-from-int d]
     'mm-full real-hp-mul frac [real-hp-from-int 100]
@@ -861,8 +861,8 @@ struct RealParts [
 ]
 
 'real-hp-dms :[ 'a RealParts
-    'sign either a -> neg [ -1 ] [ 1 ]
-    'x either a -> neg [ real-hp-neg a ] [ a ]
+    'sign either a/neg [ -1 ] [ 1 ]
+    'x either a/neg [ real-hp-neg a ] [ a ]
     'd real-hp-to-int x
     'minutes real-hp-mul
         [real-hp-sub x [real-hp-from-int d]]

@@ -122,7 +122,7 @@ await expectOut("array literal argument adapts to array Byte parameter",
 await expectOut("array literal assignment adapts",
     `'a array [0 !<]\na: array [7 8]\nprint a at 1`, "8");
 await expectOut("array literal struct field adapts",
-    `struct S ['a array Byte]\n's new S ['a array [7 8]]\nprint s -> a at 1`, "8");
+    `struct S ['a array Byte]\n's new S ['a array [7 8]]\nprint s/a at 1`, "8");
 await expectOut("all-literal array stays Number",
     `'a array [1 2]\nchange a 0 300\nprint a at 0`, "300");
 

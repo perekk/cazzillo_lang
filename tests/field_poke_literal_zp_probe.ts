@@ -25,9 +25,9 @@ async function program(name: string, extra: string) {
 struct Ent ['sb SByte 'delta SNumber]
 'check :['e Ent 'acc 0
   loop 'i' 10 '[
-    e -> delta: [i % 10] !sn - 3
-    if e -> sb < e -> delta [ acc: acc + 1 ]
-    if e -> delta < 100 [ acc: acc + 2 ] ]
+    e/delta: [i % 10] !sn - 3
+    if e/sb < e/delta [ acc: acc + 1 ]
+    if e/delta < 100 [ acc: acc + 2 ] ]
   ${extra}
   acc]
 'ent new Ent ['sb 2 !sb 'delta -30]

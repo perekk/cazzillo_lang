@@ -147,5 +147,5 @@ struct Point [
 ]
 'points array [p1]
 foreach points '_' 'p' [
-  print p -> x
+  print p/x
 ]

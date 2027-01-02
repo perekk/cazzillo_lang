@@ -23,7 +23,7 @@ print buf at 1
 
 ; struct T: capture an expression returning a Point
 struct Point [ 'x Number 'y Number ]
-'getx :['e array Word Point '[ [{e}] -> x ]]
+'getx :['e array Word Point '[ [{e}]/x ]]
 'p new Point [ 'x 3 'y 4 ]
 print getx p
 

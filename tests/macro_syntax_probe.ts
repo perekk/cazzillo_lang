@@ -54,9 +54,9 @@ const cases: Case[] = [
         name: "parola tipo figli",
         source: `${HEAD}'mostra :['arms array Syntax any
   'c arms at 0
-  'p c -> parola
-  't c -> tipo
-  'n c -> figli #
+  'p c/parola
+  't c/tipo
+  'n c/figli #
   '[print {n}]]
 mostra [ x = 1 [print 10] ]`,
     },
@@ -105,8 +105,8 @@ conta '[ 42 ]`,
 'eco :['e array Word any '[{e}]]
 'check :['arms array Syntax any
   'expect :['nodo Syntax any 'parola String 'tipo String
-    if [nodo -> parola !str = parola]! [error nodo "parola mismatch"]
-    if [nodo -> tipo = tipo]! [error nodo "tipo mismatch"]]
+    if [nodo/parola !str = parola]! [error nodo "parola mismatch"]
+    if [nodo/tipo = tipo]! [error nodo "tipo mismatch"]]
   expect arms at 0 "=" "Bool"
   expect arms at 1 "[" "Bool"
   expect arms at 2 "[" "Number"
@@ -124,12 +124,12 @@ conta '[ 42 ]`,
   expect arms at 14 "[" "Number"
   expect arms at 15 "[" "any"
   'c arms at 0
-  if [c -> figli # = 2]! [error c "figli mismatch"]
-  expect c -> figli at 0 "x" "Number"
-  expect c -> figli at 1 "1" "Number"
+  if [c/figli # = 2]! [error c "figli mismatch"]
+  expect c/figli at 0 "x" "Number"
+  expect c/figli at 1 "1" "Number"
   'b arms at 1
-  if [b -> figli # = 1]! [error b "figli mismatch"]
-  expect b -> figli at 0 "=" "Bool"
+  if [b/figli # = 1]! [error b "figli mismatch"]
+  expect b/figli at 0 "=" "Bool"
   '[print 1]]
 check [ x = 1 [x = 1] [x + 1] doppio x vero x numero x [vero x] [numero x] [print 10] true [true] a > 1 and b < 2 either x = 1 [10] [20] sint x [print 1 x + 1] [eco '[x = 1]] ]`,
     },
@@ -138,8 +138,8 @@ check [ x = 1 [x = 1] [x + 1] doppio x vero x numero x [vero x] [numero x] [prin
     {
         name: "syntax bool unbracketed source head",
         source: `${HEAD}'neg :['e Syntax Bool
-  if [e -> parola !str = "="]! [error e "parola mismatch"]
-  if [e -> tipo = "Bool"]! [error e "tipo mismatch"]
+  if [e/parola !str = "="]! [error e "parola mismatch"]
+  if [e/tipo = "Bool"]! [error e "tipo mismatch"]
   '[either {e} [0] [1]] !syntax]
 print neg x = 1
 print neg [x = 1]`,
@@ -152,17 +152,17 @@ print neg [x = 1]`,
         name: "marker node is the lit-word node",
         source: `${HEAD}'check :['arms array Syntax any
   'expect :['nodo Syntax any 'parola String 'tipo String 'figli Number
-    if [nodo -> parola !str = parola]! [error nodo "parola mismatch"]
-    if [nodo -> tipo = tipo]! [error nodo "tipo mismatch"]
-    if [nodo -> figli # = figli]! [error nodo "figli mismatch"]]
+    if [nodo/parola !str = parola]! [error nodo "parola mismatch"]
+    if [nodo/tipo = tipo]! [error nodo "tipo mismatch"]
+    if [nodo/figli # = figli]! [error nodo "figli mismatch"]]
   expect arms at 0 "'else'" "Word" 0
   expect arms at 2 "'else'" "Word" 0
   expect arms at 4 "[" "Word" 1
   expect arms at 6 "[" "Word" 1
   'b arms at 4
-  expect b -> figli at 0 "'else'" "Word" 0
+  expect b/figli at 0 "'else'" "Word" 0
   'q arms at 6
-  expect q -> figli at 0 "'else'" "Word" 0
+  expect q/figli at 0 "'else'" "Word" 0
   '[print 1]]
 check [ else [1] 'else' [2] [else] [3] ['else'] [4] ]`,
     },
@@ -174,8 +174,8 @@ check [ else [1] 'else' [2] [else] [3] ['else'] [4] ]`,
         source: `${HEAD}'range :['arms array Syntax any
   'a arms at 0
   'b arms at 2
-  if [a -> parola !str = "'from'"]! [error a "range: expected from"]
-  if [b -> parola !str = "'to'"]! [error b "range: expected to"]
+  if [a/parola !str = "'from'"]! [error a "range: expected from"]
+  if [b/parola !str = "'to'"]! [error b "range: expected to"]
   'lo arms at 1
   'hi arms at 3
   '[print [{lo}] print [{hi}]] !syntax]
@@ -270,7 +270,7 @@ m x`,
         name: "syntax mutation",
         source: `${HEAD}'m :['arms array Syntax any
   'c arms at 0
-  c -> figli: arms
+  c/figli: arms
   '[print 1]]
 m [ x = 1 [print 10] ]`,
         error: "immutable",
@@ -287,7 +287,7 @@ m [ x = 1 [print 10] ]`,
         name: "unknown syntax field",
         source: `${HEAD}'m :['arms array Syntax any
   'c arms at 0
-  'v c -> valore
+  'v c/valore
   '[print 1]]
 m [ x = 1 [print 10] ]`,
         error: "parola",

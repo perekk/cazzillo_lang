@@ -39,50 +39,50 @@ struct Decimal [
   res ]
 
 '+ :[ infix priority 80 'a Decimal 'b Decimal
-  dec-from-raw [a -> raw + b -> raw] ]
-'+ :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a -> raw + b !s2l * dec-scale] ]
-'+ :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale + b -> raw] ]
+  dec-from-raw [a/raw + b/raw] ]
+'+ :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a/raw + b !s2l * dec-scale] ]
+'+ :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale + b/raw] ]
 '- :[ infix priority 80 'a Decimal 'b Decimal
-  dec-from-raw [a -> raw - b -> raw] ]
-'- :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a -> raw - b !s2l * dec-scale] ]
-'- :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale - b -> raw] ]
+  dec-from-raw [a/raw - b/raw] ]
+'- :[ infix priority 80 'a Decimal 'b Integer   dec-from-raw [a/raw - b !s2l * dec-scale] ]
+'- :[ infix priority 80 'a Integer 'b Decimal   dec-from-raw [a !s2l * dec-scale - b/raw] ]
 
 '* :[ infix priority 90 'a Decimal 'b Decimal
-  dec-from-raw [dec-round-div [a -> raw * b -> raw] dec-scale] ]
-'* :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a -> raw * b !s2l] ]
-'* :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [a !s2l * b -> raw] ]
+  dec-from-raw [dec-round-div [a/raw * b/raw] dec-scale] ]
+'* :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a/raw * b !s2l] ]
+'* :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [a !s2l * b/raw] ]
 
 '% :[ infix priority 90 'a Decimal 'b Decimal
-  dec-from-raw [a -> raw % b -> raw] ]
-'% :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a -> raw % [b !s2l * dec-scale]] ]
+  dec-from-raw [a/raw % b/raw] ]
+'% :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [a/raw % [b !s2l * dec-scale]] ]
 'mod :[ infix priority 90 'a Decimal 'b Decimal   a % b ]
 'mod :[ infix priority 90 'a Integer 'b Integer   a % b ]
 
 '/ :[ infix priority 90 'a Decimal 'b Decimal
-  'q a -> raw / b -> raw
-  'r a -> raw % b -> raw
-  dec-from-raw [q * dec-scale + [dec-round-div [r * dec-scale] b -> raw]] ]
-'/ :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [dec-round-div a -> raw [b !s2l * dec-scale]] ]
-'/ :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [dec-round-div [a !s2l * dec-scale * dec-scale] b -> raw] ]
+  'q a/raw / b/raw
+  'r a/raw % b/raw
+  dec-from-raw [q * dec-scale + [dec-round-div [r * dec-scale] b/raw]] ]
+'/ :[ infix priority 90 'a Decimal 'b Integer   dec-from-raw [dec-round-div a/raw [b !s2l * dec-scale]] ]
+'/ :[ infix priority 90 'a Integer 'b Decimal   dec-from-raw [dec-round-div [a !s2l * dec-scale * dec-scale] b/raw] ]
 
-'< :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw < [{b}] -> raw ] ]
-'<= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw <= [{b}] -> raw ] ]
-'= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw = [{b}] -> raw ] ]
-'> :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw > [{b}] -> raw ] ]
-'>= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}] -> raw >= [{b}] -> raw ] ]
+'< :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}]/raw < [{b}]/raw ] ]
+'<= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}]/raw <= [{b}]/raw ] ]
+'= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}]/raw = [{b}]/raw ] ]
+'> :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}]/raw > [{b}]/raw ] ]
+'>= :[ infix priority 70 'a array Word Decimal 'b array Word Decimal   '[ [{a}]/raw >= [{b}]/raw ] ]
 
 ; case needs no Decimal twin: the std definition takes
 ; the value as Syntax, so it covers Decimal too and
 ; labels compare with the = above.
 
 ; inc/dec step 1.000000, on the variable itself.
-'inc :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw + 1000000 !s2l ] ]
-'dec :[ 'x array Word Decimal   '[ {x} -> raw: {x} -> raw - 1000000 !s2l ] ]
+'inc :[ 'x array Word Decimal   '[ {x}/raw: {x}/raw + 1000000 !s2l ] ]
+'dec :[ 'x array Word Decimal   '[ {x}/raw: {x}/raw - 1000000 !s2l ] ]
 
-'dec-to-int :[ 'd Decimal   d -> raw / dec-scale ]
+'dec-to-int :[ 'd Decimal   d/raw / dec-scale ]
 
 'as-string :[ 'd Decimal
-  'raw d -> raw
+  'raw d/raw
   'neg raw < 0 !s2l
   'abs either neg [0 !s2l - raw] [raw]
   'whole abs / dec-scale
@@ -101,7 +101,7 @@ struct Decimal [
 ; the string join/alloc runtime where that matters.
 ; prin/print still go through as-string above.
 'dec-prin :[ 'd Decimal
-  'raw d -> raw
+  'raw d/raw
   'neg raw < 0 !s2l
   'abs either neg [0 !s2l - raw] [raw]
   if neg [prin "-"]

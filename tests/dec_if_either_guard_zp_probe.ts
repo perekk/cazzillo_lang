@@ -80,11 +80,11 @@ struct Mob [
 ]
 'n 0
 while n < 30 [
-  if e -> pos > 10 [ dec e -> pos ]
+  if e/pos > 10 [ dec e/pos ]
   inc n ]
 'acc 0
-if e -> pos < 5 [ acc: acc + 100 ]
-if e -> pos > 5 [ acc: acc + 1 ]
+if e/pos < 5 [ acc: acc + 100 ]
+if e/pos > 5 [ acc: acc + 1 ]
 prin acc prin " DONE"
 `, "1 DONE");
 check("field if-guarded dec lo prunes",

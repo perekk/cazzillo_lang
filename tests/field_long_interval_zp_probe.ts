@@ -25,11 +25,11 @@ async function program(name: string, extra: string) {
 struct Ent ['big Long 'sbig SLong]
 'check :['e Ent 'acc 0
   loop 'i' 10 '[
-    e -> big: [i % 10] !l + 40 !l
-    e -> sbig: [i % 10] !sl - 30 !sl
-    if e -> big < 100000 !l [ acc: acc + 1 ]
-    if e -> sbig > -1000 !sl [ acc: acc + 2 ]
-    if e -> big > 45 !l [ acc: acc + 4 ] ]
+    e/big: [i % 10] !l + 40 !l
+    e/sbig: [i % 10] !sl - 30 !sl
+    if e/big < 100000 !l [ acc: acc + 1 ]
+    if e/sbig > -1000 !sl [ acc: acc + 2 ]
+    if e/big > 45 !l [ acc: acc + 4 ] ]
   ${extra}
   acc]
 'ent new Ent ['big 7 !l 'sbig -7 !sl]

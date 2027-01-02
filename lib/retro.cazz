@@ -145,29 +145,29 @@ struct Retro [
 ]
 'retro-screen retro-dummy-screen
 'retro-connected? :['r Retro
-  [[r -> win] > 0] and [x11-connected? [r -> display]]
+  [[r/win] > 0] and [x11-connected? [r/display]]
 ]
-'retro-error :['r Retro x11-error [r -> display] ]
+'retro-error :['r Retro x11-error [r/display] ]
 
 ; One palette entry: RGB24 in, server pixel
 ; cached beside it so present only copies bytes.
 'retro-palette-set :['r Retro 'index Byte
     'red Number 'green Number 'blue Number
   'i index !n
-  poke [[r -> pal-rgb] !addr + i * 3] red !<
-  poke [[r -> pal-rgb] !addr + i * 3 + 1] green !<
-  poke [[r -> pal-rgb] !addr + i * 3 + 2] blue !<
-  os-put [r -> pal-pix] i * 4
-    [x11-color [r -> display] red green blue] 4
+  poke [[r/pal-rgb] !addr + i * 3] red !<
+  poke [[r/pal-rgb] !addr + i * 3 + 1] green !<
+  poke [[r/pal-rgb] !addr + i * 3 + 2] blue !<
+  os-put [r/pal-pix] i * 4
+    [x11-color [r/display] red green blue] 4
   inc retro-palette-gen
 ]
 
 ; The packed RGB24 of one entry, red high.
 'retro-palette-rgb :['r Retro 'index Byte
   'i index !n
-  [peek [[r -> pal-rgb] !addr + i * 3]] !n * 65536
-    + [peek [[r -> pal-rgb] !addr + i * 3 + 1]] !n * 256
-    + [peek [[r -> pal-rgb] !addr + i * 3 + 2]] !n
+  [peek [[r/pal-rgb] !addr + i * 3]] !n * 65536
+    + [peek [[r/pal-rgb] !addr + i * 3 + 1]] !n * 256
+    + [peek [[r/pal-rgb] !addr + i * 3 + 2]] !n
 ]
 
 ; Internal: the C64 sixteen (Pepto palette), the
@@ -210,20 +210,20 @@ struct Retro [
     'logical-w 320 'logical-h 200
   ]
   if x11-connected? d [
-    r -> win: x11-create-window d w h
-    r -> gc: x11-create-gc d [r -> win]
-    drop x11-set-title d [r -> win] title
-    r -> delete: x11-set-wm-delete d [r -> win]
+    r/win: x11-create-window d w h
+    r/gc: x11-create-gc d [r/win]
+    drop x11-set-title d [r/win] title
+    r/delete: x11-set-wm-delete d [r/win]
     retro-palette-init r
-    drop x11-map-window d [r -> win]
+    drop x11-map-window d [r/win]
   ]
   retro-screen: r
   r
 ]
 
 'retro-close :['r Retro
-  drop x11-shm-detach [r -> display]
-  x11-close [r -> display]
+  drop x11-shm-detach [r/display]
+  x11-close [r/display]
 ]
 
 ; ----------------------------------------------------------------
@@ -335,25 +335,25 @@ struct Retro [
   'chunk os-buffer 1
   poke chunk !addr color
   's ""
-  'n [r -> logical-w] * [r -> logical-h]
+  'n [r/logical-w] * [r/logical-h]
   while n > 0 [
     if n % 2 = 1 [ s: s . chunk ]
     n: n / 2
     chunk: chunk . chunk
   ]
-  r -> fb: s
+  r/fb: s
 ]
 
 'retro-plot :['r Retro 'x Number 'y Number 'color Byte
   retro-spr-committed: 0
-  if [x < [r -> logical-w]] and [y < [r -> logical-h]] [
-    poke [[r -> fb] !addr + y * [r -> logical-w] + x] color
+  if [x < [r/logical-w]] and [y < [r/logical-h]] [
+    poke [[r/fb] !addr + y * [r/logical-w] + x] color
   ]
 ]
 
 'retro-point :['r Retro 'x Number 'y Number
-  either [x < [r -> logical-w]] and [y < [r -> logical-h]] [
-    peek [[r -> fb] !addr + y * [r -> logical-w] + x]
+  either [x < [r/logical-w]] and [y < [r/logical-h]] [
+    peek [[r/fb] !addr + y * [r/logical-w] + x]
   ] [
     0 !<
   ]
@@ -361,12 +361,12 @@ struct Retro [
 
 'retro-hline :['r Retro 'x Number 'y Number
     'w Number 'color Byte
-  if y < [r -> logical-h] [
+  if y < [r/logical-h] [
     retro-spr-committed: 0
-    'x2 either x + w < [r -> logical-w] [ x + w ] [ [r -> logical-w] ]
+    'x2 either x + w < [r/logical-w] [ x + w ] [ [r/logical-w] ]
     'i x
     while i < x2 [
-      poke [[r -> fb] !addr + y * [r -> logical-w] + i] color
+      poke [[r/fb] !addr + y * [r/logical-w] + i] color
       inc i
     ]
   ]
@@ -374,7 +374,7 @@ struct Retro [
 
 'retro-fill-rect :['r Retro 'x Number 'y Number
     'w Number 'h Number 'color Byte
-  'y2 either y + h < [r -> logical-h] [ y + h ] [ [r -> logical-h] ]
+  'y2 either y + h < [r/logical-h] [ y + h ] [ [r/logical-h] ]
   'j y
   while j < y2 [
     retro-hline r x j w color
@@ -481,17 +481,17 @@ struct Retro [
 ; otherwise, declared fallback.
 ; ----------------------------------------------------------------
 'retro-layout :['r Retro
-  either [r -> win-w] * [r -> logical-h] <= [r -> win-h] * [r -> logical-w] [
-    r -> dest-w: r -> win-w
-    r -> dest-h: [r -> win-w] * [r -> logical-h] / [r -> logical-w]
+  either [r/win-w] * [r/logical-h] <= [r/win-h] * [r/logical-w] [
+    r/dest-w: r/win-w
+    r/dest-h: [r/win-w] * [r/logical-h] / [r/logical-w]
   ] [
-    r -> dest-h: r -> win-h
-    r -> dest-w: [r -> win-h] * [r -> logical-w] / [r -> logical-h]
+    r/dest-h: r/win-h
+    r/dest-w: [r/win-h] * [r/logical-w] / [r/logical-h]
   ]
-  if [r -> dest-w] = 0 [ r -> dest-w: 1 ]
-  if [r -> dest-h] = 0 [ r -> dest-h: 1 ]
-  r -> dest-x: [[r -> win-w] - [r -> dest-w]] / 2
-  r -> dest-y: [[r -> win-h] - [r -> dest-h]] / 2
+  if [r/dest-w] = 0 [ r/dest-w: 1 ]
+  if [r/dest-h] = 0 [ r/dest-h: 1 ]
+  r/dest-x: [[r/win-w] - [r/dest-w]] / 2
+  r/dest-y: [[r/win-h] - [r/dest-h]] / 2
 ]
 
 'retro-letterbox-w 0
@@ -499,14 +499,14 @@ struct Retro [
 'retro-letterbox-border 256
 'retro-letterbox-gen 4294967295
 'retro-letterbox-stale :['r Retro
-  [[retro-letterbox-w = [r -> win-w]] !] or
-  [[retro-letterbox-h = [r -> win-h]] !] or
+  [[retro-letterbox-w = [r/win-w]] !] or
+  [[retro-letterbox-h = [r/win-h]] !] or
   [retro-letterbox-border = retro-border-color !n] ! or
   [retro-letterbox-gen = retro-palette-gen] !
 ]
 'retro-letterbox-done :['r Retro
-  retro-letterbox-w: r -> win-w
-  retro-letterbox-h: r -> win-h
+  retro-letterbox-w: r/win-w
+  retro-letterbox-h: r/win-h
   retro-letterbox-border: retro-border-color !n
   retro-letterbox-gen: retro-palette-gen
 ]
@@ -562,65 +562,65 @@ struct Retro [
 ; position inside the source pixel, edges clamp.
 'retro-smooth-row :['r Retro 'buf-addr Number
     'out-row Number 'dy Number 'bpp Number
-  'd r -> display
+  'd r/display
   'fb-base either retro-spr-committed > 0 [
     retro-compose !addr
   ] [
-    [r -> fb] !addr
+    [r/fb] !addr
   ]
-  'sy0 dy * [r -> logical-h] / [r -> dest-h]
-  'fy [dy * [r -> logical-h] % [r -> dest-h]]
-    * 256 / [r -> dest-h]
-  'sy1 either sy0 + 1 < [r -> logical-h] [
+  'sy0 dy * [r/logical-h] / [r/dest-h]
+  'fy [dy * [r/logical-h] % [r/dest-h]]
+    * 256 / [r/dest-h]
+  'sy1 either sy0 + 1 < [r/logical-h] [
     sy0 + 1
   ] [
     sy0
   ]
   'dx 0
-  while dx < [r -> dest-w] [
-    'sx0 dx * [r -> logical-w] / [r -> dest-w]
-    'fx [dx * [r -> logical-w] % [r -> dest-w]]
-      * 256 / [r -> dest-w]
-    'sx1 either sx0 + 1 < [r -> logical-w] [
+  while dx < [r/dest-w] [
+    'sx0 dx * [r/logical-w] / [r/dest-w]
+    'fx [dx * [r/logical-w] % [r/dest-w]]
+      * 256 / [r/dest-w]
+    'sx1 either sx0 + 1 < [r/logical-w] [
       sx0 + 1
     ] [
       sx0
     ]
-    'i00 [peek [fb-base + sy0 * [r -> logical-w]
+    'i00 [peek [fb-base + sy0 * [r/logical-w]
       + sx0]] !n
-    'i10 [peek [fb-base + sy0 * [r -> logical-w]
+    'i10 [peek [fb-base + sy0 * [r/logical-w]
       + sx1]] !n
-    'i01 [peek [fb-base + sy1 * [r -> logical-w]
+    'i01 [peek [fb-base + sy1 * [r/logical-w]
       + sx0]] !n
-    'i11 [peek [fb-base + sy1 * [r -> logical-w]
+    'i11 [peek [fb-base + sy1 * [r/logical-w]
       + sx1]] !n
     'w00 [256 - fx] * [256 - fy]
     'w10 fx * [256 - fy]
     'w01 [256 - fx] * fy
     'w11 fx * fy
-    'red [[peek [[r -> pal-rgb] !addr + i00 * 3]] !n
+    'red [[peek [[r/pal-rgb] !addr + i00 * 3]] !n
         * w00
-      + [peek [[r -> pal-rgb] !addr + i10 * 3]] !n
+      + [peek [[r/pal-rgb] !addr + i10 * 3]] !n
         * w10
-      + [peek [[r -> pal-rgb] !addr + i01 * 3]] !n
+      + [peek [[r/pal-rgb] !addr + i01 * 3]] !n
         * w01
-      + [peek [[r -> pal-rgb] !addr + i11 * 3]] !n
+      + [peek [[r/pal-rgb] !addr + i11 * 3]] !n
         * w11] / 65536
-    'green [[peek [[r -> pal-rgb] !addr + i00 * 3 + 1]] !n
+    'green [[peek [[r/pal-rgb] !addr + i00 * 3 + 1]] !n
         * w00
-      + [peek [[r -> pal-rgb] !addr + i10 * 3 + 1]] !n
+      + [peek [[r/pal-rgb] !addr + i10 * 3 + 1]] !n
         * w10
-      + [peek [[r -> pal-rgb] !addr + i01 * 3 + 1]] !n
+      + [peek [[r/pal-rgb] !addr + i01 * 3 + 1]] !n
         * w01
-      + [peek [[r -> pal-rgb] !addr + i11 * 3 + 1]] !n
+      + [peek [[r/pal-rgb] !addr + i11 * 3 + 1]] !n
         * w11] / 65536
-    'blue [[peek [[r -> pal-rgb] !addr + i00 * 3 + 2]] !n
+    'blue [[peek [[r/pal-rgb] !addr + i00 * 3 + 2]] !n
         * w00
-      + [peek [[r -> pal-rgb] !addr + i10 * 3 + 2]] !n
+      + [peek [[r/pal-rgb] !addr + i10 * 3 + 2]] !n
         * w10
-      + [peek [[r -> pal-rgb] !addr + i01 * 3 + 2]] !n
+      + [peek [[r/pal-rgb] !addr + i01 * 3 + 2]] !n
         * w01
-      + [peek [[r -> pal-rgb] !addr + i11 * 3 + 2]] !n
+      + [peek [[r/pal-rgb] !addr + i11 * 3 + 2]] !n
         * w11] / 65536
     either bpp = 4 [
       drop os-poke32 buf-addr + out-row + dx * 4
@@ -637,37 +637,37 @@ struct Retro [
   retro-smooth-next: 0
   either retro-connected? r [
     retro-layout r
-    'd r -> display
-    'row x11-image-row-bytes d [r -> win-w]
-    'bpp [d -> format-bpp] / 8
+    'd r/display
+    'row x11-image-row-bytes d [r/win-w]
+    'bpp [d/format-bpp] / 8
     either [row = 0] or [bpp = 0] [
       false
     ] [
-      'use-shm x11-shm-ensure d row * [r -> win-h]
+      'use-shm x11-shm-ensure d row * [r/win-h]
       retro-present-shm: either use-shm [1] [0]
       if [retro-present-shm = retro-present-shm-prev] ! [
         retro-letterbox-w: 0
         retro-present-shm-prev: retro-present-shm
       ]
       if [use-shm !] and
-          [[[r -> buf-w] = [r -> win-w]] ! or
-           [[r -> buf-h] = [r -> win-h]] !] [
-        r -> winbuf: x11-zeros row * [r -> win-h]
-        r -> buf-w: r -> win-w
-        r -> buf-h: r -> win-h
+          [[[r/buf-w] = [r/win-w]] ! or
+           [[r/buf-h] = [r/win-h]] !] [
+        r/winbuf: x11-zeros row * [r/win-h]
+        r/buf-w: r/win-w
+        r/buf-h: r/win-h
         retro-letterbox-w: 0
       ]
-      'buf r -> winbuf
+      'buf r/winbuf
       'buf-addr either use-shm [
         x11-shm-addr d
       ] [
         buf !addr
       ]
       if [retro-letterbox-stale r] [
-        'black os-get [r -> pal-pix]
+        'black os-get [r/pal-pix]
           retro-border-color !n * 4 4
         either bpp = 4 [
-          'total row * [r -> win-h]
+          'total row * [r/win-h]
           drop os-fill64 buf-addr
             [black bor [black shl 32]] total / 8
           if total % 8 > 0 [
@@ -677,9 +677,9 @@ struct Retro [
           ]
         ] [
           'py 0
-          while py < [r -> win-h] [
+          while py < [r/win-h] [
             'px 0
-            while px < [r -> win-w] [
+            while px < [r/win-w] [
               os-put-addr buf-addr
                 py * row + px * bpp black bpp
               inc px
@@ -689,22 +689,22 @@ struct Retro [
         ]
         retro-letterbox-done r
       ]
-      'step-x [r -> logical-w] * 65536 / [r -> dest-w]
+      'step-x [r/logical-w] * 65536 / [r/dest-w]
       'dy 0
       'prev-sy 4294967295
       'prev-row 0
-      while dy < [r -> dest-h] [
-        'sy dy * [r -> logical-h] / [r -> dest-h]
-        'out-row [[r -> dest-y] + dy] * row
-          + [r -> dest-x] * bpp
+      while dy < [r/dest-h] [
+        'sy dy * [r/logical-h] / [r/dest-h]
+        'out-row [[r/dest-y] + dy] * row
+          + [r/dest-x] * bpp
         either smooth > 0 [
           retro-smooth-row r buf-addr out-row dy bpp
         ] [
         either sy = prev-sy [
           drop os-copy-block buf-addr + out-row
-            buf-addr + prev-row [r -> dest-w] * bpp
+            buf-addr + prev-row [r/dest-w] * bpp
         ] [
-          'fb-row [either retro-spr-committed > 0 [retro-compose] [r -> fb]] !addr + sy * [r -> logical-w]
+          'fb-row [either retro-spr-committed > 0 [retro-compose] [r/fb]] !addr + sy * [r/logical-w]
           either [bpp = 4] and [step-x > 0] [
             ; Run-length nearest, pixel-identical
             ; to the per-pixel accumulator below:
@@ -714,15 +714,15 @@ struct Retro [
             ; and consecutive source pixels of one
             ; colour merge into one block fill of
             ; the doubled 32-bit pixel value.
-            'pal [r -> pal-pix] !addr
+            'pal [r/pal-pix] !addr
             'dst buf-addr + out-row
             'cache-slot 4294967295
             'cache-hit false
             'row-hash 0
             'slot-addr 0
-            if [r -> dest-w] <= 4096 [
+            if [r/dest-w] <= 4096 [
               row-hash: retro-row-hash fb-row
-                [r -> logical-w]
+                [r/logical-w]
               ; High hash bits pick the slot: the
               ; low bits of a multiply-xor hash mix
               ; poorly and patterned rows (the busy
@@ -733,10 +733,10 @@ struct Retro [
               if [[retro-row-key-hash at cache-slot]
                     = row-hash]
                   and [[retro-row-key-dest
-                    at cache-slot] = [r -> dest-w]]
+                    at cache-slot] = [r/dest-w]]
                   and [[retro-row-key-logical
                     at cache-slot]
-                    = [r -> logical-w]]
+                    = [r/logical-w]]
                   and [[retro-row-key-gen
                     at cache-slot]
                     = retro-palette-gen]
@@ -744,12 +744,12 @@ struct Retro [
                     at cache-slot] = pal]
                   and [retro-row-same? fb-row
                     slot-addr + 16384
-                    [r -> logical-w]] [
+                    [r/logical-w]] [
                 cache-hit: true
               ]
               either cache-hit [
                 drop os-copy-block dst slot-addr
-                  [r -> dest-w] * 4
+                  [r/dest-w] * 4
               ] [
                 dst: slot-addr
               ]
@@ -757,20 +757,20 @@ struct Retro [
             'acc 0
             'sx 0
             'dx either cache-hit [
-              r -> dest-w
+              r/dest-w
             ] [
               0
             ]
-            while dx < [r -> dest-w] [
+            while dx < [r/dest-w] [
               'index [peek [fb-row + sx]] !n
               'run 0
-              while [sx < [r -> logical-w]] and
+              while [sx < [r/logical-w]] and
                   [[peek [fb-row + sx]] !n = index]
-                  and [dx + run < [r -> dest-w]] [
+                  and [dx + run < [r/dest-w]] [
                 'cnt [65536 - acc + step-x - 1]
                   / step-x
-                if dx + run + cnt > [r -> dest-w] [
-                  cnt: [r -> dest-w] - dx - run
+                if dx + run + cnt > [r/dest-w] [
+                  cnt: [r/dest-w] - dx - run
                 ]
                 run: run + cnt
                 acc: acc + cnt * step-x
@@ -780,7 +780,7 @@ struct Retro [
                 ]
               ]
               either run = 0 [
-                dx: [r -> dest-w]
+                dx: [r/dest-w]
               ] [
                 'pix [os-peek64 pal + index * 4]
                   band 4294967295
@@ -798,16 +798,16 @@ struct Retro [
                 [cache-slot < 32] [
               drop os-copy-block
                 buf-addr + out-row slot-addr
-                [r -> dest-w] * 4
+                [r/dest-w] * 4
               drop os-copy-block
                 slot-addr + 16384 fb-row
-                [r -> logical-w]
+                [r/logical-w]
               change retro-row-key-hash
                 cache-slot row-hash
               change retro-row-key-dest
-                cache-slot [r -> dest-w]
+                cache-slot [r/dest-w]
               change retro-row-key-logical
-                cache-slot [r -> logical-w]
+                cache-slot [r/logical-w]
               change retro-row-key-gen
                 cache-slot retro-palette-gen
               change retro-row-key-pal
@@ -817,9 +817,9 @@ struct Retro [
             'acc2 0
             'sx2 0
             'dx2 0
-            while dx2 < [r -> dest-w] [
+            while dx2 < [r/dest-w] [
               'index2 [peek [fb-row + sx2]] !n
-              'src [r -> pal-pix] !addr + index2 * 4
+              'src [r/pal-pix] !addr + index2 * 4
               'dst2 buf-addr + out-row + dx2 * bpp
               poke dst2 peek src
               poke [dst2 + 1] peek [src + 1]
@@ -842,11 +842,11 @@ struct Retro [
         inc dy
       ]
       either use-shm [
-        x11-shm-put-image d [r -> win] [r -> gc]
-          [r -> win-w] [r -> win-h]
+        x11-shm-put-image d [r/win] [r/gc]
+          [r/win-w] [r/win-h]
       ] [
-        x11-put-image d [r -> win] [r -> gc] 0 0
-          [r -> win-w] [r -> win-h] buf
+        x11-put-image d [r/win] [r/gc] 0 0
+          [r/win-w] [r/win-h] buf
       ]
     ]
   ] [
@@ -873,50 +873,50 @@ struct Retro [
 ; is ClientMessage (33) carrying the delete atom.
 ; ----------------------------------------------------------------
 'retro-next-event :['r Retro 'timeout Number
-  'ev x11-next-event [r -> display] timeout
-  if [ev -> type] = 2 [
-    poke [retro-keys !addr + [ev -> detail] % 256] 1 !<
+  'ev x11-next-event [r/display] timeout
+  if [ev/type] = 2 [
+    poke [retro-keys !addr + [ev/detail] % 256] 1 !<
   ]
-  if [ev -> type] = 3 [
-    poke [retro-keys !addr + [ev -> detail] % 256] 0 !<
+  if [ev/type] = 3 [
+    poke [retro-keys !addr + [ev/detail] % 256] 0 !<
   ]
-  if [ev -> type] = 22 [
-    r -> win-w: ev -> width
-    r -> win-h: ev -> height
+  if [ev/type] = 22 [
+    r/win-w: ev/width
+    r/win-h: ev/height
     retro-layout r
   ]
-  if [ev -> type] = 4 [
+  if [ev/type] = 4 [
     retro-mouse-buttons:
-      retro-mouse-buttons bor [1 shl [ev -> detail] - 1]
+      retro-mouse-buttons bor [1 shl [ev/detail] - 1]
   ]
-  if [ev -> type] = 5 [
+  if [ev/type] = 5 [
     retro-mouse-buttons:
       retro-mouse-buttons band
-        [255 bxor [1 shl [ev -> detail] - 1]]
+        [255 bxor [1 shl [ev/detail] - 1]]
   ]
-  if [[ev -> type] = 4] or [[ev -> type] = 5] or
-      [[ev -> type] = 6] or [[ev -> type] = 2] [
+  if [[ev/type] = 4] or [[ev/type] = 5] or
+      [[ev/type] = 6] or [[ev/type] = 2] [
     retro-layout r
-    either [[ev -> x] >= [r -> dest-x]] and
-        [[ev -> x] < [r -> dest-x] + [r -> dest-w]] and
-        [[ev -> y] >= [r -> dest-y]] and
-        [[ev -> y] < [r -> dest-y] + [r -> dest-h]] [
-      r -> mouse-x:
-        [[ev -> x] - [r -> dest-x]] * [r -> logical-w] /
-          [r -> dest-w] !sn
-      r -> mouse-y:
-        [[ev -> y] - [r -> dest-y]] * [r -> logical-h] /
-          [r -> dest-h] !sn
+    either [[ev/x] >= [r/dest-x]] and
+        [[ev/x] < [r/dest-x] + [r/dest-w]] and
+        [[ev/y] >= [r/dest-y]] and
+        [[ev/y] < [r/dest-y] + [r/dest-h]] [
+      r/mouse-x:
+        [[ev/x] - [r/dest-x]] * [r/logical-w] /
+          [r/dest-w] !sn
+      r/mouse-y:
+        [[ev/y] - [r/dest-y]] * [r/logical-h] /
+          [r/dest-h] !sn
     ] [
-      r -> mouse-x: 0 !sn - 1 !sn
-      r -> mouse-y: 0 !sn - 1 !sn
+      r/mouse-x: 0 !sn - 1 !sn
+      r/mouse-y: 0 !sn - 1 !sn
     ]
   ]
   ev
 ]
 
 'retro-close-event? :['r Retro 'ev XEvent
-  [[ev -> type] = 33] and [[ev -> data] = [r -> delete]]
+  [[ev/type] = 33] and [[ev/data] = [r/delete]]
 ]
 
 ; Sleep the rest of a frame budget: pass the
@@ -1012,8 +1012,8 @@ struct Retro [
 ; outside, exactly the C64 contract.
 'rawplot :['x Number 'y Number
   retro-spr-committed: 0
-  poke [[retro-screen -> fb] !addr
-    + y * [retro-screen -> logical-w] + x]
+  poke [[retro-screen/fb] !addr
+    + y * [retro-screen/logical-w] + x]
     retro-current-color
 ]
 'rawplot :['x SNumber 'y SNumber
@@ -1134,21 +1134,21 @@ struct Retro [
     'y2 either [y + h] % 8 = 0 [ y + h ] [
       [[y + h] / 8 + 1] * 8
     ]
-    if x2 > [retro-screen -> logical-w] [
-      x2: retro-screen -> logical-w
+    if x2 > [retro-screen/logical-w] [
+      x2: retro-screen/logical-w
     ]
-    if y2 > [retro-screen -> logical-h] [
-      y2: retro-screen -> logical-h
+    if y2 > [retro-screen/logical-h] [
+      y2: retro-screen/logical-h
     ]
     retro-spr-committed: 0
     'j y1
     while j < y2 [
       'i x1
       while i < x2 [
-        poke [[retro-screen -> fb] !addr
-          + j * [retro-screen -> logical-w] + i]
-          either [peek [[retro-screen -> fb] !addr
-              + j * [retro-screen -> logical-w] + i]] =
+        poke [[retro-screen/fb] !addr
+          + j * [retro-screen/logical-w] + i]
+          either [peek [[retro-screen/fb] !addr
+              + j * [retro-screen/logical-w] + i]] =
               retro-background-color [
             bg !<
           ] [
@@ -1231,7 +1231,7 @@ struct Retro [
 ; differently named extension, not this word.
 'gfx-blit-mode-value 0 !<
 'blit-mode :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
     '[gfx-blit-mode-value: 0 !<]
   ] [
@@ -1342,9 +1342,9 @@ struct Retro [
 'retro-checksum :[
   'hash 2166136261
   'i 0
-  while i < [retro-screen -> logical-w] * [retro-screen -> logical-h] [
+  while i < [retro-screen/logical-w] * [retro-screen/logical-h] [
     hash: [hash bxor
-      [peek [[either retro-spr-committed > 0 [retro-compose] [retro-screen -> fb]] !addr + i]] !n]
+      [peek [[either retro-spr-committed > 0 [retro-compose] [retro-screen/fb]] !addr + i]] !n]
       * 16777619 % 4294967296
     inc i
   ]
@@ -1361,15 +1361,15 @@ struct Retro [
 ; quadrants simulated on 320x200), graphics text
 ; closes. Mode words with window semantics.
 'graphics :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "'hires'" or name = "hires" [
     '[retro-screen: retro-open "cazzillo" 960 600]
   ] [
     either name = "'lores'" or name = "lores" [
       '[retro-screen: retro-open "cazzillo" 960 600
-        retro-screen -> logical-w: 80
-        retro-screen -> logical-h: 50
-        retro-screen -> fb: x11-zeros 4000]
+        retro-screen/logical-w: 80
+        retro-screen/logical-h: 50
+        retro-screen/fb: x11-zeros 4000]
     ] [
       either name = "'text'" or name = "text" [
         '[drop retro-close retro-screen]
@@ -1604,8 +1604,8 @@ def RETRO_SPR_PRIO 8
   'step-y either [flags band RETRO_SPR_EXPY] > 0 [2] [1]
   'base-x [retro-spr-x at hw] - 24
   'base-y [retro-spr-y at hw] - 50
-  'lw retro-screen -> logical-w
-  'lh retro-screen -> logical-h
+  'lw retro-screen/logical-w
+  'lh retro-screen/logical-h
   'slot retro-spr-frame at hw
   'row 0
   while row < 21 [
@@ -1635,7 +1635,7 @@ def RETRO_SPR_PRIO 8
                   [retro-spr-color at hw] !<
               ] [
                 either mode = 1 [
-                  if [peek [[retro-screen -> fb] !addr + off]] =
+                  if [peek [[retro-screen/fb] !addr + off]] =
                       retro-background-color [
                     poke [retro-compose !addr + off]
                       [retro-spr-color at hw] !<
@@ -1651,7 +1651,7 @@ def RETRO_SPR_PRIO 8
                     if [peek [retro-spr-occupancy !addr + off]] >= 2 !< [
                       change retro-spr-coll hw 1
                     ]
-                    if [[peek [[retro-screen -> fb] !addr + off]] =
+                    if [[peek [[retro-screen/fb] !addr + off]] =
                         retro-background-color] ! [
                       change retro-spr-bgcoll hw 1
                     ]
@@ -1682,10 +1682,10 @@ def RETRO_SPR_PRIO 8
 ; capped at 2 make sprite-sprite exact per
 ; instance without a pair loop.
 'spr-commit :[
-  'lw retro-screen -> logical-w
-  'lh retro-screen -> logical-h
+  'lw retro-screen/logical-w
+  'lh retro-screen/logical-h
   drop os-copy-block retro-compose !addr
-    [retro-screen -> fb] !addr lw * lh
+    [retro-screen/fb] !addr lw * lh
   drop os-fill-block retro-spr-occupancy !addr
     0 lw * lh
   ; Reverse index order, counted up: Number is
@@ -1878,8 +1878,8 @@ def KEY_Q 62 def KEY_STOP 63
 'retro-keysym-keycode :['keysym Number
   'found 0
   if retro-keymap-built > 0 [
-    'd retro-screen -> display
-    'count [d -> max-keycode] - [d -> min-keycode] + 1
+    'd retro-screen/display
+    'count [d/max-keycode] - [d/min-keycode] + 1
     'code 0
     while code < count [
       'g 0
@@ -1887,7 +1887,7 @@ def KEY_Q 62 def KEY_STOP 63
         'sym x11-get retro-keymap-reply
           32 + [code * retro-keymap-per + g] * 4 4
         if [sym = keysym] and [found = 0] [
-          found: [d -> min-keycode] + code
+          found: [d/min-keycode] + code
         ]
         inc g
       ]
@@ -1953,7 +1953,7 @@ def KEY_Q 62 def KEY_STOP 63
 'retro-build-keymap :[
   if [retro-keymap-built = 0] and
       [retro-connected? retro-screen] [
-    'd retro-screen -> display
+    'd retro-screen/display
     'xreply x11-xkb-get-map d
     'xfound retro-keymap-from-xkb xreply
     either xfound > 0 [
@@ -1963,7 +1963,7 @@ def KEY_Q 62 def KEY_STOP 63
       'reply x11-get-keyboard-mapping d
       if reply # >= 32 [
         'per [peek [reply !addr + 1]] !n
-        'count [d -> max-keycode] - [d -> min-keycode] + 1
+        'count [d/max-keycode] - [d/min-keycode] + 1
         'k 0
         while k < 64 [
           'want retro-key-keysyms at k
@@ -1975,7 +1975,7 @@ def KEY_Q 62 def KEY_STOP 63
               'sym x11-get reply
                 32 + [code * per + g] * 4 4
               if [sym = want] and [found = 0] [
-                found: [d -> min-keycode] + code
+                found: [d/min-keycode] + code
               ]
               inc g
             ]
@@ -2019,8 +2019,8 @@ def KEY_Q 62 def KEY_STOP 63
 ; presented image. Buttons are a bit mask,
 ; bit 0 left. Declared extension: the C64 has
 ; no mouse in this library.
-'retro-mouse-x :[ retro-screen -> mouse-x ]
-'retro-mouse-y :[ retro-screen -> mouse-y ]
+'retro-mouse-x :[ retro-screen/mouse-x ]
+'retro-mouse-y :[ retro-screen/mouse-y ]
 'retro-mouse-button? :['button Number
   [retro-mouse-buttons band [1 shl button]] > 0
 ]

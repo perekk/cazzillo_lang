@@ -34,14 +34,14 @@ struct Mix [
   'ok true 'sl [0 - 70000] !sl 'name "MIX"
 ]
 print mix
-print [mix -> n] !addr - [mix -> tag] !addr
-print [mix -> sb] !addr - [mix -> n] !addr
-print [mix -> big] !addr - [mix -> sb] !addr
-print [mix -> ok] !addr - [mix -> big] !addr
-print [mix -> sl] !addr - [mix -> ok] !addr
-mix -> tag: 250 !<
-mix -> sb: 12 !sb
-mix -> big: 5 !l
+print [mix/n] !addr - [mix/tag] !addr
+print [mix/sb] !addr - [mix/n] !addr
+print [mix/big] !addr - [mix/sb] !addr
+print [mix/ok] !addr - [mix/big] !addr
+print [mix/sl] !addr - [mix/ok] !addr
+mix/tag: 250 !<
+mix/sb: 12 !sb
+mix/big: 5 !l
 print mix
 'longs array [70000 !l 5 !l 3000000000 !l]
 print longs

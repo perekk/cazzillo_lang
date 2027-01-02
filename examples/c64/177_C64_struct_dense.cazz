@@ -43,11 +43,11 @@ struct Big [
 'pt1 new Point [ 'y 2 'label "POINT 1" 'x 1 ]
 prin pt1 print ""
 'show :['q Point
-  prin q -> label prin "<" prin q -> x prin "," prin q -> y print ">"
+  prin q/label prin "<" prin q/x prin "," prin q/y print ">"
 ]
-'reset :['q Point q -> x: 0 q -> y: 0 q -> label: "ZEROED"]
+'reset :['q Point q/x: 0 q/y: 0 q/label: "ZEROED"]
 show pt1
-pt1 -> label: "CHANGED!" pt1 -> x: 69 pt1 -> y: 420
+pt1/label: "CHANGED!" pt1/x: 69 pt1/y: 420
 show pt1
 reset pt1
 show pt1
@@ -58,16 +58,16 @@ show pt1
 'pt2 make_point 1 2
 prin pt2 print ""
 'pt3 pt2
-pt3 -> x: 55
-p pt2 -> x
-print pt3 -> label
+pt3/x: 55
+p pt2/x
+print pt3/label
 ; couple: nested existing records, alias visible, whole
 ; print of nested fields, chained read (26)
 'couple new Couple [ 'p2 pt2 'p1 pt1 ]
-pt2 -> y: 66
-p couple -> p2 -> y
-prin couple -> p2 prin " "
-p [couple -> p1] -> x
+pt2/y: 66
+p couple/p2/y
+prin couple/p2 prin " "
+p [couple/p1]/x
 prin couple print ""
 ; mixed bag: inline nested struct (27), array field aliasing
 ; nums, scrambled creation, every field read
@@ -76,43 +76,43 @@ prin couple print ""
   'n 5 'inner new Coord [ 'y 20 'x 10 ] 'name "LOC"
   'tag 3 !< 'big 3000000000 !l 'items nums 'ok true
 ]
-p bag -> inner -> x p bag -> inner -> y p bag -> n
-prin bag -> name prin " "
-p bag -> tag !n p bag -> ok !n
-prin bag -> big prin " "
-print [bag -> items] at 1
+p bag/inner/x p bag/inner/y p bag/n
+prin bag/name prin " "
+p bag/tag !n p bag/ok !n
+prin bag/big prin " "
+print [bag/items] at 1
 ; write every field class; array field writes alias nums
-bag -> tag: 200 bag -> ok: false bag -> name: "BAG" bag -> n: 42
-bag -> big: bag -> big + 1
-[bag -> inner] -> x: 11
-change [bag -> items] 1 99
+bag/tag: 200 bag/ok: false bag/name: "BAG" bag/n: 42
+bag/big: bag/big + 1
+[bag/inner]/x: 11
+change [bag/items] 1 99
 p nums at 1
 change nums 2 77
-p [bag -> items] at 2
-p bag -> inner -> x
-print bag -> name
+p [bag/items] at 2
+p bag/inner/x
+print bag/name
 ; whole print incl. array/nested fields, then a sentinel
 ; that only prints right with no stack residue left
 print bag
 p 777
-print bag -> n
+print bag/n
 ; partial creation zero-fills Byte/String/Long/Bool; zero
 ; nested/array fields assigned and read; 3-level nesting
 'bare new Bag [ 'n 9 ]
-p bare -> tag !n
-prin "[" prin bare -> name prin "] "
-prin bare -> big prin " "
-p bare -> ok !n p bare -> n
+p bare/tag !n
+prin "[" prin bare/name prin "] "
+prin bare/big prin " "
+p bare/ok !n p bare/n
 'home new Coord [ 'x 8 'y 9 ]
-bare -> inner: home bare -> items: nums
-p bare -> inner -> y
-home -> y: 10
-p bare -> inner -> y
-p [bare -> items] at 0
+bare/inner: home bare/items: nums
+p bare/inner/y
+home/y: 10
+p bare/inner/y
+p [bare/items] at 0
 'deep new L1 [ 'n 1 'inner new L2 [ 'n 2 'inner new L3 [ 'v 3 ] ] ]
-p deep -> n p deep -> inner -> n p deep -> inner -> inner -> v
-[[deep -> inner] -> inner] -> v: 33
-print deep -> inner -> inner -> v
+p deep/n p deep/inner/n p deep/inner/inner/v
+[[deep/inner]/inner]/v: 33
+print deep/inner/inner/v
 ; array of structs returned/passed/printed (28), in-place
 ; element write, foreach sum
 'init_points :['count Number
@@ -131,10 +131,10 @@ print deep -> inner -> inner -> v
 ]
 'pts init_points 3
 print_points pts 3
-[pts at 2] -> x: 99
-p [pts at 2] -> x p [pts at 0] -> y
+[pts at 2]/x: 99
+p [pts at 2]/x p [pts at 0]/y
 'sum 0
-foreach pts 'i' 'v' [sum: sum + v -> x]
+foreach pts 'i' 'v' [sum: sum + v/x]
 print sum
 ; big array of structs, omitted byte field, built string (56)
 'cells array 200 Cell
@@ -146,14 +146,14 @@ while i < 200 [
   inc i
 ]
 prin cells at 199 prin " "
-p [cells at 0] -> index !n
-print [cells at 57] -> txt
+p [cells at 0]/index !n
+print [cells at 57]/txt
 ; offsets past 255 read/write
 p 111
 'big new Big [ 'f0 111 'f129 222 'target 4242 'tail 7 !< ]
-p big -> f0 p big -> f129 p big -> target p big -> tail !n
-big -> target: 5151 big -> tail: 8
-p big -> target p big -> tail !n
+p big/f0 p big/f129 p big/target p big/tail !n
+big/target: 5151 big/tail: 8
+p big/target p big/tail !n
 ; zero-array opt-in from lib/core.cazz: arrays are not initialized
 ; at creation, zero-array clears elements on request, every
 ; overload together in this dense program; nested arrays zero
@@ -179,8 +179,8 @@ p zb at 1 !n p zbool at 0 !n
 prin zlong at 1 prin " "
 prin "[" prin zstr at 0 print "]"
 change pts 1 new Point [ ]
-p [pts at 1] -> x
-prin "[" prin [pts at 1] -> label print "]"
+p [pts at 1]/x
+prin "[" prin [pts at 1]/label print "]"
 ; print family, all four modes on values built above:
 ; prin compact with labels, prin-values compact values,
 ; print vertical with labels, print-values vertical

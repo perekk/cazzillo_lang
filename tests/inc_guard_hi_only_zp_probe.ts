@@ -62,11 +62,11 @@ struct Mob [
 'e new Mob [
   'pos [peek 49152] !n + 20
 ]
-while e -> pos < 30 [ inc e -> pos ]
+while e/pos < 30 [ inc e/pos ]
 'acc 0
-if e -> pos < 5 [ acc: acc + 100 ]
-if e -> pos > 35 [ acc: acc + 100 ]
-if e -> pos > 5 [ acc: acc + 1 ]
+if e/pos < 5 [ acc: acc + 100 ]
+if e/pos > 35 [ acc: acc + 100 ]
+if e/pos > 5 [ acc: acc + 1 ]
 prin acc prin " DONE"
 `, "1 DONE");
 check("field guarded inc keeps init lo",

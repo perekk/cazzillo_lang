@@ -432,7 +432,7 @@ def map-ram [poke 1 0x30 !<]
 ; The marker is compile-time: an unknown placement is
 ; an error here, never a runtime surprise.
 'graphics :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "'hires'" or name = "hires" or name = "'hires-end'" or name = "hires-end" [
     '[gfx-hires-on]
   ] [
@@ -1683,7 +1683,7 @@ def map-ram [poke 1 0x30 !<]
 'gfx-blit-mode-value 0 !<
 
 'blit-mode :['mode Syntax Word
-  'name mode -> parola !str
+  'name mode/parola !str
   either name = "set" or name = "'set'" or name = "SET" or name = "'SET'" [
     '[gfx-blit-mode-value: 0 !<]
   ] [

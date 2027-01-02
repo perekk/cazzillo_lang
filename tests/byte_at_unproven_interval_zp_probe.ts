@@ -38,15 +38,15 @@ await program("change-field-array", `include "lib/c64.cazz"
 struct Box ['arr array 2Long]
 'vals array [1000000000 !2l 2000000000 !2l]
 'e new Box ['arr vals]
-change [e -> arr] 0 1200000000 !2l
-prin [e -> arr at 0] prin " DONE"
+change [e/arr] 0 1200000000 !2l
+prin [e/arr at 0] prin " DONE"
 `, "1200000000 DONE");
 await program("byte-field-at-unproven-index", `include "lib/c64.cazz"
 struct Box ['arr array Byte]
 'e new Box ['arr [array [10 !< 20 !<]]]
 'other array [1000000000 !2l]
-change [e -> arr] 0 30 !<
-prin [e -> arr at 0] prin " DONE"
+change [e/arr] 0 30 !<
+prin [e/arr at 0] prin " DONE"
 `, "30 DONE");
 console.log(failures === 0 ? "BYTE AT UNPROVEN INTERVAL ZP PROBE ALL OK" : `${failures} FAILURES`);
 if (failures) Deno.exit(1);

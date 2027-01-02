@@ -31,7 +31,7 @@ either retro-connected? r [
     if [x < 16] or [x > 304] [ vx: 0 - vx ]
     if [y < 28] or [y > 184] [ vy: 0 - vy ]
     'ev retro-next-event r 0
-    if [[ev -> type] = 2] or [[ev -> type] = 4] or
+    if [[ev/type] = 2] or [[ev/type] = 4] or
        [retro-close-event? r ev] [ open: false ]
   ]
   drop retro-close r

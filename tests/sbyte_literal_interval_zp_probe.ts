@@ -11,7 +11,7 @@ Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['v8 SByte]
 'check :['e Ent 'acc 0 'sb 10 !sb
   if sb <= -120 !sb [ acc: acc + 8 ]
-  if e -> v8 <= -120 !sb [ acc: acc + 16 ]
+  if e/v8 <= -120 !sb [ acc: acc + 16 ]
   if sb >= -120 !sb [ acc: acc + 32 ]
   acc]
 'ent new Ent ['v8 10 !sb]

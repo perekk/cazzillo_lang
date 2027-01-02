@@ -58,7 +58,7 @@ struct Palette [
   'n Number
 ]
 'pal new Palette ['tab colori 'n 7]
-print pal -> tab at 3
+print pal/tab at 3
 print pal
 'flags rom-array Byte [0x10 0b101 9 !<]
 print [flags at 0] + [flags at 1] + [flags at 2]

@@ -27,17 +27,17 @@ struct Stack [
 ]
 
 'push :['s Stack 'n Number
-  change s -> data s -> tos n
-  s -> tos: s -> tos + 1
+  change s/data s/tos n
+  s/tos: s/tos + 1
 ]
 
 'pop :['s Stack
-  s -> tos: s -> tos - 1
-  s -> data at s -> tos
+  s/tos: s/tos - 1
+  s/data at s/tos
 ]
 
 'is_empty :['s Stack
-  s -> tos = 0
+  s/tos = 0
 ]
 
 'new_stack :['N Number
@@ -141,7 +141,7 @@ struct Stack [
 ; retests, exactly as reaching the end of the body.
 'loop :['var Syntax Word 'n Syntax Integer 'body array Syntax any
   'tn gensym
-  'tipo-n n -> tipo
+  'tipo-n n/tipo
   either tipo-n = "Byte" [
     '[ [ '{tn} [{n}] '{var} 0 !< while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !<] ] ] !syntax
   ] [
@@ -231,14 +231,14 @@ struct Stack [
   ok
 ]
 'case :['v Syntax any 'arms array Syntax any
-  'tipo-v v -> tipo
+  'tipo-v v/tipo
   'intero-v tipo-v = "Byte" or tipo-v = "SByte" or tipo-v = "Number" or tipo-v = "SNumber" or tipo-v = "Long" or tipo-v = "SLong" or tipo-v = "2Long" or tipo-v = "S2Long"
   if tipo-v = "void" or tipo-v = "Word" or [tipo-array? tipo-v] [
     error v "case: value type is not comparable; write case x [ 1 [...] else [...] ]"
   ]
   if arms # % 2 = 1 [
     'ultimo arms at [arms # - 1]
-    either ultimo -> parola !str = "[" and ultimo -> tipo = "void" [
+    either ultimo/parola !str = "[" and ultimo/tipo = "void" [
       error ultimo "case: arm body without a label; write case x [ 1 [...] else [...] ]"
     ] [
       error ultimo "case: label without a body; write case x [ 1 [...] else [...] ]"
@@ -254,18 +254,18 @@ struct Stack [
     i: i - 2
     'label arms at i
     'corpo arms at [i + 1]
-    if [corpo -> parola !str = "["] ! [
+    if [corpo/parola !str = "["] ! [
       error corpo "case: arm body must be a block; write case x [ 1 [...] else [...] ]"
     ]
-    if [corpo -> tipo = "void"] ! and [corpo -> tipo = "any"] ! [
+    if [corpo/tipo = "void"] ! and [corpo/tipo = "any"] ! [
       ha-valore: true
       nodo-valore: corpo
     ]
-    'parola-label label -> parola !str
+    'parola-label label/parola !str
     'is-else parola-label = "'else'"
-    if parola-label = "[" and label -> figli # = 1 [
-      'figlio label -> figli at 0
-      'parola-figlio figlio -> parola !str
+    if parola-label = "[" and label/figli # = 1 [
+      'figlio label/figli at 0
+      'parola-figlio figlio/parola !str
       if parola-figlio = "'else'" [
         is-else: true
       ]
@@ -286,7 +286,7 @@ struct Stack [
         ]
       ]
     ]
-    if label -> parola !str = "[" and label -> tipo = "void" and [is-else] ! [
+    if label/parola !str = "[" and label/tipo = "void" and [is-else] ! [
       error label "case: arm body without a label; write case x [ 1 [...] else [...] ]"
     ]
     either is-else [
@@ -296,7 +296,7 @@ struct Stack [
       ]
       result: '[ {corpo} ] !syntax
     ] [
-      'tipo-label label -> tipo
+      'tipo-label label/tipo
       'intero-label tipo-label = "Byte" or tipo-label = "SByte" or tipo-label = "Number" or tipo-label = "SNumber" or tipo-label = "Long" or tipo-label = "SLong" or tipo-label = "2Long" or tipo-label = "S2Long"
       if [tipo-v = "any"] ! and [tipo-label = "any"] ! [
         if [intero-v and intero-label] ! and [tipo-v = tipo-label] ! [
@@ -345,7 +345,7 @@ struct Stack [
 'cond :['arms array Syntax any
   if arms # % 2 = 1 [
     'ultimo arms at [arms # - 1]
-    either ultimo -> parola !str = "[" [
+    either ultimo/parola !str = "[" [
       error ultimo "cond: arm body without a condition; write cond [ x = 1 [...] true [...] ]"
     ] [
       error ultimo "cond: condition without a body; write cond [ x = 1 [...] true [...] ]"
@@ -360,22 +360,22 @@ struct Stack [
     i: i - 2
     'condizione arms at i
     'corpo arms at [i + 1]
-    if [corpo -> parola !str = "["] ! [
+    if [corpo/parola !str = "["] ! [
       error corpo "cond: arm body must be a block; write cond [ x = 1 [...] true [...] ]"
     ]
-    if [corpo -> tipo = "void"] ! and [corpo -> tipo = "any"] ! [
+    if [corpo/tipo = "void"] ! and [corpo/tipo = "any"] ! [
       ha-valore: true
       nodo-valore: corpo
     ]
-    'tipo-condizione condizione -> tipo
+    'tipo-condizione condizione/tipo
     if [tipo-condizione = "Bool"] ! and [tipo-condizione = "any"] ! [
       error condizione "cond: condition must be Bool; write cond [ x = 1 [...] true [...] ]"
     ]
     'ultimo-true false
     if i = arms # - 2 [
-      if condizione -> parola !str = "true" [ ultimo-true: true ]
-      if condizione -> parola !str = "[" and condizione -> figli # = 1 [
-        if [condizione -> figli at 0] -> parola !str = "true" [
+      if condizione/parola !str = "true" [ ultimo-true: true ]
+      if condizione/parola !str = "[" and condizione/figli # = 1 [
+        if [condizione/figli at 0]/parola !str = "true" [
           ultimo-true: true
         ]
       ]

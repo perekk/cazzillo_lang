@@ -32,56 +32,56 @@ loop 'x' 100 [ i: 0 !< while i < 250 !< [ i: i + 1 !< ] ]
 store-long 51200 cia-elapsed
 ; 1 read-number
 cia-start
-loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: ent -> pos i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: ent/pos i: i + 1 !< ] ]
 store-long 51204 cia-elapsed
 ; 2 read-byte
 cia-start
-loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: ent -> life i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accB: ent/life i: i + 1 !< ] ]
 store-long 51208 cia-elapsed
 ; 3 rw
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  accN: ent -> pos ent -> pos: accN + 1 i: i + 1 !< ] ]
+  accN: ent/pos ent/pos: accN + 1 i: i + 1 !< ] ]
 store-long 51212 cia-elapsed
 ; 4 inc-field
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  ent -> pos: ent -> pos + 1 i: i + 1 !< ] ]
+  ent/pos: ent/pos + 1 i: i + 1 !< ] ]
 store-long 51216 cia-elapsed
 ; 5 two-fields
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  accN: ent -> pos + ent -> life !n i: i + 1 !< ] ]
+  accN: ent/pos + ent/life !n i: i + 1 !< ] ]
 store-long 51220 cia-elapsed
 ; 6 arr-field
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  accN: [mobs at i] -> pos i: i + 1 !< ] ]
+  accN: [mobs at i]/pos i: i + 1 !< ] ]
 store-long 51224 cia-elapsed
 ; 7 arr-two-fields
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  accN: [mobs at i] -> pos + [mobs at i] -> life i: i + 1 !< ] ]
+  accN: [mobs at i]/pos + [mobs at i]/life i: i + 1 !< ] ]
 store-long 51228 cia-elapsed
 ; 8 arr-alias
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  'mob mobs at i accN: mob -> pos + mob -> life i: i + 1 !< ] ]
+  'mob mobs at i accN: mob/pos + mob/life i: i + 1 !< ] ]
 store-long 51232 cia-elapsed
 ; 9 read-long
 cia-start
-loop 'x' 100 [ i: 0 !< while i < 250 !< [ accL: ent -> score i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accL: ent/score i: i + 1 !< ] ]
 store-long 51236 cia-elapsed
 ; 10 write-number
 cia-start
 loop 'x' 100 [ i: 0 !< while i < 250 !< [
-  ent -> pos: i !n + 1000 i: i + 1 !< ] ]
+  ent/pos: i !n + 1000 i: i + 1 !< ] ]
 store-long 51240 cia-elapsed
 ; 11 read-offset8
 cia-start
-loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: big -> target i: i + 1 !< ] ]
+loop 'x' 100 [ i: 0 !< while i < 250 !< [ accN: big/target i: i + 1 !< ] ]
 store-long 51244 cia-elapsed
 
 store-long 51456 accL
 poke 51460 accN !< poke 51461 [accN shr 8] !<
-poke 51462 accB poke 51463 [ent -> pos] !<
+poke 51462 accB poke 51463 [ent/pos] !<

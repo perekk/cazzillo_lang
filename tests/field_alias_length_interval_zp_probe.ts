@@ -1,7 +1,7 @@
 // Length interval of a local alias of an array
-// struct field: 'a e -> arr joins the field's
+// struct field: 'a e/arr joins the field's
 // construction/set_arrow lengths, so a # proves
-// what e -> arr # proves. Alias and field joins
+// what e/arr # proves. Alias and field joins
 // feed each other in shared passes (a field
 // initialised from an alias, an alias chain off a
 // field). An uninitialised construction poisons
@@ -47,11 +47,11 @@ const head = `struct Box ['arr array Number]
 'e new Box ['arr valsa]
 'f new Box ['arr valsb]`;
 const alias = await program("alias-of-field",
-    read(`${head}\n'a e -> arr`, "a"), "1 DONE");
+    read(`${head}\n'a e/arr`, "a"), "1 DONE");
 check("alias of field length prunes",
     wideCmp(alias) === 0, `wide compares: ${wideCmp(alias)}`);
 const chain = await program("alias-chain-of-field",
-    read(`${head}\n'a e -> arr\n'b a`, "b"), "1 DONE");
+    read(`${head}\n'a e/arr\n'b a`, "b"), "1 DONE");
 check("alias chain off field length prunes",
     wideCmp(chain) === 0, `wide compares: ${wideCmp(chain)}`);
 // Field initialised from an alias, then aliased back.
@@ -61,14 +61,14 @@ const roundTrip = await program("field-from-alias",
 'valsb array [1 2 3]
 'src either true [valsa] [valsb]
 'e new Box ['arr src]
-'a e -> arr`, "a"), "1 DONE");
+'a e/arr`, "a"), "1 DONE");
 check("field from alias length prunes",
     wideCmp(roundTrip) === 0, `wide compares: ${wideCmp(roundTrip)}`);
 // set_arrow length joins through the alias too.
 const setArrow = await program("alias-after-set-arrow", `include "lib/c64.cazz"
 ${head}
-e -> arr: valsb
-'a e -> arr
+e/arr: valsb
+'a e/arr
 'acc 0
 if a # <= 3 [ acc: acc + 1 ]
 if a # > 2 [ acc: acc + 10 ]
@@ -79,7 +79,7 @@ check("alias joins set_arrow length",
 // Reassignment joins the field length with a literal.
 const reassigned = await program("alias-reassigned", `include "lib/c64.cazz"
 ${head}
-'a e -> arr
+'a e/arr
 a: valsb
 'acc 0
 if a # <= 3 [ acc: acc + 1 ]
@@ -94,9 +94,9 @@ struct Box ['arr array Number]
 'vals array [1 2]
 'e new Box ['arr vals]
 'g new Box []
-'a e -> arr
+'a e/arr
 'acc 0
-prin g -> arr #
+prin g/arr #
 if a # <= 3 [ acc: acc + 1 ]
 if a # > 2 [ acc: acc + 10 ]
 prin acc prin " DONE"

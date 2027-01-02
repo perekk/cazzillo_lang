@@ -545,7 +545,7 @@ struct Rec [ 'v S2Long 'n Number ]
 'r new Rec ['v -5 !s2l 'n 7]
 'arr array [10 !2l 20 !2l]
 change arr 1 70000 !2l
-prin r -> v prin " " prin arr at 1
+prin r/v prin " " prin arr at 1
 `, 10000, undefined, compact);
     // Decimal is not offered on the Sharp (exact S2Long
     // arithmetic does not fit the budget; Real ROM BCD

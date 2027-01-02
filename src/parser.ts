@@ -1618,8 +1618,8 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
     let stringStart = -1;
 
     const isSpace = (x: string) => " \t\n\r".includes(x);
-    const pushToken = (tokenText: string) => {
-        const loc = { row: row, col: colStart, filename };
+    const pushSingleToken = (tokenText: string, atCol: number) => {
+        const loc = { row: row, col: atCol, filename };
         const token = identifyToken(vocabulary, tokenText);
         if (token === undefined) {
             logError(loc, `unknown token '${tokenText}'`);
@@ -1680,6 +1680,82 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         return toPush;
     };
 
+    // Field path (Perekk, 2027-01-02): an attached slash
+    // is a path divider, not division -- s/nome reads the
+    // field, s/nome: assigns it, s/indirizzo/citta nests.
+    // The component after the slash is the literal field
+    // name as written, never a variable or a string, so
+    // it resolves at compile time against the struct
+    // definition. Division keeps its spaces (a / b);
+    // mixed spacing (s/ nome, s /nome) is a clear error,
+    // with one exception: a bracketed base written
+    // attached, [expr]/nome, where the slash starts the
+    // token right after the closing bracket. The path
+    // produces the same arrow/set_arrow nodes the old
+    // s -> nome form produced, at the same highest
+    // priority, so code generation is unchanged. This
+    // is the one declared exception to the rule that a
+    // word may contain any symbol: apart from the
+    // division operator itself, no defined word
+    // contains a slash.
+    const pushToken = (tokenText: string) => {
+        const loc = { row: row, col: colStart, filename };
+        const isQuoted = tokenText.startsWith('"')
+            || (tokenText.startsWith("'") && tokenText.endsWith("'")
+                && tokenText.length > 1);
+        if (isQuoted || !tokenText.includes("/")) {
+            return pushSingleToken(tokenText, colStart);
+        }
+        if (tokenText === "'/") {
+            // The division operator itself as a binder,
+            // defining an overload: '/ :[ ... ].
+            return pushSingleToken(tokenText, colStart);
+        }
+        if (tokenText.startsWith("'")) {
+            logError(loc, `'${tokenText}': a field path cannot be a binder; write the base name and the literal field, as in s/nome`);
+            exit();
+        }
+        if (tokenText === "/") {
+            return pushSingleToken(tokenText, colStart);
+        }
+        const assigning = tokenText.endsWith(":");
+        const body = assigning
+            ? tokenText.substring(0, tokenText.length - 1) : tokenText;
+        const parts = body.split("/");
+        const bracketBase = parts[0] === ""
+            && tokenStart > 0 && source[tokenStart - 1] === "]";
+        if (parts.some(part => part === "") && !bracketBase) {
+            logError(loc, `'${tokenText}': a field path is written attached, as in s/nome; division keeps its spaces, as in a / b`);
+            exit();
+        }
+        const fields = parts.slice(1);
+        for (const field of fields) {
+            if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(field)) {
+                logError(loc, `'${tokenText}': '${field}' is not a literal field name; the component after / is the field as written, never a variable or a string`);
+                exit();
+            }
+        }
+        let last: Token | undefined = undefined;
+        let atCol = colStart;
+        if (!bracketBase) {
+            last = pushSingleToken(parts[0], atCol);
+            atCol += parts[0].length;
+        }
+        for (let i = 0; i < fields.length; i++) {
+            const arrowLoc = { row: row, col: atCol, filename };
+            ret.push({
+                type: "arrow" as TokenType, txt: "/", sourceTxt: "/",
+                loc: arrowLoc, childs: [],
+            });
+            atCol += 1;
+            const isLast = i === fields.length - 1;
+            last = pushSingleToken(
+                isLast && assigning ? fields[i] + ":" : fields[i], atCol);
+            atCol += fields[i].length;
+        }
+        return last!;
+    };
+
     let previousToken: Token | undefined = undefined;
     let currentToken: Token | undefined = undefined;
     while (index < source.length) {
@@ -1695,7 +1771,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
             }
         } else {
             // not space, start parsing a word
-            if (char === "/" && index + 1 < source.length && source[index + 1] === "/") {
+            if (char === "/" && tokenStart === -1 && index + 1 < source.length && source[index + 1] === "/") {
                 while (index < source.length && source[index] !== "\n") index++;
                 col = 0;
                 row++;
@@ -4135,7 +4211,7 @@ function cloneSyntaxToken(
         const alreadyCloned = contextClones.get(context);
         if (alreadyCloned !== undefined) return alreadyCloned;
         // An element extracted from a built sequence (one
-        // record field pair out of result -> figli) carries
+        // record field pair out of result/figli) carries
         // the sequence context, whose element is the whole
         // sequence node outside this tree: the definition
         // token itself being in the tree is enough to need
@@ -5347,7 +5423,7 @@ function renameTemplateBinders(tokens: AST, expansionId: number): Token[] {
                     }
                 }
             }
-            // Field names after -> / ->: are not variables.
+            // Field names after the path slash are not variables.
             if (token.type === "arrow" || token.type === "set_arrow") {
                 i++; // skip the field name token
                 continue;
@@ -5535,6 +5611,12 @@ function prettyToken(token: Token, indent: string): string {
     }
     if (token.childs.length === 0) return token.sourceTxt || token.txt;
     const args = token.childs.map(child => prettyToken(child, indent));
+    if (token.type === "arrow" && args.length === 2) {
+        return args[0] + "/" + args[1];
+    }
+    if (token.type === "set_arrow" && args.length === 3) {
+        return args[0] + "/" + args[1] + ": " + args[2];
+    }
     if (token.position === "infix" && args.length >= 2) {
         return [args[0], token.txt, ...args.slice(1)].join(" ");
     }
@@ -7672,9 +7754,13 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
             i++;
         }
         i--;
+        const joinFlat = (pick: (t: Token) => string) => childs
+            .map((t, k) => (k > 0 && t.type !== "arrow"
+                && childs[k - 1].type !== "arrow" ? " " : "")
+                + pick(t)).join("");
         tokens.push({
-            type: "group", txt: childs.map(t => t.txt).join(" "),
-            sourceTxt: childs.map(t => t.sourceTxt).join(" "),
+            type: "group", txt: joinFlat(t => t.txt),
+            sourceTxt: joinFlat(t => t.sourceTxt),
             loc: childs[0].loc, position: "prefix", priority: 150,
             ins: [], expectedArity: 0, childs,
             metadata: { ...childs[0].metadata!, groupId },
@@ -8956,7 +9042,7 @@ function expandCompositeAsStringPrint(
                 const ft = el.def.out ?? el.type;
                 if (idx > 0) out += `prin " " `;
                 if (labels) out += `prin "${el.name.toUpperCase()} " `;
-                out += gen(`${v} -> ${el.name}`, ft, indent);
+                out += gen(`${v}/${el.name}`, ft, indent);
             });
             out += `prin "]" `;
             return out;
@@ -8966,11 +9052,11 @@ function expandCompositeAsStringPrint(
             if (idx > 0) out += `nl `;
             if (printIsComposite(ft) && !hasAsString(context, ft)) {
                 if (labels) out += `${pad}prin "${el.name.toUpperCase()}:" nl `;
-                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+                out += gen(`${v}/${el.name}`, ft, indent + 1);
             } else {
                 out += pad;
                 if (labels) out += `prin "${el.name.toUpperCase()}: " `;
-                out += gen(`${v} -> ${el.name}`, ft, indent + 1);
+                out += gen(`${v}/${el.name}`, ft, indent + 1);
             }
         });
         return out;
@@ -9046,7 +9132,9 @@ function captureWarningClass(
 }
 
 function renderCaptureSlice(slice: AST): string {
-    return slice.map(token => token.sourceTxt || token.txt).join(" ");
+    return slice.map((token, i) => (i > 0 && token.type !== "arrow"
+        && slice[i - 1].type !== "arrow" ? " " : "")
+        + (token.sourceTxt || token.txt)).join("");
 }
 
 function renderCaptureNode(token: Token): string {
@@ -9240,7 +9328,7 @@ function groupFunctionToken(ast: AST, index: number, vocabulary: Vocabulary, seq
         if (def?.type === "function") {
             const left = ast[index - 1];
             const right = ast[index + 1];
-            // Field access a -> raw: the operand type is
+            // Field access a/raw: the operand type is
             // the field's, not the struct's; do not
             // convert on the struct type.
             if (ast[index - 2]?.type === "arrow" || ast[index + 2]?.type === "arrow") {
@@ -13441,6 +13529,14 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             exit();
         }
 
+        // A field assignment whose base is itself a
+        // field path (p/loc/x: 9): the arrow chain
+        // already accounted the base expression, so
+        // set_arrow's three operands would count it
+        // twice and the value would grab the next
+        // statement. Discount the base once.
+        if (token.type === "set_arrow"
+            && sequence[j - 2]?.type === "arrow") childLeft--;
         // at the start of a new sequence, we dont count out values
         childLeft = childLeft + ins - (startingNewSequence && ins > 0 ? 0 : out);
         if (token.position === "prefix") {
@@ -13665,12 +13761,18 @@ function groupSequence(filename: string, program: AST, vocabulary: Vocabulary, s
             if (matchingType === "open_lit_brackets") sequence.forEach(token => {
                 if (!token.syntaxSplice) token.context = currentContext;
             });
+            // Flat field-path tokens join attached in the
+            // block text, s/nome, never s / nome.
+            const joinFlat = (pick: (t: Token) => string) => sequence
+                .map((t, i) => (i > 0 && t.type !== "arrow"
+                    && sequence[i - 1].type !== "arrow" ? " " : "")
+                    + pick(t)).join("");
             const blockToken: Token = {
                 type: matchingType === "open_ref_brackets" ? "ref_block" :
                     (matchingType === "open_lit_brackets" ? "word_block" : "block"),
                 loc: matchingLoc,
-                txt: (matchingType === "open_ref_brackets" ? ":" : "") + "[" + sequence.map(t => t.txt).join(" ") + "]",
-                sourceTxt: (matchingType === "open_ref_brackets" ? ":" : matchingType === "open_lit_brackets" ? "'" : "") + "[" + sequence.map(t => t.sourceTxt).join(" ") + "]",
+                txt: (matchingType === "open_ref_brackets" ? ":" : "") + "[" + joinFlat(t => t.txt) + "]",
+                sourceTxt: (matchingType === "open_ref_brackets" ? ":" : matchingType === "open_lit_brackets" ? "'" : "") + "[" + joinFlat(t => t.sourceTxt) + "]",
                 childs: sequence,
                 position: "prefix",
                 context: currentContext,
@@ -14384,7 +14486,7 @@ function eliminateDeadBranches(ast: Token, inSimBody = false): boolean {
 // mention inside quoted word_block data (including
 // {name} interpolation) and a mention in inline asm
 // text, where the name could be read or written behind
-// the compiler's back. Struct field names after -> and
+// the compiler's back. Struct field names after the path slash and
 // in records are not reads of a same-named variable and
 // are skipped by position. A use before the definition
 // cannot exist: definitions register sequentially during
@@ -14498,7 +14600,7 @@ function scanConstScalarUses(
     }
     for (let i = 0; i < token.childs.length; i++) {
         // Positions that hold a name, not a read: the
-        // struct field after -> / set_arrow, the struct
+        // struct field after the path slash / set_arrow, the struct
         // name in struct/new, the foreach binders, and
         // the word argument of error.
         if ((token.type === "arrow" || token.type === "set_arrow") && i === 1) continue;

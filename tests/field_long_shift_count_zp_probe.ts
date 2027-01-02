@@ -13,23 +13,23 @@ Deno.writeTextFileSync(sourcePath, `include "lib/c64.cazz"
 struct Ent ['pos Number 'small Byte 'big Long 'delta SNumber]
 'check :['e Ent 'acc 0 !l 'lg 0 !l
   loop 'i' 6 '[
-    e -> pos: i + 1
-    e -> small: [i + 1] !<
-    e -> big: 1000 !l + [i * 100] !l
-    e -> delta: [i - 2] !sn
+    e/pos: i + 1
+    e/small: [i + 1] !<
+    e/big: 1000 !l + [i * 100] !l
+    e/delta: [i - 2] !sn
     lg: 100000 !l
-    lg: lg shr e -> pos
+    lg: lg shr e/pos
     acc: acc + [lg band 255]
-    lg: e -> big shl e -> pos
+    lg: e/big shl e/pos
     acc: acc + [lg band 255]
     lg: 50000 !l
-    lg: lg shl e -> small
+    lg: lg shl e/small
     acc: acc + [lg band 255]
     lg: 77777 !l
-    lg: lg shr e -> delta
+    lg: lg shr e/delta
     acc: acc + [lg band 255]
     lg: 99999 !l
-    lg: lg shl e -> big
+    lg: lg shl e/big
     acc: acc + [lg band 255] ]
   acc]
 'ent new Ent ['pos 1 'small 1 !< 'big 1000 !l 'delta -2]

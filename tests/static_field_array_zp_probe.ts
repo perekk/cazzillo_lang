@@ -44,8 +44,8 @@ struct Box ['arr array Byte]
 'make :[ new Box ['arr array [10 !< 20 !< 30 !<]] ]
 'e make
 'f make
-change [e -> arr] 0 99 !<
-prin [[f -> arr] at 0] prin " DONE"
+change [e/arr] 0 99 !<
+prin [[f/arr] at 0] prin " DONE"
 `, "10 DONE");
 check("literal field array is not static",
     statics(literal) === 0, `static buffers: ${statics(literal)}`);
@@ -55,8 +55,8 @@ struct Box ['arr array Byte]
 'make :[ new Box ['arr array 3 Byte] ]
 'e make
 'f make
-change [e -> arr] 0 99 !<
-prin [[f -> arr] at 0] prin " DONE"
+change [e/arr] 0 99 !<
+prin [[f/arr] at 0] prin " DONE"
 `, "0 DONE");
 check("sized field array is not static",
     statics(sized) === 0, `static buffers: ${statics(sized)}`);

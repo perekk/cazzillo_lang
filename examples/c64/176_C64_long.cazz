@@ -122,10 +122,10 @@ print arr2 at 2
   'big 3000000000 !l
   'n 7
 ]
-p r -> big
-r -> big: r -> big + 1
-p r -> big
-prin r -> name prin " " print r -> n
+p r/big
+r/big: r/big + 1
+p r/big
+prin r/name prin " " print r/n
 print r
 ; functions: mixed params, local Long inc across 65535,
 ; Number function with a Long local, void Long function

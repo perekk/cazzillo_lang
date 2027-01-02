@@ -2,7 +2,7 @@
 ; value is the address of its record, one 16-bit word, so it
 ; travels in one virtual register like a number: struct
 ; parameters are written straight into the callee parameter
-; slot, a struct result comes back in R0, and p -> x
+; slot, a struct result comes back in R0, and p/x
 ; dereferences the address in the register. A void call as a
 ; statement also stays off the data stack: arguments in
 ; registers, JSR, no result to collect. Records are shared,
@@ -28,7 +28,7 @@ struct Point [
 
 ; struct parameter, scalar fields read in registers: 3 + 4 = 7
 'sumxy :['p Point
-  p -> x + p -> y
+  p/x + p/y
 ]
 print sumxy p1
 
@@ -42,31 +42,31 @@ print sumxy p1
   q
 ]
 'p2 make 10
-print p2 -> x
-print p2 -> y
-print p2 -> tag !n
+print p2/x
+print p2/y
+print p2/tag !n
 
 ; void call as a statement, struct + number parameters,
 ; field assignment inside: 3 + 100 = 103
 'bump :['p Point 'd Number
-  p -> x: p -> x + d
+  p/x: p/x + d
 ]
 bump p1 100
-print p1 -> x
+print p1/x
 
 ; void call printing a field: 11
 'show :['p Point
-  print p -> y
+  print p/y
 ]
 show p2
 
 ; struct assignment shares the record: writing through p3
 ; is visible through p2
 'p3 p2
-p3 -> y: 55
-print p2 -> y
+p3/y: 55
+print p2/y
 
-; nested struct field: b -> inner is a Point, then -> x
+; nested struct field: b/inner is a Point, then /x
 struct Box [
   'inner Point
   'n Number
@@ -75,8 +75,8 @@ struct Box [
   'inner p1
   'n 5
 ]
-print b -> inner -> x
-print b -> n
+print b/inner/x
+print b/n
 
 ; void calls in a loop: 103 + 5 = 108
 'i 0
@@ -84,4 +84,4 @@ while i < 5 [
   bump p1 1
   inc i
 ]
-print p1 -> x
+print p1/x

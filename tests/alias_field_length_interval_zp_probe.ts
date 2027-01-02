@@ -92,8 +92,8 @@ struct Box ['arr array Number]
 'e new Box ['arr valsa]
 'f new Box ['arr valsb]
 'acc 0
-if e -> arr # <= 3 [ acc: acc + 1 ]
-if e -> arr # > 2 [ acc: acc + 10 ]
+if e/arr # <= 3 [ acc: acc + 1 ]
+if e/arr # > 2 [ acc: acc + 10 ]
 prin acc prin " DONE"
 `, "1 DONE");
 check("field length joins constructions",
@@ -104,10 +104,10 @@ struct Box ['arr array Number]
 'valsa array [1 2]
 'valsb array [1 2 3]
 'e new Box ['arr valsa]
-e -> arr: valsb
+e/arr: valsb
 'acc 0
-if e -> arr # <= 3 [ acc: acc + 1 ]
-if e -> arr # > 2 [ acc: acc + 10 ]
+if e/arr # <= 3 [ acc: acc + 1 ]
+if e/arr # > 2 [ acc: acc + 10 ]
 prin acc prin " DONE"
 `, "11 DONE");
 check("field length joins set_arrow",
@@ -119,9 +119,9 @@ struct Box ['arr array Number]
 'e new Box ['arr vals]
 'f new Box []
 'acc 0
-prin f -> arr #
-if e -> arr # <= 3 [ acc: acc + 1 ]
-if e -> arr # > 2 [ acc: acc + 10 ]
+prin f/arr #
+if e/arr # <= 3 [ acc: acc + 1 ]
+if e/arr # > 2 [ acc: acc + 10 ]
 prin acc prin " DONE"
 `, "01 DONE");
 check("uninitialised field proves nothing",

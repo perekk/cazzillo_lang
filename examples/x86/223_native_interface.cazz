@@ -50,18 +50,18 @@ if native-connected? n [
   'run true
   while run [
     'ev native-next-event n 1000
-    if [ev -> type] = 12 [ draw ]
-    if [ev -> type] = 22 [ draw ]
-    if [ev -> type] = 4 [
-      if [[ev -> x] >= 56]
-          and [[ev -> x] < 276]
-          and [[ev -> y] >= 120]
-          and [[ev -> y] < 176] [
+    if [ev/type] = 12 [ draw ]
+    if [ev/type] = 22 [ draw ]
+    if [ev/type] = 4 [
+      if [[ev/x] >= 56]
+          and [[ev/x] < 276]
+          and [[ev/y] >= 120]
+          and [[ev/y] < 176] [
         inc clicks
         draw
       ]
     ]
-    if [ev -> type] = 2 [ run: false ]
+    if [ev/type] = 2 [ run: false ]
     if native-close-event? n ev [
       run: false
     ]

@@ -396,12 +396,12 @@ struct DateTime [
 ; "YYYY-MM-DD HH:MM:SS" in UTC.
 'date-time-string :[
   'd date-time
-  'mo os-pad2 [d -> month]
-  'dy os-pad2 [d -> day]
-  'hh os-pad2 [d -> hour]
-  'mi os-pad2 [d -> minute]
-  'ss os-pad2 [d -> second]
-  [d -> year] !str . "-" . mo . "-" . dy . " "
+  'mo os-pad2 [d/month]
+  'dy os-pad2 [d/day]
+  'hh os-pad2 [d/hour]
+  'mi os-pad2 [d/minute]
+  'ss os-pad2 [d/second]
+  [d/year] !str . "-" . mo . "-" . dy . " "
     . hh . ":" . mi . ":" . ss
 ]
 

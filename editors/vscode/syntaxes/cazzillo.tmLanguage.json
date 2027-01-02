@@ -159,7 +159,7 @@
     },
     "operator": {
       "name": "keyword.operator.cazzillo",
-      "match": "<=|>=|<>|!=|->|[+\\-*/%=<>!#.]"
+      "match": "<=|>=|<>|!=|[+\\-*/%=<>!#.]"
     },
     "type-name": {
       "name": "entity.name.type.cazzillo",

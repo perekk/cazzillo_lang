@@ -55,7 +55,7 @@ struct Cfg [
 'e new Cfg [
   'b [3 < 5]
 ]
-'k [e -> b !n] * 7
+'k [e/b !n] * 7
 'x [peek 49152] !< + 1
 'y x * k
 prin y prin " DONE"

@@ -42,14 +42,14 @@ const binder = `foreach ITER '_' 'v' [
     if v < 10000000000 !2l [ acc: acc + 1 ]
     if v > 1500000000 !2l [ acc: acc + 10 ] ]`;
 const param = await program("foreach-param-field", `${head}'run :['p Box
-  ${binder.replace("ITER", "[p -> arr]")}
+  ${binder.replace("ITER", "[p/arr]")}
   acc]
 prin [run e] prin " DONE"
 `, "12 DONE");
 check("param field binder prunes one wide compare",
     wide(param) === 1, `wide compares: ${wide(param)}`);
 const localAlias = await program("foreach-param-field-alias", `${head}'run :['p Box
-  'arr p -> arr
+  'arr p/arr
   ${binder.replace("ITER", "arr")}
   acc]
 prin [run e] prin " DONE"
@@ -59,7 +59,7 @@ check("local alias of param field prunes",
 const mutating = await program("foreach-param-field-alias-mutating",
     `${head}'bump :['x array 2Long change x 0 20000000000 !2l]
 'run :['p Box
-  'arr p -> arr
+  'arr p/arr
   bump arr
   ${binder.replace("ITER", "arr")}
   acc]

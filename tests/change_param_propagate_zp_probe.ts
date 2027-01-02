@@ -66,7 +66,7 @@ const eitherArg = await program("either-arg",
 check("small param change either arg joins caller binder",
     wide(eitherArg) === 1, `wide compares: ${wide(eitherArg)}`);
 const fieldArg = await program("field-arg",
-    body(`struct Box ['arr array 2Long]\n${vals}\n'e new Box ['arr vals]\n'f :['y array 2Long change y 0 1200000000 !2l]\nf e -> arr`,
+    body(`struct Box ['arr array 2Long]\n${vals}\n'e new Box ['arr vals]\n'f :['y array 2Long change y 0 1200000000 !2l]\nf e/arr`,
         "vals"), "12 DONE");
 check("small param change field arg joins caller binder",
     wide(fieldArg) === 1, `wide compares: ${wide(fieldArg)}`);

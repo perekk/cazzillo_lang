@@ -38,7 +38,7 @@ struct Box ['arr array 2Long]
 'valsb array [1200000000 !2l]
 'e new Box ['arr valsa]
 'f new Box ['arr valsb]
-'a either true [e -> arr] [f -> arr]
+'a either true [e/arr] [f/arr]
 'acc 0
 if a # <= 2 [ acc: acc + 1 ]
 if a # >= 1 [ acc: acc + 10 ]
@@ -58,7 +58,7 @@ change big 0 1000000000 !2l
 change big 1 2000000000 !2l
 'e new Box ['arr valsa]
 'f new Box ['arr big]
-'a either true [e -> arr] [f -> arr]
+'a either true [e/arr] [f/arr]
 'acc 0
 if a # <= 2 [ acc: acc + 1 ]
 foreach a '_' 'v' [

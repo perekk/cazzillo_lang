@@ -67,7 +67,7 @@ const cases: Case[] = [
     { name: "parameter and return", source: `${HEAD}'doppio :[ 's Soldi   s + s ]\nprint doppio soldi 21 !l`, output: "42 soldi" },
     { name: "array element", source: `${HEAD}'arr array 2 Soldi\nchange arr 0 soldi 7 !l\nchange arr 1 soldi 8 !l\nprint arr at 0 + arr at 1`, output: "15 soldi" },
     { name: "array zero default", source: `${HEAD}'arr array 2 Soldi\nprint arr at 1`, output: "0 soldi" },
-    { name: "struct field", source: `${HEAD}struct Conto [ 'saldo Soldi 'nome String ]\n'c new Conto [ 'saldo soldi 9 !l 'nome "x" ]\nprint c -> saldo`, output: "9 soldi" },
+    { name: "struct field", source: `${HEAD}struct Conto [ 'saldo Soldi 'nome String ]\n'c new Conto [ 'saldo soldi 9 !l 'nome "x" ]\nprint c/saldo`, output: "9 soldi" },
     { name: "foreach element", source: `${HEAD}'arr array 2 Soldi\nchange arr 0 soldi 3 !l\nchange arr 1 soldi 4 !l\nforeach arr 'i' 'v' [print v]`, output: "3 soldi\n4 soldi" },
 
     // Nominal identity: base and derived never mix.
@@ -77,7 +77,7 @@ const cases: Case[] = [
     { name: "times no overload", source: `${HEAD}print [soldi 42 !l] * [soldi 2 !l]`, error: "Soldi" },
     { name: "bitwise not inherited", source: `${HEAD}print [soldi 42 !l] band [soldi 2 !l]`, error: "Soldi" },
     { name: "assign base to derived", source: `${HEAD}'a soldi 1 !l\na: 2 !l`, error: "Soldi" },
-    { name: "field access refused", source: `${HEAD}'a soldi 1 !l\nprint a -> raw`, error: "derived type, not a struct" },
+    { name: "field access refused", source: `${HEAD}'a soldi 1 !l\nprint a/raw`, error: "derived type, not a struct" },
     { name: "string cast refused", source: `${HEAD}print [soldi 42 !l] !str`, error: "cannot covert" },
 
     // Representation casts are explicit and may be
@@ -88,7 +88,7 @@ const cases: Case[] = [
     { name: "unknown derived cast", source: `${HEAD}print 42 !l !Pesi`, error: "is not a derived type" },
 
     // Syntax identity: tipo, captures.
-    { name: "elemento tipo", source: `${HEAD}'mostra :[ 'e Syntax any   't e -> tipo   '[print {t}] !syntax ]\n'a soldi 1 !l\nmostra [a]`, output: "Soldi" },
+    { name: "elemento tipo", source: `${HEAD}'mostra :[ 'e Syntax any   't e/tipo   '[print {t}] !syntax ]\n'a soldi 1 !l\nmostra [a]`, output: "Soldi" },
     { name: "array word capture", source: `${HEAD}'m :[ 'e array Word Soldi   '[print {e}] ]\nm soldi 5 !l`, output: "5 soldi" },
     { name: "syntax capture", source: `${HEAD}'m :[ 'e Syntax Soldi   '[print {e}] !syntax ]\nm soldi 5 !l`, output: "5 soldi" },
     { name: "syntax capture base refused", source: `${HEAD}'m :[ 'e Syntax Soldi   '[print {e}] !syntax ]\nm 5 !l`, error: "Soldi" },
