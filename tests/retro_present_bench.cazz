@@ -12,7 +12,6 @@ include "lib/x11.cazz"
 include "lib/retro.cazz"
 
 'pbr retro-open "present bench" 1280 800
-'pbd pbr/display
 'pby 0
 while pby < 200 [
   'pbx 0
@@ -30,20 +29,20 @@ while pbsi < 3 [
     [either pbsi = 1 [1000] [777]]
   'pbh either pbsi = 0 [800]
     [either pbsi = 1 [700] [555]]
-  drop x11-resize-window pbd [pbr/win] pbw pbh
+  x11-resize-window [pbr/win] pbw pbh
   'pbev retro-next-event pbr 300
   while [[pbev/type] = 0] ! [
     pbev: retro-next-event pbr 100
   ]
   drop retro-present pbr
-  drop x11-sync pbd
+  x11-sync
   'pbt0 now-ms
   'pbi 0
   while pbi < 50 [
     drop retro-present pbr
     inc pbi
   ]
-  drop x11-sync pbd
+  x11-sync
   prin "busy present " prin pbw
   prin "x" prin pbh
   prin " ms/frame x10 "
@@ -58,20 +57,20 @@ while pbsj < 3 [
     [either pbsj = 1 [1000] [777]]
   'pbh2 either pbsj = 0 [800]
     [either pbsj = 1 [700] [555]]
-  drop x11-resize-window pbd [pbr/win] pbw2 pbh2
+  x11-resize-window [pbr/win] pbw2 pbh2
   'pbev2 retro-next-event pbr 300
   while [[pbev2/type] = 0] ! [
     pbev2: retro-next-event pbr 100
   ]
   drop retro-present pbr
-  drop x11-sync pbd
+  x11-sync
   'pbu0 now-ms
   'pbj 0
   while pbj < 50 [
     drop retro-present pbr
     inc pbj
   ]
-  drop x11-sync pbd
+  x11-sync
   prin "solid present " prin pbw2
   prin "x" prin pbh2
   prin " ms/frame x10 "

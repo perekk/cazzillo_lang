@@ -82,7 +82,6 @@ def LIGHT_GREY 15
 'GfxColor [Byte Number]
 
 struct Retro [
-  'display XDisplay
   'win Number
   'gc Number
   'delete Number
@@ -122,19 +121,6 @@ struct Retro [
 'retro-outline-pat 0
 'retro-mouse-buttons 0
 'retro-dummy-screen :[ new Retro [
-  'display [new XDisplay [
-    'sock [socket-closed] 'reason "closed" 'rid-base 0
-    'rid-mask 0 'rid-next 0 'root 0 'root-visual 0
-    'depth 0 'white 0 'black 0 'screen-w 0
-    'screen-h 0 'red-mask 0 'green-mask 0
-    'blue-mask 0 'min-keycode 0 'max-keycode 0
-    'queue "" 'queue-head 0 'queue-len 0
-    'reply "" 'last-error-code 0
-    'last-error-seq 0 'last-error-bad 0 'wm-delete 0
-    'max-request 0 'format-bpp 0 'format-pad 0
-    'xkb-opcode 0 'shm-opcode 0 'shm-seg 0
-    'shm-id 0 'shm-addr 0 'shm-size 0
-  ]]
   'win 0 'gc 0 'delete 0 'win-w 0 'win-h 0
   'fb [x11-zeros 64000] 'pal-rgb [x11-zeros 768]
   'pal-pix [x11-zeros 1024] 'winbuf "" 'buf-w 0
@@ -144,10 +130,15 @@ struct Retro [
 ]
 ]
 'retro-screen retro-dummy-screen
+; Mechanical adaptation to the X11 singleton
+; (Carlo, slice 1): the window surface above
+; this is slice 2. Opening now errors inside
+; x11-open, so a returned screen is connected;
+; retro-error has nothing left to report.
 'retro-connected? :['r Retro
-  [[r/win] > 0] and [x11-connected? [r/display]]
+  [r/win] > 0
 ]
-'retro-error :['r Retro x11-error [r/display] ]
+'retro-error :['r Retro either [r/win] > 0 [ "" ] [ "" ] ]
 
 ; One palette entry: RGB24 in, server pixel
 ; cached beside it so present only copies bytes.
@@ -158,7 +149,7 @@ struct Retro [
   poke [[r/pal-rgb] !addr + i * 3 + 1] green !<
   poke [[r/pal-rgb] !addr + i * 3 + 2] blue !<
   os-put [r/pal-pix] i * 4
-    [x11-color [r/display] red green blue] 4
+    [x11-pixel [rgb red green blue]] 4
   inc retro-palette-gen
 ]
 
@@ -200,30 +191,32 @@ struct Retro [
 ; (the window manager may resize it at once; the
 ; framebuffer stays 320x200 and present adapts).
 'retro-open :['title String 'w Number 'h Number
-  'd x11-open
+  x11-open
   'r new Retro [
-    'display d 'win 0 'gc 0 'delete 0 'win-w w 'win-h h
+    'win 0 'gc 0 'delete 0 'win-w w 'win-h h
     'fb [x11-zeros 64000] 'pal-rgb [x11-zeros 768]
     'pal-pix [x11-zeros 1024] 'winbuf "" 'buf-w 0
     'buf-h 0 'dest-x 0 'dest-y 0 'dest-w 0 'dest-h 0
     'mouse-x [0 !sn - 1 !sn] 'mouse-y [0 !sn - 1 !sn]
     'logical-w 320 'logical-h 200
   ]
-  if x11-connected? d [
-    r/win: x11-create-window d w h
-    r/gc: x11-create-gc d [r/win]
-    drop x11-set-title d [r/win] title
-    r/delete: x11-set-wm-delete d [r/win]
-    retro-palette-init r
-    drop x11-map-window d [r/win]
-  ]
+  r/win: x11-create-window w h
+  r/gc: x11-create-gc [r/win]
+  x11-set-title [r/win] title
+  x11-set-wm-delete [r/win]
+  retro-palette-init r
+  x11-map-window [r/win]
   retro-screen: r
   r
 ]
 
 'retro-close :['r Retro
-  drop x11-shm-detach [r/display]
-  x11-close [r/display]
+  if [r/win] = 0 [
+    error "retro-close: not open"
+  ]
+  x11-close
+  r/win: 0
+  true
 ]
 
 ; ----------------------------------------------------------------
@@ -562,7 +555,6 @@ struct Retro [
 ; position inside the source pixel, edges clamp.
 'retro-smooth-row :['r Retro 'buf-addr Number
     'out-row Number 'dy Number 'bpp Number
-  'd r/display
   'fb-base either retro-spr-committed > 0 [
     retro-compose !addr
   ] [
@@ -624,10 +616,10 @@ struct Retro [
         * w11] / 65536
     either bpp = 4 [
       drop os-poke32 buf-addr + out-row + dx * 4
-        x11-color d red green blue
+        x11-pixel [rgb red green blue]
     ] [
       os-put-addr buf-addr out-row + dx * bpp
-        [x11-color d red green blue] bpp
+        [x11-pixel [rgb red green blue]] bpp
     ]
     inc dx
   ]
@@ -637,13 +629,12 @@ struct Retro [
   retro-smooth-next: 0
   either retro-connected? r [
     retro-layout r
-    'd r/display
-    'row x11-image-row-bytes d [r/win-w]
-    'bpp [d/format-bpp] / 8
+    'row x11-image-row-bytes [r/win-w]
+    'bpp [x11-display/format-bpp] / 8
     either [row = 0] or [bpp = 0] [
       false
     ] [
-      'use-shm x11-shm-ensure d row * [r/win-h]
+      'use-shm x11-shm-ensure row * [r/win-h]
       retro-present-shm: either use-shm [1] [0]
       if [retro-present-shm = retro-present-shm-prev] ! [
         retro-letterbox-w: 0
@@ -659,7 +650,7 @@ struct Retro [
       ]
       'buf r/winbuf
       'buf-addr either use-shm [
-        x11-shm-addr d
+        x11-shm-addr
       ] [
         buf !addr
       ]
@@ -842,12 +833,13 @@ struct Retro [
         inc dy
       ]
       either use-shm [
-        x11-shm-put-image d [r/win] [r/gc]
+        x11-shm-put-image [r/win] [r/gc]
           [r/win-w] [r/win-h]
       ] [
-        x11-put-image d [r/win] [r/gc] 0 0
+        x11-put-image [r/win] [r/gc] 0 0
           [r/win-w] [r/win-h] buf
       ]
+      true
     ]
   ] [
     false
@@ -873,7 +865,7 @@ struct Retro [
 ; is ClientMessage (33) carrying the delete atom.
 ; ----------------------------------------------------------------
 'retro-next-event :['r Retro 'timeout Number
-  'ev x11-next-event [r/display] timeout
+  'ev x11-next-event timeout
   if [ev/type] = 2 [
     poke [retro-keys !addr + [ev/detail] % 256] 1 !<
   ]
@@ -916,7 +908,7 @@ struct Retro [
 ]
 
 'retro-close-event? :['r Retro 'ev XEvent
-  [[ev/type] = 33] and [[ev/data] = [r/delete]]
+  [[r/win] > 0] and [close-event? ev]
 ]
 
 ; Sleep the rest of a frame budget: pass the
@@ -1878,8 +1870,8 @@ def KEY_Q 62 def KEY_STOP 63
 'retro-keysym-keycode :['keysym Number
   'found 0
   if retro-keymap-built > 0 [
-    'd retro-screen/display
-    'count [d/max-keycode] - [d/min-keycode] + 1
+    'count [x11-display/max-keycode]
+      - [x11-display/min-keycode] + 1
     'code 0
     while code < count [
       'g 0
@@ -1887,7 +1879,7 @@ def KEY_Q 62 def KEY_STOP 63
         'sym x11-get retro-keymap-reply
           32 + [code * retro-keymap-per + g] * 4 4
         if [sym = keysym] and [found = 0] [
-          found: [d/min-keycode] + code
+          found: [x11-display/min-keycode] + code
         ]
         inc g
       ]
@@ -1953,17 +1945,17 @@ def KEY_Q 62 def KEY_STOP 63
 'retro-build-keymap :[
   if [retro-keymap-built = 0] and
       [retro-connected? retro-screen] [
-    'd retro-screen/display
-    'xreply x11-xkb-get-map d
+    'xreply x11-xkb-get-map
     'xfound retro-keymap-from-xkb xreply
     either xfound > 0 [
       retro-keymap-source: 1
       retro-keymap-built: 1
     ] [
-      'reply x11-get-keyboard-mapping d
+      'reply x11-get-keyboard-mapping
       if reply # >= 32 [
         'per [peek [reply !addr + 1]] !n
-        'count [d/max-keycode] - [d/min-keycode] + 1
+        'count [x11-display/max-keycode]
+      - [x11-display/min-keycode] + 1
         'k 0
         while k < 64 [
           'want retro-key-keysyms at k
@@ -1975,7 +1967,7 @@ def KEY_Q 62 def KEY_STOP 63
               'sym x11-get reply
                 32 + [code * per + g] * 4 4
               if [sym = want] and [found = 0] [
-                found: [d/min-keycode] + code
+                found: [x11-display/min-keycode] + code
               ]
               inc g
             ]

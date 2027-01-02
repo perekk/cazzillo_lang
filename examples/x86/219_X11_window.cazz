@@ -1,10 +1,15 @@
-; X11 window demo (Renato, 2026-12-31): the first
-; Cazzillo window on a real X server, pure
-; protocol, zero libraries. A 320x200 window --
-; the retro logical size, as a parameter, not a
-; constant of the library -- with coloured
-; rectangles, redrawn on Expose, closing on any
-; key, click or window-manager close.
+; X11 window demo (Renato, 2026-12-31; surface
+; Carlo, 2027-01-02): a window on a real X
+; server, pure protocol, zero libraries. A
+; 320x200 window -- the retro logical size, as
+; a parameter, not a constant of the library
+; -- with coloured rectangles, redrawn on
+; Expose, closing on any key, click or
+; window-manager close. The connection is the
+; library's singleton: no handle, no drop, an
+; opening failure is a runtime error. Window
+; and GC ids stay explicit, several are real
+; at protocol level.
 ; Same source on Linux and FreeBSD: the
 ; {target} include picks the twin library.
 ; Run: cazz linux compile examples/x86/219_X11_window.cazz
@@ -16,39 +21,28 @@ include "lib/os.cazz"
 include "lib/file.cazz"
 include "lib/x11.cazz"
 
-'d x11-open
-either x11-connected? d [
-  'win x11-create-window d 320 200
-  'gc x11-create-gc d win
-  'delete x11-set-wm-delete d win
-  'draw :[
-    drop x11-set-foreground d gc x11-color d 16 24 64
-    drop x11-fill-rect d win gc 0 0 320 200
-    drop x11-set-foreground d gc x11-color d 255 64 64
-    drop x11-fill-rect d win gc 20 20 120 70
-    drop x11-set-foreground d gc x11-color d 64 255 128
-    drop x11-fill-rect d win gc 180 110 120 70
-    drop x11-set-foreground d gc x11-color d 255 220 64
-    drop x11-fill-rect d win gc 130 75 60 50
-  ]
-  drop x11-map-window d win
-  draw
-  print "finestra aperta: tasto, click o chiusura per uscire"
-  'open true
-  while open [
-    'ev x11-next-event d -1
-    either [ev/type] = 12 [
-      draw
-    ] [
-      if [[ev/type] = 2] or [[ev/type] = 4] or
-         [[[ev/type] = 33] and
-          [[ev/data] = delete]] [
-        open: false
-      ]
-    ]
-  ]
-  drop x11-close d
-  print "chiusa"
-] [
-  prin "X11 non disponibile: " print x11-error d
+x11-open
+'win x11-create-window 320 200
+'gc x11-create-gc win
+x11-set-wm-delete win
+'draw :[
+  x11-set-foreground gc rgb 16 24 64
+  x11-fill-rect win gc 0 0 320 200
+  x11-set-foreground gc rgb 255 64 64
+  x11-fill-rect win gc 20 20 120 70
+  x11-set-foreground gc rgb 64 255 128
+  x11-fill-rect win gc 180 110 120 70
+  x11-set-foreground gc rgb 255 220 64
+  x11-fill-rect win gc 130 75 60 50
 ]
+x11-map-window win
+draw
+print "finestra aperta: tasto, click o chiusura per uscire"
+while true [
+  'ev get-event
+  if expose-event? ev [ draw ]
+  if [key-event? ev] or [click-event? ev]
+      or [close-event? ev] [ loop-exit ]
+]
+x11-close
+print "chiusa"

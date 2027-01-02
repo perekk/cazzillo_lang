@@ -95,7 +95,7 @@ while ty < 382 [
 ]
 check "native text ink" ink > 20
 check "native no x error"
-  [x11-last-error-code [n/display]] = 0
+  x11-last-error-code = 0
 ; Core font by pattern: default metrics are
 ; measured at open, "fixed" always exists on
 ; an X server, a bogus pattern is false and
@@ -120,7 +120,7 @@ check "native font bogus keeps current"
 check "native font width after set"
   [native-text-width n "ciao"] > 0
 check "native no x error font"
-  [x11-last-error-code [n/display]] = 0
+  x11-last-error-code = 0
 ; Double buffering, explicit: drawing lands on
 ; the pixmap and the window keeps the old frame
 ; until native-present copies it over.
@@ -426,7 +426,7 @@ drop native-sync n
 check "native buffered after resize"
   [native-read-rgb n 720 440] = 0xff0000
 check "native no x error buffered"
-  [x11-last-error-code [n/display]] = 0
+  x11-last-error-code = 0
 drop native-close n
 either fails = 0 [
   print "NATIVE PROBE ALL OK"

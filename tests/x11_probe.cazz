@@ -1,10 +1,13 @@
-; X11 probe (Renato, 2026-12-31): automated
+; X11 probe (Renato, 2026-12-31; singleton
+; surface Carlo, 2027-01-02): automated
 ; end-to-end against a real server (Xvfb in
 ; check_x86, the desktop session on azucena).
-; Opens DISPLAY, creates and maps a window, draws
-; a red rectangle, reads the pixel back with
-; GetImage and compares it with the colour asked
-; for, waits for Expose, interns WM_DELETE_WINDOW.
+; Opens DISPLAY with no handle, creates and
+; maps a window, draws a red rectangle in
+; RGB24, reads the pixel back with GetImage,
+; waits for Expose through the predicates,
+; interns WM_DELETE_WINDOW inside the library,
+; closes and reopens the singleton.
 ; Same source on Linux and FreeBSD: the
 ; {target} include picks the twin library.
 ; (See bench/os-lib/AZUCENA.md.)
@@ -24,47 +27,46 @@ include "lib/x11.cazz"
   ]
 ]
 
-'d x11-open
-check "connect" x11-connected? d
-check "screen size" [d/screen-w] > 0
-check "depth" [d/depth] >= 8
-'win x11-create-window d 320 200
+check "rgb packs" [rgb 16 24 64] = 0x101840
+x11-open
+check "screen size" [x11-display/screen-w] > 0
+check "depth" [x11-display/depth] >= 8
+'win x11-create-window 320 200
 check "create window" win > 0
-'gc x11-create-gc d win
+'gc x11-create-gc win
 check "create gc" gc > 0
-'delete x11-set-wm-delete d win
-check "wm delete atom" delete > 0
-check "map window" x11-map-window d win
-'red x11-color d 255 0 0
-check "set foreground" x11-set-foreground d gc red
-check "fill rect" x11-fill-rect d win gc 10 10 100 50
-check "sync" x11-sync d
-check "no x error" [x11-last-error-code d] = 0
-'pixel x11-read-pixel d win 20 20
-check "pixel red" pixel = red
-'outside x11-read-pixel d win 300 190
-check "pixel background" outside = [d/black]
+x11-set-wm-delete win
+check "wm delete atom inside"
+  [x11-display/wm-delete] > 0
+x11-map-window win
+x11-set-foreground gc rgb 255 0 0
+x11-fill-rect win gc 10 10 100 50
+x11-sync
+check "no x error" x11-last-error-code = 0
+'pixel x11-read-pixel win 20 20
+check "pixel red" pixel = x11-pixel [rgb 255 0 0]
+'outside x11-read-pixel win 300 190
+check "pixel background" outside = [x11-display/black]
 'exposed false
 'tries 0
 while [exposed !] and [tries < 20] [
-  'ev x11-next-event d 500
-  if [ev/type] = 12 [ exposed: true ]
+  'ev wait-event 500
+  if expose-event? ev [ exposed: true ]
   inc tries
 ]
 check "expose event" exposed
 ; Graphics exposures off by default: a copy
 ; answers with no NoExpose event (Lorenzo).
-check "copy area" x11-copy-area d win win gc
+x11-copy-area win win gc
   10 10 50 25 150 100
-check "sync after copy" x11-sync d
-'ev2 x11-next-event d 200
-check "copy no expose event" [ev2/type] = 0
-check "exposures on"
-  x11-set-graphics-exposures d gc true
-check "copy area exposures" x11-copy-area d
-  win win gc 10 10 50 25 220 100
-check "sync exposures" x11-sync d
-'ev3 x11-next-event d 1000
+x11-sync
+'ev2 wait-event 200
+check "copy no expose event" none-event? ev2
+x11-set-graphics-exposures gc true
+x11-copy-area win win gc
+  10 10 50 25 220 100
+x11-sync
+'ev3 get-event
 check "copy expose event"
   either [ev3/type] = 14 [true]
     [[ev3/type] = 13]
@@ -74,16 +76,16 @@ check "copy expose event"
 ; every one in order and empties the queue.
 'flood 0
 while flood < 2000 [
-  drop x11-copy-area d win win gc
+  x11-copy-area win win gc
     10 10 8 8 150 100
   inc flood
 ]
-check "flood sync" x11-sync d
-check "flood queued" [d/queue-len] = 64000
+x11-sync
+check "flood queued" [x11-display/queue-len] = 64000
 'drained 0
 'tries2 0
 while [drained < 2000] and [tries2 < 2100] [
-  'ev4 x11-next-event d 1000
+  'ev4 wait-event 1000
   if either [ev4/type] = 14 [true]
       [[ev4/type] = 13] [
     inc drained
@@ -91,8 +93,13 @@ while [drained < 2000] and [tries2 < 2100] [
   inc tries2
 ]
 check "flood drained" drained = 2000
-check "flood queue empty" [d/queue-len] = 0
-check "close" x11-close d
+check "flood queue empty" [x11-display/queue-len] = 0
+x11-close
+; The singleton reopens cleanly after a close.
+x11-open
+x11-sync
+check "reopen sync" x11-last-error-code = 0
+x11-close
 
 either fails = 0 [
   print "X11 PROBE ALL OK"
