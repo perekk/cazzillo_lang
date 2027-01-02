@@ -11,7 +11,7 @@
 import {
     S, areTypesEqual, exit, findSuitableSignature, foreachBinderDef, getLongFromLiteral,
     getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, humanReadableType,
-    is6502Target, isArrayLikeType, isDefinitionAlias, isMacroSignature, isParameter, isRomArrayType, logError,
+    is6502Target, isArrayLikeType, isDefinitionAlias, isMacroSignature, isParameter, isRomArrayType, logError, containsLoopJump, loopBodyHasAnyJump, loopBodyHasJump,
     printDescriptorFor, printModeOf, romArrayBytes, romArrayTableFor, runtimePureDefinitionOf, sizeOfContextWithMetadata,
     sizeOfValueType,
 } from "./ast.ts";
@@ -21,7 +21,7 @@ import type {
     Vocabulary, ZpInlinePlan, ZpInlineRedirect, ZpInterval, ZpPoolInterval, ZpSeqArray, ZpSeqPtr,
     ZpStaticArray,
 } from "./ast.ts";
-import { CTX_PAGE, emitters6502, isNewIntegerType, typeContainsNewInteger } from "./backend6502.ts";
+import { CTX_PAGE, emitters6502, isNewIntegerType, popLoopJumpFrame, pushLoopJumpFrame, typeContainsNewInteger } from "./backend6502.ts";
 
 // The classic dispatch, registered once by the facade
 // (cazz.ts) at module load. The zp backend calls it for
@@ -11203,6 +11203,9 @@ export function zpMultCseAnalyseConditionBody(condition: Token, body: Token): Zp
 // whenever the block itself re-executes, so loops around the
 // block are safe.
 export function zpMultCseAnalyseBlock(statements: Token[]): ZpMultCsePlan | undefined {
+    // No value caching across a sideways loop jump:
+    // the store may be jumped over, the reuse may not.
+    if (statements.some(containsLoopJump)) return undefined;
     for (let i = 0; i < statements.length; i++) {
         const candidates: Token[] = [];
         zpMultCseFindMults(statements[i], candidates);
@@ -11312,6 +11315,9 @@ function zpGenericCseFind(ast: Token, out: Token[]): void {
     for (const child of ast.childs) zpGenericCseFind(child, out);
 }
 export function zpGenericCseAnalyseBlock(statements: Token[]): ZpGenericCsePlan[] {
+    // No value caching across a sideways loop jump:
+    // the store may be jumped over, the reuse may not.
+    if (statements.some(containsLoopJump)) return [];
     const plans: ZpGenericCsePlan[] = [];
     const claimed = new Set<Token>();
     const claimTree = (token: Token) => {
@@ -11620,6 +11626,9 @@ export function zpDivModCseFindCandidates(ast: Token, out: Token[]): void {
 }
 
 export function zpDivModCseAnalyseBlock(statements: Token[]): ZpDivModCsePlan[] {
+    // No value caching across a sideways loop jump:
+    // the store may be jumped over, the reuse may not.
+    if (statements.some(containsLoopJump)) return [];
     const plans: ZpDivModCsePlan[] = [];
     const claimed = new Set<Token>();
     for (let i = 0; i < statements.length; i++) {
@@ -27115,6 +27124,8 @@ export function zpSequencePlan(
     children: Token[],
 ): Map<Token, { asm: Assembly, xZero?: boolean }> {
     const plan = new Map<Token, { asm: Assembly, xZero?: boolean }>();
+    // Precompiled statement asm must not span a loop jump.
+    if (children.some(containsLoopJump)) return plan;
     for (let i = 0; i + 1 < children.length; i++) {
         const fill = zpPureFillPlan(children[i], children[i + 1]);
         if (fill === undefined) {
@@ -29511,6 +29522,15 @@ function compileIfWhileZpRegisterBase(vocabulary: Vocabulary, ast: Token, target
 
 
 export function compileIfWhileZpRegister(vocabulary: Vocabulary, ast: Token, target: Target): Assembly | undefined {
+    // A while whose body jumps sideways (loop-exit /
+    // loop-next) compiles classic: the zp counted/X/
+    // scan/derived forms keep loop state in registers
+    // a jump would strand (index writeback, cursor
+    // advance, base restore). The classic form's state
+    // is all in slots, and its emitter owns the jump
+    // labels. Declared fallback, measured only on
+    // loops that use the new words.
+    if (ast.type === "while" && loopBodyHasAnyJump(ast)) return undefined;
     const plans = zpGenericLicmAnalyse(ast);
     if (plans.length === 0) return compileIfWhileZpRegisterBase(vocabulary, ast, target);
     const hoist: Assembly = [];
@@ -31113,9 +31133,17 @@ function compileForeachBase(vocabulary: Vocabulary, ast: Token, target: Target):
         logError(ast.loc, `foreach was not preprocessed, compiler error`);
         exit();
     }
-    const rom = compileForeachRom(vocabulary, ast, target);
-    if (rom !== undefined) return rom;
-    if (S.zpRegistersEnabled) {
+    // A foreach whose body jumps sideways compiles in
+    // this base form only: the rom/fast/dual forms keep
+    // cursor state a jump would strand. The base form's
+    // cursor/end/index are slots and the advance below
+    // is the loop-next landing point.
+    const hasJump = loopBodyHasAnyJump(ast);
+    if (!hasJump) {
+        const rom = compileForeachRom(vocabulary, ast, target);
+        if (rom !== undefined) return rom;
+    }
+    if (S.zpRegistersEnabled && !hasJump) {
         const fast = compileForeachZpFast(vocabulary, ast, target);
         if (fast !== undefined) return fast;
         recordZpFallback(ast);
@@ -31305,9 +31333,19 @@ function compileForeachBase(vocabulary: Vocabulary, ast: Token, target: Target):
         }
     }
 
+    if (hasJump) {
+        pushLoopJumpFrame({
+            exit: endLabel,
+            next: `foreach_next_${id}`,
+        });
+    }
     ret.push(...compileNode(vocabulary, body, target));
+    if (hasJump) popLoopJumpFrame();
 
     const advanceDone = `foreach_advance_${id}`;
+    if (loopBodyHasJump(ast, "loop_next")) {
+        ret.push(`foreach_next_${id}:`);
+    }
     ret.push(
         "CLC",
         `LDA ${cursor}`,

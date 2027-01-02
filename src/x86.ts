@@ -232,7 +232,7 @@
 import {
     S, exit, foreachBinderDef, getLongFromLiteral, getReturnTypeOfAWord,
     getWordDefinition, humanReadableType, isArrayLikeType, isMacroSignature, logError,
-    isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
+    isSignedType, loopBodyHasAnyJump, loopBodyHasJump, nakedDefinitionOf, numberMask, parseLiteralBigInt,
     printDescriptorFor, printModeOf, promoteNumeric, representationType,
     romArrayBytes,
 } from "./ast.ts";
@@ -1780,6 +1780,15 @@ const branchLabels = new Map<Token, string>();
 const pendingBranches: {
     cond: Token, label: string, jumpWhenTrue: boolean,
 }[] = [];
+
+// Loop jump frames for loop-exit / loop-next: the
+// innermost loop being emitted owns the labels its
+// jumps land on (exit = loop end, next = step marker
+// of a counted loop, condition retest of a while, or
+// the foreach advance). Pushed while the body emits,
+// popped at the loop's emit; emission is depth-first.
+type LoopJumpFrame = { exit: string, next: string, step?: string };
+const loopJumpFrames: LoopJumpFrame[] = [];
 
 function branchLabel(token: Token, prefix: string): string {
     let label = branchLabels.get(token);
@@ -4802,6 +4811,10 @@ function mergeInvariant(a: InvariantPart | undefined,
 }
 
 function derivedPtrPlansForWhile(token: Token): DerivedPtrPlan[] {
+    // No derived-pointer registers across a sideways
+    // loop jump: the advance/restore points are the
+    // structured ones a jump skips.
+    if (loopBodyHasAnyJump(token)) return [];
     if (compileSubtreeX86 === undefined || token.childs.length !== 2) {
         return [];
     }
@@ -5659,6 +5672,26 @@ function foreachEmitter(): X86Emitter {
             const slots = foreachSlots.get(token)!;
             const isString = info.iterableType === "string";
             const size = isString ? 1 : elemSize(info.elementType);
+            // Concrete labels + a jump frame only when
+            // the body jumps sideways; otherwise the
+            // @-numbered form, byte-identical.
+            const jumpId = loopBodyHasAnyJump(token)
+                ? branchCounter++ : undefined;
+            if (jumpId !== undefined) {
+                token.loopJumpLabels = {
+                    start: `.Lforeach_start_${jumpId}`,
+                    end: `.Lforeach_end_${jumpId}`,
+                    step: `.Lforeach_next_${jumpId}`,
+                };
+                loopJumpFrames.push({
+                    exit: token.loopJumpLabels.end,
+                    next: token.loopJumpLabels.step,
+                });
+            }
+            const startLabel = jumpId !== undefined
+                ? token.loopJumpLabels!.start : ".Lforeach_start_@";
+            const endLabel = jumpId !== undefined
+                ? token.loopJumpLabels!.end : ".Lforeach_end_@";
             const lines: Assembly = [
                 `\tmov QWORD PTR [rbp - ${slots.cursor}], rax\t; foreach cursor`,
                 ...(size === 1 ? [] : [`\timul rdx, rdx, ${size}`]),
@@ -5667,10 +5700,10 @@ function foreachEmitter(): X86Emitter {
                 `\tmov QWORD PTR [rbp - ${slots.index}], 0`,
                 // Loop-head alignment: see the while emitter.
                 "\t.p2align 4",
-                ".Lforeach_start_@:",
+                `${startLabel}:`,
                 `\tmov rcx, QWORD PTR [rbp - ${slots.cursor}]`,
                 `\tcmp rcx, QWORD PTR [rbp - ${slots.end}]`,
-                "\tjae .Lforeach_end_@",
+                `\tjae ${endLabel}`,
             ];
 
             const valueDef = foreachBinderDef(token, info.valueName);
@@ -5708,6 +5741,18 @@ function foreachEmitter(): X86Emitter {
             const slots = foreachSlots.get(token)!;
             const size = info.iterableType === "string"
                 ? 1 : elemSize(info.elementType);
+            if (loopBodyHasAnyJump(token)) {
+                loopJumpFrames.pop();
+                const labels = token.loopJumpLabels!;
+                return [
+                    ...(loopBodyHasJump(token, "loop_next")
+                        ? [`${labels.step}:`] : []),
+                    `\tadd QWORD PTR [rbp - ${slots.cursor}], ${size}`,
+                    `\tinc QWORD PTR [rbp - ${slots.index}]`,
+                    `\tjmp ${labels.start}`,
+                    `${labels.end}:`,
+                ];
+            }
             return [
                 `\tadd QWORD PTR [rbp - ${slots.cursor}], ${size}`,
                 `\tinc QWORD PTR [rbp - ${slots.index}]`,
@@ -6443,6 +6488,35 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     },
     "while": {
         childPrelude: (token, childIndex, target) => {
+            // A loop with a sideways jump gets fresh
+            // concrete labels per emission; the jump
+            // tokens name them through the frame stack.
+            if (loopBodyHasAnyJump(token)) {
+                if (childIndex === 0) {
+                    const id = branchCounter++;
+                    token.loopJumpLabels = {
+                        start: `.Lloop_start_${id}`,
+                        end: `.Lloop_end_${id}`,
+                        step: `.Lloop_step_${id}`,
+                    };
+                    registerBranch(token, token.loopJumpLabels.end, false);
+                    return ["\t.p2align 4",
+                        `${token.loopJumpLabels.start}:`];
+                }
+                const labels = token.loopJumpLabels!;
+                loopJumpFrames.push({
+                    exit: labels.end,
+                    next: token.childs[1].childs.some(
+                        child => child.type === "loop_step")
+                        ? labels.step : labels.start,
+                    step: labels.step,
+                });
+                const fusedJump = !pendingBranches.some(
+                    entry => entry.cond === unwrapSingle(token.childs[0]))
+                    && COMPARISON_TYPES.has(unwrapSingle(token.childs[0]).type);
+                return fusedJump ? []
+                    : ["\ttest rax, rax", `\tje ${labels.end}`];
+            }
             const label = branchLabel(token, "while");
             if (childIndex === 0) {
                 registerBranch(token, `${label}_end`, false);
@@ -6476,6 +6550,11 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
             return fused ? [] : ["\ttest rax, rax", `\tje ${label}_end`];
         },
         emit: (token) => {
+            if (loopBodyHasAnyJump(token)) {
+                loopJumpFrames.pop();
+                const labels = token.loopJumpLabels!;
+                return [`\tjmp ${labels.start}`, `${labels.end}:`];
+            }
             const label = branchLabel(token, "while");
             const plans = derivedWhilePlans.get(token);
             if (plans !== undefined) {
@@ -6490,6 +6569,34 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
                 }
             }
             return [`\tjmp ${label}_start`, `${label}_end:`];
+        },
+    },
+    "loop_exit": {
+        emit: (token) => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-exit' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`\tjmp ${frame.exit}\t; loop-exit`];
+        },
+    },
+    "loop_next": {
+        emit: (token) => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-next' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`\tjmp ${frame.next}\t; loop-next`];
+        },
+    },
+    "loop_step": {
+        emit: () => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            return frame?.step !== undefined ? [`${frame.step}:`] : [];
         },
     },
     "lt": comparisonEmitter("setb", "jb", "jae"),

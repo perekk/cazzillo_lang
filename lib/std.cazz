@@ -135,32 +135,35 @@ struct Stack [
 ; context; references to the binder resolve to the
 ; declaration this expansion writes around them,
 ; shadowing an outer variable of the same name, which
-; is intact after.
+; is intact after. __loop-step before the increment is
+; the continue point: loop-next in the body lands
+; there, so the binder still advances and the limit
+; retests, exactly as reaching the end of the body.
 'loop :['var Syntax Word 'n Syntax Integer 'body array Syntax any
   'tn gensym
   'tipo-n n -> tipo
   either tipo-n = "Byte" [
-    '[ [ '{tn} [{n}] '{var} 0 !< while {var} < {tn} [{body} {var}: {var} + 1 !<] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !< while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !<] ] ] !syntax
   ] [
   either tipo-n = "SByte" [
-    '[ [ '{tn} [{n}] '{var} 0 !sb while {var} < {tn} [{body} {var}: {var} + 1 !sb] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !sb while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !sb] ] ] !syntax
   ] [
   either tipo-n = "SNumber" [
-    '[ [ '{tn} [{n}] '{var} 0 !sn while {var} < {tn} [{body} {var}: {var} + 1 !sn] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !sn while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !sn] ] ] !syntax
   ] [
   either tipo-n = "Long" [
-    '[ [ '{tn} [{n}] '{var} 0 !l while {var} < {tn} [{body} {var}: {var} + 1 !l] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !l while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !l] ] ] !syntax
   ] [
   either tipo-n = "SLong" [
-    '[ [ '{tn} [{n}] '{var} 0 !sl while {var} < {tn} [{body} {var}: {var} + 1 !sl] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !sl while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !sl] ] ] !syntax
   ] [
   either tipo-n = "2Long" [
-    '[ [ '{tn} [{n}] '{var} 0 !2l while {var} < {tn} [{body} {var}: {var} + 1 !2l] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !2l while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !2l] ] ] !syntax
   ] [
   either tipo-n = "S2Long" [
-    '[ [ '{tn} [{n}] '{var} 0 !s2l while {var} < {tn} [{body} {var}: {var} + 1 !s2l] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 !s2l while {var} < {tn} [{body} __loop-step {var}: {var} + 1 !s2l] ] ] !syntax
   ] [
-    '[ [ '{tn} [{n}] '{var} 0 while {var} < {tn} [{body} {var}: {var} + 1] ] ] !syntax
+    '[ [ '{tn} [{n}] '{var} 0 while {var} < {tn} [{body} __loop-step {var}: {var} + 1] ] ] !syntax
   ] ] ] ] ] ] ]
 ]
 

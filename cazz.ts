@@ -14,7 +14,7 @@
 import {
     S, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, dumpAst, exit,
     getWordDefinition, humanReadableToken, is6502Target, isAmigaTarget, isDefinitionAlias, isMacroSignature, isX86Target,
-    numberWidthForTarget,
+    loopBodyHasAnyJump, numberWidthForTarget,
     logError, MacroCompileError, nakedDefinitionOf, runtimePureDefinitionOf, parseMacroTraceFilter, resetCompilerState,
     splitMacroTraceEntries,
     sizeOfValueType, tokenToString, verboseLogging, VIC20_LAYOUTS, VIC20_RAM_NAMES, vic20Layout,
@@ -25,7 +25,7 @@ import type {
 } from "./src/ast.ts";
 import { buildLinks, createVocabulary } from "./src/vocabulary.ts";
 import {
-    absoluteFileName, analyzeDeadInits, checkForUnusedCode, collectReservedHeader,
+    absoluteFileName, analyzeDeadInits, bindLoopJumps, checkForUnusedCode, collectReservedHeader,
     flushProgressFiles, optimizeSecondPass, parse, prettyPrintFunctionSignature, readFile, reportProgress,
     tokenizeProgram, typeCheck, unwrapSingleChild,
 } from "./src/parser.ts";
@@ -304,6 +304,7 @@ function compile(vocabulary: Vocabulary, ast: Token, target: Target): Assembly {
     // shape: a written if [c] ! and the if-not an empty
     // then branch normalises to.
     if ((ast.type === "if" || ast.type === "while") && ast.childs.length === 2
+        && !(ast.type === "while" && loopBodyHasAnyJump(ast))
         && !isX86Target(target) && !isAmigaTarget(target)) {
         const condNode = unwrapSingleChild(ast.childs[0]);
         if (condNode.type === "not" && condNode.childs.length === 1
@@ -1347,6 +1348,7 @@ async function main() {
     const compileStart = performance.now();
     reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
     if (target === "vcs") checkVcsSubset(astProgram, filename);
+    bindLoopJumps(astProgram);
     optimizeSecondPass(astProgram);
     // Interval-proven dead branches (on-screen graphics
     // paths above all): prune before the single unused
@@ -1840,6 +1842,7 @@ export async function compileCazzillo(options: CompileCazzilloOptions): Promise<
         const astProgram = parse(S.vocabulary, program, filename);
         if (target === "vcs") checkVcsSubset(astProgram, filename);
         reportProgress({ phase: "checking", macrosExpanded: S.macroExpansionIndex });
+        bindLoopJumps(astProgram);
         optimizeSecondPass(astProgram);
         if (S.zpRegistersEnabled && is6502Target(target)) {
             analyzeZpByteRanges(astProgram);

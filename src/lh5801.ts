@@ -63,7 +63,7 @@
 import {
     bitwiseOperandTypes, exit, foreachBinderDef, getReturnTypeOfAWord,
     getWordDefinition, humanReadableType, isArrayLikeType,
-    isSignedType, logError, nakedDefinitionOf, numericOperandTypes,
+    isSignedType, logError, loopBodyHasAnyJump, loopBodyHasJump, nakedDefinitionOf, numericOperandTypes,
     parseLiteralBigInt, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
 import { assemble as assembleLh } from "./lh5801asm.ts";
@@ -194,6 +194,9 @@ let usedRuntime = new Set<string>();
 // an internal RT_ label inside a body.
 let runtimeHeads = new Set<string>();
 let functionStack: { signature: FunctionSignature, endLabel: string }[] = [];
+// Loop jump frames for loop-exit / loop-next: the
+// innermost loop being emitted owns the labels.
+let loopJumpFrames: { exit: string, next: string, step?: string }[] = [];
 let origin = SHARP_DEFAULT_ORIGIN;
 let heapLimit = SHARP_DEFAULT_ORIGIN + SHARP_DEFAULT_RAM;
 let compact = false;
@@ -2592,6 +2595,10 @@ function compileCountedWhile(
     token: Token,
     known?: { def: VarDefinitionValue, value: number } | null,
 ): Assembly | null {
+    // No X-resident counter across a sideways loop
+    // jump: the slot writeback is a structured-exit
+    // action a jump would strand. Plain while instead.
+    if (loopBodyHasAnyJump(token)) return null;
     const shape = countedShape(token);
     if (shape === null) return null;
     const { def, limitImm, limitDef, stepImm, stepDef, body } = shape;
@@ -3662,14 +3669,48 @@ function compileNode(token: Token): Assembly {
             if (counted !== null) return counted;
             const start = newLabel("while_start");
             const end = newLabel("while_end");
+            const step = newLabel("while_step");
+            const hasJump = loopBodyHasAnyJump(token);
+            const condLines = compileCondJumpFalse(token.childs[0], end);
+            if (hasJump) {
+                loopJumpFrames.push({
+                    exit: end,
+                    next: token.childs[1].childs.some(
+                        child => child.type === "loop_step")
+                        ? step : start,
+                    step,
+                });
+            }
+            const bodyLines = compileNode(token.childs[1]);
+            if (hasJump) loopJumpFrames.pop();
             return [
                 `${start}:`,
-                ...compileCondJumpFalse(token.childs[0], end),
-                ...compileNode(token.childs[1]),
+                ...condLines,
+                ...bodyLines,
                 ...discardWords(valueWords(token.childs[1])),
                 `JMP ${start}`,
                 `${end}:`,
             ];
+        }
+        case "loop_exit": {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                return refuse(token,
+                    "'loop-exit' outside a loop body");
+            }
+            return [`JMP ${frame.exit} ; loop-exit`];
+        }
+        case "loop_next": {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                return refuse(token,
+                    "'loop-next' outside a loop body");
+            }
+            return [`JMP ${frame.next} ; loop-next`];
+        }
+        case "loop_step": {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            return frame?.step !== undefined ? [`${frame.step}:`] : [];
         }
         case "either": {
             const elseLabel = newLabel("either_else");
@@ -4731,9 +4772,17 @@ function compileForeach(token: Token): Assembly {
             ...PUSH_Y, ...storeVar(indexDef),
         );
     }
+    const nextLabel = newLabel("foreach_next");
+    if (loopBodyHasAnyJump(token)) {
+        loopJumpFrames.push({ exit: done, next: nextLabel });
+    }
+    const bodyLines = compileNode(token.childs[3]);
+    if (loopBodyHasAnyJump(token)) loopJumpFrames.pop();
     lines.push(
-        ...compileNode(token.childs[3]),
+        ...bodyLines,
         ...discardWords(wordsOf(getReturnTypeOfAWord(token.childs[3]))),
+        ...(loopBodyHasJump(token, "loop_next")
+            ? [`${nextLabel}:`] : []),
         // cursor += size, index += 1, remaining -= 1.
         ...foreachNextCall(size, cursor, indexUsed),
         `JMP ${start}`,
@@ -8103,6 +8152,7 @@ export function compileSharp(prog: Token, options: SharpOptions): Assembly {
     usedConstOps = new Set();
     usedArrayNewSizes = new Set();
     functionStack = [];
+    loopJumpFrames = [];
     origin = options.origin;
     heapLimit = options.origin + options.ramBytes;
     compact = options.compact;

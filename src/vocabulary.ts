@@ -780,6 +780,98 @@ function typeInstruction(txt: string, outType: ValueType): Instruction {
         ins: () => [], out: () => outType, sim: () => {} };
 }
 
+// loop-exit / loop-next in the simulator: bind to the
+// innermost enclosing loop where the code landed (the
+// parent chain is the landed tree, macro splice
+// included), never crossing a function definition or a
+// record being built. The jump unwinds the context
+// frames of every block it crosses, exactly as reaching
+// the end of those blocks would, so locals defined
+// mid-body release their sim slots on the way out.
+// loop-next on a counted loop lands on the __loop-step
+// marker the loop macro writes before the increment, so
+// the binder advances and the limit retests; on a plain
+// while it re-enters the condition; on a foreach it
+// advances the cursor first, then re-enters.
+function loopJumpSim(simEnv: any, token: Token): [Token, boolean] {
+    const word = token.type === "loop_exit" ? "loop-exit" : "loop-next";
+    let loop: Token | undefined;
+    const crossed: Token[] = [];
+    for (let node = token.parent; node !== undefined; node = node.parent) {
+        if (node.type === "ref_block" || node.type === "record") break;
+        if (node.type === "while" || node.type === "foreach"
+            || node.type === "foreach_field") {
+            loop = node;
+            break;
+        }
+        crossed.push(node);
+    }
+    if (loop === undefined) {
+        logError(token.loc,
+            `'${word}' is not inside a loop body in the same function`);
+        exit();
+    }
+    const body = loop.type === "while" ? loop.childs[1]
+        : loop.type === "foreach" ? loop.childs[3] : loop.childs[4];
+    const step = token.type === "loop_next" && loop.type === "while"
+        ? body?.childs.find(child => child.type === "loop_step")
+        : undefined;
+    // Release crossed block frames: all of them on the
+    // way to the loop, but not the body block itself
+    // when landing on its step marker (the increment
+    // after the marker still runs inside that frame).
+    for (const node of crossed) {
+        if (node.type !== "block") continue;
+        if (step !== undefined && node === body) continue;
+        if (node.context !== undefined
+            && node.context.parent !== undefined) {
+            simEnv.ctxStack.length -=
+                sizeOfContextWithMetadata(node.context, "sim");
+        }
+        resetRecurFunctionIndex(node);
+    }
+    if (step !== undefined) return [step, false];
+    if (loop.type === "foreach") {
+        const info = loop.foreachInfo!;
+        if (token.type === "loop_exit") {
+            foreachSimHiddenSet(simEnv, loop, info.startedName, 0);
+            return [loop, true];
+        }
+        foreachSimHiddenSet(simEnv, loop, info.cursorName,
+            foreachSimHiddenGet(simEnv, loop, info.cursorName)
+            + foreachSimElementSize(loop, info));
+        foreachSimHiddenSet(simEnv, loop, info.hiddenIndexName,
+            foreachSimHiddenGet(simEnv, loop, info.hiddenIndexName) + 1);
+        return [loop, false];
+    }
+    if (loop.type === "foreach_field") {
+        const info = loop.foreachFieldInfo!;
+        if (token.type === "loop_exit") {
+            foreachSimHiddenSet(simEnv, loop, info.startedName, 0);
+            return [loop, true];
+        }
+        foreachSimHiddenSet(simEnv, loop, info.indexName,
+            foreachSimHiddenGet(simEnv, loop, info.indexName) + 1);
+        return [loop, false];
+    }
+    return token.type === "loop_exit" ? [loop, true] : [loop, false];
+}
+
+function loopJumpInstruction(txt: string): Instruction {
+    return {
+        txt,
+        expectedArity: 0,
+        expectedArityOut: 0,
+        grabFromStack: false,
+        position: "prefix",
+        priority: 10,
+        userFunction: false,
+        ins: () => [],
+        out: () => "void",
+        sim: (simEnv, token) => loopJumpSim(simEnv, token),
+    };
+}
+
 
 export function createVocabulary(): Vocabulary {
     const voc: Vocabulary = {
@@ -2141,6 +2233,27 @@ export function createVocabulary(): Vocabulary {
                     foreachSimHiddenGet(simEnv, token, info.indexName) + 1);
                 return [token, false];
             },
+        },
+        "loop_exit": loopJumpInstruction("loop-exit"),
+        "loop_next": loopJumpInstruction("loop-next"),
+        // The continue point of a counted loop: the loop
+        // macro writes it before the binder increment, so
+        // loop-next lands there and the increment runs.
+        // Internal (__-prefixed like __either): the parser
+        // removes it when no loop-next targets it, so a
+        // counted loop without loop-next keeps its exact
+        // old shape and code. Executing it is a no-op.
+        "loop_step": {
+            txt: "__loop-step",
+            expectedArity: 0,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 10,
+            userFunction: false,
+            ins: () => [],
+            out: () => "void",
+            sim: () => {},
         },
         "poke": {
             txt: "poke",

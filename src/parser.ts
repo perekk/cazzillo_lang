@@ -11,7 +11,7 @@ import {
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
-    isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
+    isArrayLikeType, isDerivedType, isMacroSignature, isPair64Type, isParameter, isSyntaxType, isTypeToken, isUnknownExpansionType, loopBodyHasJump, printIsComposite, isSignedType, signedValue, promoteNumeric, adaptLiteralToType, logError, LONG_MASK, MacroCompileError, maskForType,
     macroTraceFilterMatches, nakedDefinitionOf, runtimePureDefinitionOf, numberMask, parseLiteralBigInt, setUnionInstantiator, signatureDisplayIns,
     resetCompilerState, tokenToString, typeToStrType, verboseLogging, widthForType,
 } from "./ast.ts";
@@ -1658,14 +1658,17 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         // or captured by user code. Exempt are macro expansion
         // output pieces (exemptReservedWords, generated
         // definitions and references pass through here) and
-        // lib/core.cazz, the system library file that
-        // legitimately mentions __either. String literals
+        // the system library files that legitimately
+        // mention internals (lib/core.cazz __either,
+        // lib/std.cazz __loop-step, lib/runtime.cazz).
+        // String literals
         // containing __ are not word mentions and stay legal.
         const isWordMention = token.type === "word" || token.type === "lit_word" || token.type === "set_word"
             || (token.type === "literal" && token.literalType?.[0] === "word")
             || txt.startsWith("__");
         const isExemptFile = exemptReservedWords
             || filename.endsWith("/lib/core.cazz")
+            || filename.endsWith("/lib/std.cazz")
             || filename.endsWith("/lib/runtime.cazz");
         if (isWordMention && txt.startsWith("__") && !isExemptFile
             && !(token.type === "literal" && token.literalType === "string")) {
@@ -14715,6 +14718,72 @@ function refoldConstants(ast: Token): boolean {
 // only remove branches, replace reads with literals or
 // fold nodes, so it converges; the cap is a guard, not
 // an expected path.
+// loop-exit / loop-next binding, run on the final
+// program right after parse (macro expansion done, so
+// a jump binds where the code landed, whoever wrote
+// it) and before the optimising passes. A jump must
+// stand in a loop body at the same function level as
+// the loop: inside if/either/cond/case is fine, inside
+// a nested function definition -- even one defined in
+// the loop body capturing its binder -- or outside any
+// loop is a clear compile error, as is a jump inside
+// a record being built. Quoted code is inert data and
+// is not walked: an array of Word holding loop-exit
+// errors only if a splice lands it outside a loop.
+// The __loop-step marker the counted-loop macro writes
+// before its increment is validated in place and
+// removed when no loop-next targets it, so a counted
+// loop without loop-next keeps its exact old shape.
+export function bindLoopJumps(ast: Token) {
+    const walk = (token: Token, loopDepth: number,
+        parent?: Token, index?: number, grand?: Token) => {
+        if (token.type === "word_block"
+            || token.type === "syntax_block") return;
+        if (token.type === "loop_exit" || token.type === "loop_next") {
+            if (loopDepth === 0) {
+                logError(token.loc,
+                    `'${token.txt}' is not inside a loop body in the same function: it exits/continues the innermost enclosing loop, and there is none here`);
+                exit();
+            }
+            return;
+        }
+        if (token.type === "loop_step") {
+            if (parent === undefined || grand?.type !== "while"
+                || grand.childs[1] !== parent
+                || index !== parent.childs.length - 2) {
+                logError(token.loc,
+                    `'__loop-step' is internal: the counted-loop macro writes it before its increment as the loop-next landing point`);
+                exit();
+            }
+            return;
+        }
+        // A function definition and a record under
+        // construction are boundaries: jumps inside bind
+        // to loops inside them, never across.
+        const innerDepth = token.type === "ref_block"
+            || token.type === "record" ? 0 : loopDepth;
+        for (let i = 0; i < token.childs.length; i++) {
+            const child = token.childs[i];
+            const isLoopBody = (token.type === "while" && i === 1)
+                || (token.type === "foreach" && i === 3)
+                || (token.type === "foreach_field" && i === 4);
+            walk(child, isLoopBody ? innerDepth + 1 : innerDepth,
+                token, i, parent);
+        }
+        // Drop an untargeted step marker from a counted
+        // loop body (see the header): the body keeps
+        // every other statement in place.
+        if (token.type === "while" && token.childs.length === 2
+            && !loopBodyHasJump(token, "loop_next")) {
+            const body = token.childs[1];
+            const at = body.childs.findIndex(
+                child => child.type === "loop_step");
+            if (at >= 0) body.childs.splice(at, 1);
+        }
+    };
+    walk(ast, 0);
+}
+
 export function optimizeSecondPass(ast: Token) {
     for (let round = 0; round < 100; round++) {
         let changed = eliminateDeadBranches(ast);

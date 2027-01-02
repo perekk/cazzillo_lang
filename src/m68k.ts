@@ -277,7 +277,7 @@ import {
     S, exit, foreachBinderDef, getLongFromLiteral,
     getReturnTypeOfAWord, getWordDefinition,
     humanReadableType, isArrayLikeType, isMacroSignature, logError,
-    isSignedType, nakedDefinitionOf, numberMask, parseLiteralBigInt,
+    isSignedType, loopBodyHasAnyJump, loopBodyHasJump, nakedDefinitionOf, numberMask, parseLiteralBigInt,
     printDescriptorFor, printModeOf, promoteNumeric, romArrayBytes,
 } from "./ast.ts";
 import type {
@@ -668,6 +668,12 @@ const globalLabels = new Map<VarDefinitionValue, string>();
 const signatureLabels = new Map<FunctionSignature, string>();
 let functionCounter = 0;
 let globalCounter = 0;
+// Loop jump frames for loop-exit / loop-next (see the
+// x86 backend): innermost emitting loop owns the
+// labels, concrete only when the body jumps sideways.
+type LoopJumpFrame = { exit: string, next: string, step?: string };
+const loopJumpFrames: LoopJumpFrame[] = [];
+let loopJumpCounter = 0;
 // Heap stage parameters, empirical and tunable: 8-byte
 // alignment, 16-byte header (size, link, owner,
 // segment in DOS mode, unused pad bare-metal), smallest
@@ -4656,12 +4662,33 @@ function foreachEmitter(): M68kEmitter {
                 "\tadd.l d0,d1",
                 `\tmove.l d1,-${slots.end}(a5)\t; foreach end`,
                 `\tclr.l -${slots.index}(a5)`,
-                "__cazz_foreach_start_@:",
-                `\tmovea.l -${slots.cursor}(a5),a0`,
-                `\tcmpa.l -${slots.end}(a5),a0`,
-                "\tblo.s __cazz_foreach_body_@",
-                "\tjmp __cazz_foreach_end_@",
-                "__cazz_foreach_body_@:",
+                ...(loopBodyHasAnyJump(token) ? (() => {
+                    const id = loopJumpCounter++;
+                    token.loopJumpLabels = {
+                        start: `__cazz_foreach_start_${id}`,
+                        end: `__cazz_foreach_end_${id}`,
+                        step: `__cazz_foreach_next_${id}`,
+                    };
+                    loopJumpFrames.push({
+                        exit: token.loopJumpLabels.end,
+                        next: token.loopJumpLabels.step,
+                    });
+                    return [
+                        `${token.loopJumpLabels.start}:`,
+                        `\tmovea.l -${slots.cursor}(a5),a0`,
+                        `\tcmpa.l -${slots.end}(a5),a0`,
+                        "\tblo.s __cazz_foreach_body_@",
+                        `\tjmp ${token.loopJumpLabels.end}`,
+                        "__cazz_foreach_body_@:",
+                    ];
+                })() : [
+                    "__cazz_foreach_start_@:",
+                    `\tmovea.l -${slots.cursor}(a5),a0`,
+                    `\tcmpa.l -${slots.end}(a5),a0`,
+                    "\tblo.s __cazz_foreach_body_@",
+                    "\tjmp __cazz_foreach_end_@",
+                    "__cazz_foreach_body_@:",
+                ]),
             ];
 
             const valueDef = foreachBinderDef(token, info.valueName);
@@ -4699,6 +4726,18 @@ function foreachEmitter(): M68kEmitter {
             const slots = foreachSlots.get(token)!;
             const size = info.iterableType === "string"
                 ? 1 : elemSize(info.elementType);
+            if (loopBodyHasAnyJump(token)) {
+                loopJumpFrames.pop();
+                const labels = token.loopJumpLabels!;
+                return [
+                    ...(loopBodyHasJump(token, "loop_next")
+                        ? [`${labels.step}:`] : []),
+                    `\taddi.l #${size},-${slots.cursor}(a5)`,
+                    `\taddq.l #1,-${slots.index}(a5)`,
+                    `\tjmp ${labels.start}`,
+                    `${labels.end}:`,
+                ];
+            }
             return [
                 `\taddi.l #${size},-${slots.cursor}(a5)`,
                 `\taddq.l #1,-${slots.index}(a5)`,
@@ -5218,12 +5257,68 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
         emit: () => ["__cazz_either_end_@:"],
     },
     "while": {
-        childPrelude: (_token, childIndex) => {
+        childPrelude: (token, childIndex) => {
+            if (loopBodyHasAnyJump(token)) {
+                if (childIndex === 0) {
+                    const id = loopJumpCounter++;
+                    token.loopJumpLabels = {
+                        start: `__cazz_loop_start_${id}`,
+                        end: `__cazz_loop_end_${id}`,
+                        step: `__cazz_loop_step_${id}`,
+                    };
+                    return [`${token.loopJumpLabels.start}:`];
+                }
+                const labels = token.loopJumpLabels!;
+                loopJumpFrames.push({
+                    exit: labels.end,
+                    next: token.childs[1].childs.some(
+                        child => child.type === "loop_step")
+                        ? labels.step : labels.start,
+                    step: labels.step,
+                });
+                return ["\ttst.l d0", "\tbne.s __cazz_while_body_@",
+                    `\tjmp ${labels.end}`, "__cazz_while_body_@:"];
+            }
             if (childIndex === 0) return ["__cazz_while_start_@:"];
             return ["\ttst.l d0", "\tbne.s __cazz_while_body_@",
                 "\tjmp __cazz_while_end_@", "__cazz_while_body_@:"];
         },
-        emit: () => ["\tjmp __cazz_while_start_@", "__cazz_while_end_@:"],
+        emit: (token) => {
+            if (loopBodyHasAnyJump(token)) {
+                loopJumpFrames.pop();
+                const labels = token.loopJumpLabels!;
+                return [`\tjmp ${labels.start}`, `${labels.end}:`];
+            }
+            return ["\tjmp __cazz_while_start_@", "__cazz_while_end_@:"];
+        },
+    },
+    "loop_exit": {
+        emit: (token) => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-exit' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`\tjmp ${frame.exit}\t; loop-exit`];
+        },
+    },
+    "loop_next": {
+        emit: (token) => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-next' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`\tjmp ${frame.next}\t; loop-next`];
+        },
+    },
+    "loop_step": {
+        emit: () => {
+            const frame = loopJumpFrames[loopJumpFrames.length - 1];
+            return frame?.step !== undefined ? [`${frame.step}:`] : [];
+        },
     },
     "and": {
         // Short-circuit: a false left operand is the

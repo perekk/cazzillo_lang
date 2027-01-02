@@ -29,7 +29,7 @@ export type CompilerLogLevel = "quiet" | "normal" | "verbose";
 
 export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | "__prin" | "emit" | "not" |
     "lt" | "lteq" | "eq" | "gt" | "gteq" | "and" | "or" | "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "open_brackets" | "open_ref_brackets" | "open_lit_brackets" | "close_brackets" |
-    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "syntax_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" |
+    "if" | "either" | "block" | "ref_block" | "array_block" | "word_block" | "syntax_block" | "set_word" | "lit_word" | "word" | "while" | "foreach" | "foreach_field" | "loop_exit" | "loop_next" | "loop_step" |
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_derived" | "number" | "string" | "word_type" | "syntax_type" |
     "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "derive" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
@@ -461,7 +461,59 @@ export type Token = {
     // [10 + 3]) from `h 13` as written. Diagnostic only;
     // code generation never looks at it.
     captureFold?: { operator: string, captured: string, left?: string },
+    // Concrete labels of a while whose body holds a
+    // loop-exit / loop-next, allocated by the classic
+    // 6502 emitter between its child prelude and emit
+    // of the same node (the jump tokens compile as
+    // their own nodes, so @ numbering cannot name the
+    // loop's labels). Reallocated on every emission of
+    // the node, so classic/zp copies never share labels.
+    loopJumpLabels?: { start: string, end: string, step: string },
 };
+
+// Does this loop's body contain a loop-exit / loop-next
+// that binds to THIS loop? The scan stops at a nested
+// loop (its jumps bind there), at a function definition
+// (a jump there is a compile error, never this loop's)
+// and at quoted code (data, inert until spliced, and
+// then it lands in some other tree). Backends use it to
+// keep every optimised loop form byte-identical when no
+// jump is present and to refuse the forms whose register
+// state a sideways jump would strand when one is.
+export function loopBodyHasJump(loop: Token, kind: "loop_exit" | "loop_next"): boolean {
+    const body = loop.type === "while" ? loop.childs[1]
+        : loop.type === "foreach" ? loop.childs[3]
+        : loop.type === "foreach_field" ? loop.childs[4]
+        : undefined;
+    if (body === undefined) return false;
+    const scan = (token: Token): boolean => {
+        if (token.type === kind) return true;
+        if (token.type === "while" || token.type === "foreach"
+            || token.type === "foreach_field"
+            || token.type === "ref_block"
+            || token.type === "word_block"
+            || token.type === "syntax_block") return false;
+        return token.childs.some(scan);
+    };
+    return scan(body);
+}
+
+export function loopBodyHasAnyJump(loop: Token): boolean {
+    return loopBodyHasJump(loop, "loop_exit")
+        || loopBodyHasJump(loop, "loop_next");
+}
+
+// Any loop jump in this subtree at this function level
+// (quoted code and nested definitions excluded): block
+// plans that precompile statement asm or cache values
+// across statements must not span a sideways jump.
+export function containsLoopJump(token: Token): boolean {
+    if (token.type === "loop_exit" || token.type === "loop_next"
+        || token.type === "loop_step") return true;
+    if (token.type === "ref_block" || token.type === "word_block"
+        || token.type === "syntax_block") return false;
+    return token.childs.some(containsLoopJump);
+}
 
 export type VarDefinitionBase = {
     priority: number,

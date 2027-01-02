@@ -16,7 +16,7 @@ import {
     exit, getAsmSignature, getAsmVarName, getFunctionIndex, getLongFromLiteral,
     getNumberFromLiteral, getReturnTypeOfAWord, getWordDefinition, getWordOffsetAndLevel,
     humanReadableType, is6502Target, isArrayLikeType, isDefinitionAlias, isRomArrayType,
-    isSignedType, logError, nakedDefinitionOf, numberMask, numericOperandTypes, numericRank,
+    isSignedType, logError, loopBodyHasAnyJump, nakedDefinitionOf, numberMask, numericOperandTypes, numericRank,
     parseLiteralBigInt, printDescriptorFor,
     printModeOf, promoteNumeric, romArrayTableFor, sizeOfContext, sizeOfContextWithMetadata,
     sizeOfValueType, vic20Layout, widthForType,
@@ -53,6 +53,30 @@ function compileNode(vocabulary: Vocabulary, ast: Token, target: Target): Assemb
 }
 
 const NO_PEEPHOLE_OPT_DIRECTIVE = ";no-peephole-opt";
+
+// Loop jump frames for loop-exit / loop-next: the
+// innermost loop being emitted owns the labels its
+// jumps land on. A loop with no jump keeps its old
+// @-numbered labels and pushes nothing, so its code is
+// byte-identical; a loop with a jump gets concrete
+// labels (the jump token compiles as its own node, so
+// @ numbering could never name the loop's labels) and
+// pushes a frame while its body emits. The zp backend
+// shares this stack for its foreach, whose body can
+// hold a classic while and vice versa. Emission is
+// depth-first, so push/pop discipline holds across
+// classic/zp copies of the same body.
+export type LoopJumpFrame = { exit: string, next: string, step?: string };
+const loopJumpFrames: LoopJumpFrame[] = [];
+export function pushLoopJumpFrame(frame: LoopJumpFrame) {
+    loopJumpFrames.push(frame);
+}
+export function popLoopJumpFrame() {
+    loopJumpFrames.pop();
+}
+export function currentLoopJumpFrame(): LoopJumpFrame | undefined {
+    return loopJumpFrames[loopJumpFrames.length - 1];
+}
 
 export const CTX_PAGE = 3;
 
@@ -3602,8 +3626,38 @@ export const emitters6502: Record<TokenType, Emitter> = {
         },
     },
     "while": {
-        childPrelude: (_ast, n, target) => {
+        childPrelude: (ast, n, target) => {
             if (is6502Target(target)) {
+                if (loopBodyHasAnyJump(ast)) {
+                    // Concrete labels + a jump frame for
+                    // the body (see LoopJumpFrame). The
+                    // frame is stashed on the token between
+                    // prelude and emit of this same node.
+                    if (n === 0) {
+                        const id = S.labelIndex++;
+                        ast.loopJumpLabels = {
+                            start: `loop_start_${id}`,
+                            end: `loop_end_${id}`,
+                            step: `loop_step_${id}`,
+                        };
+                        return [`${ast.loopJumpLabels.start}:`];
+                    }
+                    const labels = ast.loopJumpLabels!;
+                    pushLoopJumpFrame({
+                        exit: labels.end,
+                        next: ast.childs[1].childs.some(
+                            child => child.type === "loop_step")
+                            ? labels.step : labels.start,
+                        step: labels.step,
+                    });
+                    return [
+                        "JSR POP16",
+                        "LDA STACKACCESS",
+                        "BNE trueblock@",
+                        `JMP ${labels.end} ; if all zero`,
+                        "trueblock@:",
+                    ];
+                }
                 // prelude for the true branch
                 if (n === 0) {
                     return [
@@ -3623,8 +3677,16 @@ export const emitters6502: Record<TokenType, Emitter> = {
             }
 
         },
-        emit: (_token, target) => {
+        emit: (token, target) => {
             if (is6502Target(target)) {
+                if (loopBodyHasAnyJump(token)) {
+                    popLoopJumpFrame();
+                    const labels = token.loopJumpLabels!;
+                    return [
+                        `JMP ${labels.start}`,
+                        `${labels.end}:`,
+                    ];
+                }
                 return [
                     "JMP startloop@",
                     "endblock@:",
@@ -3632,6 +3694,34 @@ export const emitters6502: Record<TokenType, Emitter> = {
             }
             console.log(`target system '${target}' unknown`);
             exit();
+        },
+    },
+    "loop_exit": {
+        emit: (token) => {
+            const frame = currentLoopJumpFrame();
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-exit' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`JMP ${frame.exit} ; loop-exit`];
+        },
+    },
+    "loop_next": {
+        emit: (token) => {
+            const frame = currentLoopJumpFrame();
+            if (frame === undefined) {
+                logError(token.loc,
+                    `'loop-next' is not inside a loop body in the same function`);
+                exit();
+            }
+            return [`JMP ${frame.next} ; loop-next`];
+        },
+    },
+    "loop_step": {
+        emit: () => {
+            const frame = currentLoopJumpFrame();
+            return frame?.step !== undefined ? [`${frame.step}:`] : [];
         },
     },
     "foreach": {
