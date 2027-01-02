@@ -527,7 +527,15 @@ struct Retro [
 ]
 'retro-present-shm 0
 'retro-present-shm-prev 2
-'retro-smooth-next 0
+; Present state shared by the setup, row and finish
+; phases below, so the smooth row loop is referenced
+; only by present-smooth and DCE removes it (and
+; retro-smooth-row) from programs that never ask.
+'retro-present-row 0
+'retro-present-bpp 0
+'retro-present-buf-addr 0
+'retro-present-use-shm 0
+'retro-present-buf ""
 ; Expanded-row template cache (Valentina,
 ; 2026-12-31): a source row identical to one
 ; already expanded in this present shape is
@@ -646,9 +654,12 @@ struct Retro [
     inc dx
   ]
 ]
-'retro-present :['r Retro
-  'smooth retro-smooth-next
-  retro-smooth-next: 0
+; Present phases: setup (layout, buffer, letterbox)
+; and finish (put-image) are common; the row loop is
+; nearest in retro-present and bilinear only in
+; present-smooth, so smoothing costs nothing when
+; the program never asks for it.
+'retro-present-setup :['r Retro
   either retro-connected? r [
     retro-layout r
     'row x11-image-row-bytes [r/win-w]
@@ -702,17 +713,39 @@ struct Retro [
         ]
         retro-letterbox-done r
       ]
-      'step-x [r/logical-w] * 65536 / [r/dest-w]
-      'dy 0
-      'prev-sy 4294967295
-      'prev-row 0
-      while dy < [r/dest-h] [
+      retro-present-row: row
+      retro-present-bpp: bpp
+      retro-present-buf-addr: buf-addr
+      retro-present-use-shm: either use-shm [1] [0]
+      retro-present-buf: buf
+      true
+    ]
+  ] [
+    false
+  ]
+]
+'retro-present-finish :['r Retro
+  either retro-present-use-shm > 0 [
+    x11-shm-put-image [r/win] [r/gc]
+      [r/win-w] [r/win-h]
+  ] [
+    x11-put-image [r/win] [r/gc] 0 0
+      [r/win-w] [r/win-h] retro-present-buf
+  ]
+  true
+]
+'retro-present-rows-nearest :['r Retro
+  'row retro-present-row
+  'bpp retro-present-bpp
+  'buf-addr retro-present-buf-addr
+  'step-x [r/logical-w] * 65536 / [r/dest-w]
+  'dy 0
+  'prev-sy 4294967295
+  'prev-row 0
+  while dy < [r/dest-h] [
         'sy dy * [r/logical-h] / [r/dest-h]
         'out-row [[r/dest-y] + dy] * row
           + [r/dest-x] * bpp
-        either smooth > 0 [
-          retro-smooth-row r buf-addr out-row dy bpp
-        ] [
         either sy = prev-sy [
           drop os-copy-block buf-addr + out-row
             buf-addr + prev-row [r/dest-w] * bpp
@@ -851,20 +884,25 @@ struct Retro [
           prev-sy: sy
           prev-row: out-row
         ]
-        ]
         inc dy
-      ]
-      either use-shm [
-        x11-shm-put-image [r/win] [r/gc]
-          [r/win-w] [r/win-h]
-      ] [
-        x11-put-image [r/win] [r/gc] 0 0
-          [r/win-w] [r/win-h] buf
-      ]
-      true
-    ]
+  ]
+]
+'retro-present :['r Retro
+  either retro-present-setup r [
+    retro-present-rows-nearest r
+    retro-present-finish r
   ] [
     false
+  ]
+]
+'retro-present-rows-smooth :['r Retro
+  'dy 0
+  while dy < [r/dest-h] [
+    'out-row [[r/dest-y] + dy] * retro-present-row
+      + [r/dest-x] * retro-present-bpp
+    retro-smooth-row r retro-present-buf-addr
+      out-row dy retro-present-bpp
+    inc dy
   ]
 ]
 
@@ -874,8 +912,10 @@ struct Retro [
 ; frame only: wait-blank keeps presenting
 ; nearest unless the program asks every frame.
 'present-smooth :[
-  retro-smooth-next: 1
-  drop retro-present retro-screen
+  either retro-present-setup retro-screen [
+    retro-present-rows-smooth retro-screen
+    drop retro-present-finish retro-screen
+  ] []
 ]
 'close-window :[
   if retro-open-flag = 0 [
