@@ -56,6 +56,19 @@ check "native fill rect rgb"
   [read-rgb 100 80] = 0xff8040
 check "native outside rect"
   [read-rgb 300 80] = 0x202830
+; Named CSS colours: values from the spec,
+; hyphenated lowercase, grey spellings too.
+check "css maroon value" maroon = 0x800000
+check "css dark-slate-gray value"
+  dark-slate-gray = 0x2f4f4f
+check "css rebecca-purple value"
+  rebecca-purple = 0x663399
+check "css grey equals gray" dark-grey = dark-gray
+color rebecca-purple
+fill-rect 40 40 200 80
+x11-sync
+check "native fill rect named colour"
+  [read-rgb 100 80] = 0x663399
 color 0x00ff00
 rect 40 160 100 50
 line 300 40 500 40

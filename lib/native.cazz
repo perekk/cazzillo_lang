@@ -915,32 +915,309 @@ struct NativeSurface [
   native-require-window
   drop native-set-title native-screen title
 ]
-; Basic named colours, RGB24 constants, DCE'd
-; when unused; the full CSS vocabulary is
-; slice 4. color/background take a name, an
-; rgb r g b value, or a raw RGB24 number.
+; Named colours: the full CSS vocabulary,
+; lowercase hyphenated, RGB24 constants,
+; DCE'd when unused (148 names, values from
+; the CSS specification; grey spellings
+; included). color/background take a name,
+; an rgb r g b value, or a raw RGB24 number.
+; Lores keeps the uppercase C64 palette
+; indices: the case says which world.
+def alice-blue 0xf0f8ff
+
+def antique-white 0xfaebd7
+
+def aqua 0x00ffff
+
+def aquamarine 0x7fffd4
+
+def azure 0xf0ffff
+
+def beige 0xf5f5dc
+
+def bisque 0xffe4c4
+
 def black 0x000000
-def white 0xffffff
-def red 0xff0000
-def green 0x008000
+
+def blanched-almond 0xffebcd
+
 def blue 0x0000ff
-def yellow 0xffff00
-def cyan 0x00ffff
-def magenta 0xff00ff
-def gray 0x808080
-def silver 0xc0c0c0
-def maroon 0x800000
-def olive 0x808000
-def navy 0x000080
-def teal 0x008080
-def purple 0x800080
-def coral 0xff7f50
-def slate-gray 0x708090
-def dark-slate-gray 0x2f4f4f
-def orange 0xffa500
-def pink 0xffc0cb
+
+def blue-violet 0x8a2be2
+
 def brown 0xa52a2a
+
+def burly-wood 0xdeb887
+
+def cadet-blue 0x5f9ea0
+
+def chartreuse 0x7fff00
+
+def chocolate 0xd2691e
+
+def coral 0xff7f50
+
+def cornflower-blue 0x6495ed
+
+def cornsilk 0xfff8dc
+
+def crimson 0xdc143c
+
+def cyan 0x00ffff
+
+def dark-blue 0x00008b
+
+def dark-cyan 0x008b8b
+
+def dark-goldenrod 0xb8860b
+
+def dark-gray 0xa9a9a9
+
+def dark-green 0x006400
+
+def dark-grey 0xa9a9a9
+
+def dark-khaki 0xbdb76b
+
+def dark-magenta 0x8b008b
+
+def dark-olive-green 0x556b2f
+
+def dark-orange 0xff8c00
+
+def dark-orchid 0x9932cc
+
+def dark-red 0x8b0000
+
+def dark-salmon 0xe9967a
+
+def dark-sea-green 0x8fbc8f
+
+def dark-slate-blue 0x483d8b
+
+def dark-slate-gray 0x2f4f4f
+
+def dark-slate-grey 0x2f4f4f
+
+def dark-turquoise 0x00ced1
+
+def dark-violet 0x9400d3
+
+def deep-pink 0xff1493
+
+def deep-sky-blue 0x00bfff
+
+def dim-gray 0x696969
+
+def dim-grey 0x696969
+
+def dodger-blue 0x1e90ff
+
+def fire-brick 0xb22222
+
+def floral-white 0xfffaf0
+
+def forest-green 0x228b22
+
+def fuchsia 0xff00ff
+
+def gainsboro 0xdcdcdc
+
+def ghost-white 0xf8f8ff
+
 def gold 0xffd700
+
+def goldenrod 0xdaa520
+
+def gray 0x808080
+
+def green 0x008000
+
+def green-yellow 0xadff2f
+
+def grey 0x808080
+
+def honeydew 0xf0fff0
+
+def hot-pink 0xff69b4
+
+def indian-red 0xcd5c5c
+
+def indigo 0x4b0082
+
+def ivory 0xfffff0
+
+def khaki 0xf0e68c
+
+def lavender 0xe6e6fa
+
+def lavender-blush 0xfff0f5
+
+def lawn-green 0x7cfc00
+
+def lemon-chiffon 0xfffacd
+
+def light-blue 0xadd8e6
+
+def light-coral 0xf08080
+
+def light-cyan 0xe0ffff
+
+def light-goldenrod-yellow 0xfafad2
+
+def light-gray 0xd3d3d3
+
+def light-green 0x90ee90
+
+def light-grey 0xd3d3d3
+
+def light-pink 0xffb6c1
+
+def light-salmon 0xffa07a
+
+def light-sea-green 0x20b2aa
+
+def light-sky-blue 0x87cefa
+
+def light-slate-gray 0x778899
+
+def light-slate-grey 0x778899
+
+def light-steel-blue 0xb0c4de
+
+def light-yellow 0xffffe0
+
+def lime 0x00ff00
+
+def lime-green 0x32cd32
+
+def linen 0xfaf0e6
+
+def magenta 0xff00ff
+
+def maroon 0x800000
+
+def medium-aquamarine 0x66cdaa
+
+def medium-blue 0x0000cd
+
+def medium-orchid 0xba55d3
+
+def medium-purple 0x9370db
+
+def medium-sea-green 0x3cb371
+
+def medium-slate-blue 0x7b68ee
+
+def medium-spring-green 0x00fa9a
+
+def medium-turquoise 0x48d1cc
+
+def medium-violet-red 0xc71585
+
+def midnight-blue 0x191970
+
+def mint-cream 0xf5fffa
+
+def misty-rose 0xffe4e1
+
+def moccasin 0xffe4b5
+
+def navajo-white 0xffdead
+
+def navy 0x000080
+
+def old-lace 0xfdf5e6
+
+def olive 0x808000
+
+def olive-drab 0x6b8e23
+
+def orange 0xffa500
+
+def orange-red 0xff4500
+
+def orchid 0xda70d6
+
+def pale-goldenrod 0xeee8aa
+
+def pale-green 0x98fb98
+
+def pale-turquoise 0xafeeee
+
+def pale-violet-red 0xdb7093
+
+def papaya-whip 0xffefd5
+
+def peach-puff 0xffdab9
+
+def peru 0xcd853f
+
+def pink 0xffc0cb
+
+def plum 0xdda0dd
+
+def powder-blue 0xb0e0e6
+
+def purple 0x800080
+
+def rebecca-purple 0x663399
+
+def red 0xff0000
+
+def rosy-brown 0xbc8f8f
+
+def royal-blue 0x4169e1
+
+def saddle-brown 0x8b4513
+
+def salmon 0xfa8072
+
+def sandy-brown 0xf4a460
+
+def sea-green 0x2e8b57
+
+def seashell 0xfff5ee
+
+def sienna 0xa0522d
+
+def silver 0xc0c0c0
+
+def sky-blue 0x87ceeb
+
+def slate-blue 0x6a5acd
+
+def slate-gray 0x708090
+
+def slate-grey 0x708090
+
+def snow 0xfffafa
+
+def spring-green 0x00ff7f
+
+def steel-blue 0x4682b4
+
+def tan 0xd2b48c
+
+def teal 0x008080
+
+def thistle 0xd8bfd8
+
+def tomato 0xff6347
+
+def turquoise 0x40e0d0
+
+def violet 0xee82ee
+
+def wheat 0xf5deb3
+
+def white 0xffffff
+
+def white-smoke 0xf5f5f5
+
+def yellow 0xffff00
+
+def yellow-green 0x9acd32
 'color :['rgb Number
   native-require-window
   drop native-color native-screen rgb
