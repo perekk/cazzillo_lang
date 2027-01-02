@@ -10258,9 +10258,14 @@ function isPureExpression(token: Token): boolean {
 // branches, calls to functions proven pure the same
 // way; a cycle (recursion, whose termination is not
 // proven), a loop, an assignment, peek, asm, a macro
-// or naked signature all answer impure.
+// or naked signature all answer impure. One write is
+// allowed: a poke into a fresh local allocation the
+// body itself allocated and never aliased to outside
+// state, which is how a zero buffer is built; a poke
+// anywhere else answers impure.
 function isSideEffectFreeInitializer(
     token: Token, visiting: Set<object>, locals: Set<string>,
+    fresh: Set<string> = new Set(),
 ): boolean {
     if (isPureExpression(token)) return true;
     const node = unwrapGroup(token);
@@ -10295,20 +10300,49 @@ function isSideEffectFreeInitializer(
         case "peek":
         case "addr":
             return node.childs.every(
-                (child) => isSideEffectFreeInitializer(child, visiting, locals));
+                (child) => isSideEffectFreeInitializer(child, visiting, locals, fresh));
         case "array":
             return node.childs.every((child) => isTypeToken(child)
-                || isSideEffectFreeInitializer(child, visiting, locals));
+                || isSideEffectFreeInitializer(child, visiting, locals, fresh));
         case "group":
         case "block":
         case "ref_block":
         case "word_block":
         case "array_block":
             return node.childs.every(
-                (child) => isSideEffectFreeStatement(child, visiting, locals));
+                (child) => isSideEffectFreeStatement(child, visiting, locals, fresh));
+        case "poke": {
+            // A poke into a fresh local allocation (a
+            // string/array the body itself allocated and
+            // never aliased to outside state) writes only
+            // memory nobody else can reach yet: building
+            // a zero buffer this way is the motivating
+            // shape. The address must be the local's own
+            // !addr, optionally plus a pure offset, and
+            // the value pure. A poke anywhere else --
+            // global, parameter, computed address -- is
+            // an observable effect.
+            if (node.childs.length !== 2) return false;
+            const freshBase = (t: Token): boolean => {
+                const n = unwrapGroup(t);
+                if (n.type === "addr" && n.childs.length === 1) {
+                    const w = unwrapGroup(n.childs[0]);
+                    return w.type === "word" && fresh.has(w.txt);
+                }
+                if (n.type === "plus" && n.childs.length === 2) {
+                    return (freshBase(n.childs[0])
+                        && isSideEffectFreeInitializer(n.childs[1], visiting, locals, fresh))
+                        || (freshBase(n.childs[1])
+                            && isSideEffectFreeInitializer(n.childs[0], visiting, locals, fresh));
+                }
+                return false;
+            };
+            return freshBase(node.childs[0])
+                && isSideEffectFreeInitializer(node.childs[1], visiting, locals, fresh);
+        }
         case "word": {
             if (!node.childs.every(
-                (child) => isSideEffectFreeInitializer(child, visiting, locals))) {
+                (child) => isSideEffectFreeInitializer(child, visiting, locals, fresh))) {
                 return false;
             }
             const definition = getWordDefinition(node.context, node.txt);
@@ -10338,15 +10372,59 @@ function isSideEffectFreeInitializer(
                 : signature.token.childs;
             body.forEach(collect);
             visiting.add(signature);
+            // Fresh locals: defined in the body with an
+            // allocation initializer (string/array
+            // literal, str_join, new, array, or a call
+            // proven pure returning a string/array --
+            // such a call cannot hand back an alias to
+            // outside state, since reading a global or a
+            // parameter is itself impure here), and every
+            // later assignment to the name also allocates
+            // fresh. A poke into one writes unreachable
+            // memory (see the poke case above).
+            const assignments = new Map<string, Token[]>();
+            const collectAssign = (t: Token) => {
+                if ((t.type === "lit_word" || t.type === "set_word")
+                    && t.childs.length === 1) {
+                    const list = assignments.get(t.txt) ?? [];
+                    list.push(t.childs[0]);
+                    assignments.set(t.txt, list);
+                }
+                if (t.type !== "ref_block") t.childs.forEach(collectAssign);
+            };
+            body.forEach(collectAssign);
+            const isFreshAllocation = (t: Token): boolean => {
+                const n = unwrapGroup(t);
+                if (n.type === "literal") return n.out === "string";
+                if (n.type === "str_join" || n.type === "array"
+                    || n.type === "new") {
+                    return isSideEffectFreeInitializer(n, visiting, bodyLocals);
+                }
+                if (n.type === "word"
+                    && (n.out === "string" || Array.isArray(n.out))
+                    && getWordDefinition(n.context, n.txt)?.type === "function") {
+                    return isSideEffectFreeInitializer(n, visiting, bodyLocals);
+                }
+                return false;
+            };
+            const freshLocals = new Set<string>();
+            for (const [name, inits] of assignments) {
+                if (bodyLocals.has(name)
+                    && inits.every((init) => !init.grabFromStack
+                        && !isTypeToken(init) && isFreshAllocation(init))) {
+                    freshLocals.add(name);
+                }
+            }
             const pure = body.every(
-                (child) => isSideEffectFreeStatement(child, visiting, bodyLocals));
+                (child) => isSideEffectFreeStatement(
+                    child, visiting, bodyLocals, freshLocals));
             visiting.delete(signature);
             return pure;
         }
         default:
             if (node.type.startsWith("cast_")) {
                 return node.childs.every(
-                    (child) => isSideEffectFreeInitializer(child, visiting, locals));
+                    (child) => isSideEffectFreeInitializer(child, visiting, locals, fresh));
             }
             return false;
     }
@@ -10354,6 +10432,7 @@ function isSideEffectFreeInitializer(
 
 function isSideEffectFreeStatement(
     token: Token, visiting: Set<object>, locals: Set<string>,
+    fresh: Set<string> = new Set(),
 ): boolean {
     const node = unwrapGroup(token);
     if (node.type === "lit_word") {
@@ -10363,11 +10442,11 @@ function isSideEffectFreeStatement(
         if (initializer.grabFromStack || isTypeToken(initializer)
             || initializer.type === "rom_array"
             || initializer.type === "ref_block") return true;
-        return isSideEffectFreeInitializer(initializer, visiting, locals);
+        return isSideEffectFreeInitializer(initializer, visiting, locals, fresh);
     }
     if (node.type === "set_word") {
         return locals.has(node.txt) && node.childs.every(
-            (child) => isSideEffectFreeInitializer(child, visiting, locals));
+            (child) => isSideEffectFreeInitializer(child, visiting, locals, fresh));
     }
     if (node.type === "inc" || node.type === "dec") {
         return node.childs.length === 1
@@ -10375,9 +10454,9 @@ function isSideEffectFreeStatement(
     }
     if (node.type === "return") {
         return node.childs.every(
-            (child) => isSideEffectFreeInitializer(child, visiting, locals));
+            (child) => isSideEffectFreeInitializer(child, visiting, locals, fresh));
     }
-    return isSideEffectFreeInitializer(node, visiting, locals);
+    return isSideEffectFreeInitializer(node, visiting, locals, fresh);
 }
 
 function deadInitializerMustEvaluate(

@@ -154,6 +154,41 @@ const impureWithout = await compileAsm(
 check("impure dead initializer stays in asm",
     impureWith !== impureWithout);
 
+// A function that builds a fresh buffer and pokes
+// only into its own fresh local allocation is pure:
+// an unreachable result can be discarded with the
+// definition (the x11-zeros shape). A poke into a
+// global, or into a local aliasing a global, is an
+// observable effect and keeps the initializer.
+const freshWith = await compileAsm(
+    `${HEAD}'zeri :['n Number\n  'chunk " "\n  poke chunk !addr 0 !<\n  's ""\n  'm n\n  while m > 0 [\n    if m % 2 = 1 [ s: s . chunk ]\n    m: m / 2\n    chunk: chunk . chunk\n  ]\n  s\n]\n'morto zeri 64\nprint 42\n`);
+const freshWithout = await compileAsm(
+    `${HEAD}print 42\n`);
+check("fresh-buffer dead initializer is eliminated from asm",
+    freshWith === freshWithout);
+const pokeGlobalWith = await compileAsm(
+    `${HEAD}'buf "    "\n'riempi :[ poke buf !addr 65 !< 7 ]\n'morto riempi\nprint buf\n`);
+const pokeGlobalWithout = await compileAsm(
+    `${HEAD}'buf "    "\nprint buf\n`);
+check("poke into a global keeps the dead initializer",
+    pokeGlobalWith !== pokeGlobalWithout);
+const aliasWith = await compileAsm(
+    `${HEAD}'buf "    "\n'riempi :[ 'alias buf\n  poke alias !addr 65 !< 7 ]\n'morto riempi\nprint buf\n`);
+check("poke into a global alias keeps the dead initializer",
+    aliasWith !== pokeGlobalWithout);
+
+// A function definition executes nothing: a never
+// called function is DCE-eliminated even when its
+// body contains impure assembly. Purity governs
+// evaluating a call in a dead initializer, not
+// keeping a dead definition alive.
+const neverCalledWith = await compileAsm(
+    `${HEAD}'n 0 !<\n'mai-chiamata :[\n  asm [ "INC !n" ]\n  n\n]\nprint 42\n`);
+const neverCalledWithout = await compileAsm(
+    `${HEAD}'n 0 !<\nprint 42\n`);
+check("never-called asm function is eliminated from asm",
+    neverCalledWith === neverCalledWithout);
+
 if (failures > 0) {
     console.log(`${failures} failure(s)`);
     Deno.exit(1);
