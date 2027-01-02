@@ -345,18 +345,18 @@ struct Retro [
   ]
 ]
 
+; Clear fills the framebuffer in place: the
+; old form built a fresh 64 KB string by
+; doubling every frame and stored it into
+; r/fb, a heap field that escapes to the
+; global scope, so the previous framebuffer
+; was never freed and resident memory grew
+; without bound (demo 221, Perekk 2027-01-02:
+; RES to 314 MB, CPU climbing with it).
 'retro-clear :['r Retro 'color Byte
   retro-spr-committed: 0
-  'chunk os-buffer 1
-  poke chunk !addr color
-  's ""
-  'n [r/logical-w] * [r/logical-h]
-  while n > 0 [
-    if n % 2 = 1 [ s: s . chunk ]
-    n: n / 2
-    chunk: chunk . chunk
-  ]
-  r/fb: s
+  drop os-fill-block [r/fb] !addr color !n
+    [r/logical-w] * [r/logical-h]
 ]
 
 'retro-plot :['r Retro 'x Number 'y Number 'color Byte
