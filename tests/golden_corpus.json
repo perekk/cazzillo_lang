@@ -771,23 +771,23 @@
       "asmSha256": "0652b6809f310ad41220dff9a8455d3d2cabcf6c6391b269cbd1e99293a3bc61"
     },
     {
-      "id": "example:c64/213_C64_lores.cazz:c64-zp",
+      "id": "example:c64/213_C64_chunky.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 94973,
-      "asmSha256": "f5c71a20cef3028cc5c587c8c5d85175d72f1221a2380f339d0bed7086aa34c4"
+      "asmLength": 95168,
+      "asmSha256": "efb6602c4d851c5a9fb8722af03602e88ed0131170e73323dfb98df34e66a1cf"
     },
     {
       "id": "example:c64/214_C64_breakout.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "ok",
-      "asmLength": 150693,
-      "asmSha256": "e35e51ac364569038a33a4e2d27ef0d6631bd06b93bff1286dcf0f433075eab1"
+      "asmLength": 150811,
+      "asmSha256": "dfb7be95b2a8cf292cd9764dd4e8e80815decb0f98c4f60c188dd9523758ef2e"
     },
     {
-      "id": "example:c64/215_C64_lores_ships.cazz:c64-zp",
+      "id": "example:c64/215_C64_chunky_ships.cazz:c64-zp",
       "kind": "example",
       "mode": "c64-zp",
       "status": "error",
@@ -796,7 +796,7 @@
           "filename": "/main.cazz",
           "row": 56,
           "col": 1,
-          "message": "lib/c64-lores-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
+          "message": "lib/c64-chunky-smc.cazz requires self-modifying code (generated loops in an executable RAM buffer), which is off by default so programs stay ROM-safe; compile with --allow-selfmod to allow it",
           "warning": false
         }
       ]
@@ -4841,16 +4841,16 @@
       "kind": "example",
       "mode": "linux",
       "status": "ok",
-      "asmLength": 732353,
-      "asmSha256": "e23817678cc08e0dc0e86bca115bf8cb18671df6098bccad94386d672aa3c6a5"
+      "asmLength": 732451,
+      "asmSha256": "838186b1d6f7e3ab9cfea35d8fa0f7e0f1684cccb761b3462e287e1353f9b916"
     },
     {
       "id": "example:x86/223_native_interface.cazz:freebsd",
       "kind": "example",
       "mode": "freebsd",
       "status": "ok",
-      "asmLength": 733445,
-      "asmSha256": "4be841522277bae6b5381336f5425267c419293d02e743ac6ec2a2d90ab3accd"
+      "asmLength": 733543,
+      "asmSha256": "b20d558e0d8627b30a96b7e1ec7e172eb2691cb419900ed839dd816232adeba1"
     },
     {
       "id": "example:x86/24_freebsd_gol.cazz:linux",
