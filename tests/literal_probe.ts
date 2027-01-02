@@ -293,6 +293,102 @@ literal ['n Number "a" '[{n}b]]
 literal ['n Number "b" '[{n}a]]
 print 5a`, "literal expansion cycle");
 
+// Adjacent captures (Perekk, 2027-01-02): the number
+// is greedy, the word is the fallback. Number then
+// Word is a measure, Word then Number a name with its
+// index, and the minus belongs to the greedy number.
+const MISURA = `
+struct Misura ['n SNumber 'unita String]
+'misura :['n SNumber 'u String new Misura ['n n 'unita u]]
+literal ['n Number 'unita Word '[misura {n} "{unita}"]]
+`;
+expectOut("number word adjacent: measures", `${MISURA}
+'a 12km
+'b 90deg
+'c -5sb
+print a/n
+print a/unita
+print b/n
+print b/unita
+print c/n
+print c/unita`, "12\nkm\n90\ndeg\n-5\nsb");
+const SPRITE = `
+struct Sprite ['nome String 'indice SNumber]
+'sprite :['nome String 'i SNumber
+  new Sprite ['nome nome 'indice i]
+]
+literal ['nome Word 'indice Number '[sprite "{nome}" {indice}]]
+`;
+expectOut("word number adjacent: greedy number", `${SPRITE}
+'a sprite12
+'b a1b2
+'c abc-5
+print a/nome
+print a/indice
+print b/nome
+print b/indice
+print c/nome
+print c/indice`, "sprite\n12\na1b\n2\nabc\n-5");
+// A token of digits alone leaves the word empty and
+// does not match, on either side of the number; the
+// trailing separator makes the token an unknown word
+// instead of a native number, so the no-match shows.
+expectError("digits alone: word number no match", `
+literal ['w Word 'n Number "!" '[print {n}]]
+print 123!`, "unknown word '123!'");
+expectError("digits alone: number word no match", `
+literal ['n Number 'w Word "!" '[print {n}]]
+print 123!`, "unknown word '123!'");
+expectOut("word number word adjacent", `
+struct Tre ['a String 'n Number 'b String]
+'tre :['a String 'n Number 'b String
+  new Tre ['a a 'n n 'b b]
+]
+literal ['a Word 'n Number 'b Word '[tre "{a}" {n} "{b}"]]
+'x abc12km
+'y a1b2c3d
+print x/a
+print x/n
+print x/b
+print y/a
+print y/n
+print y/b`, "abc\n12\nkm\na\n1\nb2c3d");
+expectOut("number word number adjacent", `
+struct Quattro ['n Number 'u String 'm Number]
+'quattro :['n Number 'u String 'm Number
+  new Quattro ['n n 'u u 'm m]
+]
+literal ['n Number 'u Word 'm Number '[quattro {n} "{u}" {m}]]
+'x 12km34
+print x/n
+print x/u
+print x/m`, "12\nkm\n34");
+// A separator after adjacent captures still separates,
+// and a declared "-" separator wins over the sign: the
+// same token abc-5 is abc + -5 above and abc, 5 here.
+expectOut("separator after adjacent captures", `
+literal ['w Word 'n Number "-" 'u Word '[print {n}]]
+abc12-km
+literal ['m Number 'v Word "-" 'k Number '[print {k}]]
+12km-3`, "12\n3");
+expectOut("declared minus separator wins over sign", `
+struct Sprite ['nome String 'indice SNumber]
+'sprite :['nome String 'i SNumber
+  new Sprite ['nome nome 'indice i]
+]
+literal ['nome Word "-" 'indice Number '[sprite "{nome}" {indice}]]
+'a abc-5
+print a/nome
+print a/indice`, "abc\n5");
+// Same kind twice is a dead pattern, refused at
+// declaration with the reason.
+expectError("number number is a dead pattern", `
+literal ['a Number 'b Number '[print {a}]]
+print 1`, "Number followed by Number can never match");
+expectError("word word is a dead pattern", `
+literal ['a Word 'b Word '[print {a}]]
+print 1`, "Word followed by Word can never match");
+
 // A separator-only pattern (the shape true/false will
 // take in core) works through the same mechanism.
 expectOut("separator-only pattern", `

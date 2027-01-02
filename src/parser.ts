@@ -12732,6 +12732,22 @@ function literalPatternsInScope(
 // the token as the last element. An empty capture never
 // matches. Number backtracks its length so a separator
 // starting with a digit can still match.
+//
+// Adjacent captures without a separator (Perekk,
+// 2027-01-02): the number is greedy, the word is the
+// fallback. A Number next to a Word takes every digit
+// of its run and never yields one to the word, so
+// 12km is 12+km and a token of digits alone leaves the
+// word empty and does not match. A Word next to a
+// Number takes the shortest prefix that lets the greedy
+// number start, so sprite12 is sprite+12, abc12km is
+// abc+12+km and with several digit runs the first one
+// wins (a1b2c3d is a+1+b2c3d). The boundary never
+// splits a digit run, and the minus belongs to the
+// greedy number when it can (abc-5 is abc + -5); a
+// declared separator stays a separator. Number next to
+// Number and Word next to Word are dead patterns and
+// are refused at declaration.
 function matchLiteralPattern(
     pattern: LiteralPattern, text: string,
 ): Map<string, string> | undefined {
@@ -12748,7 +12764,15 @@ function matchLiteralPattern(
             const written = /^-?\d+/.exec(text.substring(pos));
             if (written === null) return false;
             const longest = written[0].length;
-            const shortest = written[0].startsWith("-") ? 2 : 1;
+            const next = elements[ei + 1];
+            // Next to a Word the number is greedy and
+            // keeps its whole run; backtracking the
+            // length is only for a separator that starts
+            // with a digit.
+            const shortest = next !== undefined
+                && next.kind === "capture"
+                ? longest
+                : written[0].startsWith("-") ? 2 : 1;
             for (let len = longest; len >= shortest; len--) {
                 captures.set(element.name,
                     text.substring(pos, pos + len));
@@ -12763,7 +12787,27 @@ function matchLiteralPattern(
             captures.set(element.name, text.substring(pos));
             return true;
         }
-        if (next.kind !== "separator") return false;
+        if (next.kind === "capture") {
+            // Word before a greedy Number: shortest
+            // prefix that lets the number start. The
+            // boundary cannot split a digit run (the
+            // digits belong to the number), nor leave
+            // the minus to the word when the number
+            // could take it as its sign.
+            for (let end = pos + 1; end < text.length; end++) {
+                const before = text[end - 1];
+                const at = text[end];
+                if (/\d/.test(at)
+                    && (/\d/.test(before) || before === "-")) {
+                    continue;
+                }
+                captures.set(element.name,
+                    text.substring(pos, end));
+                if (matchFrom(ei + 1, end)) return true;
+            }
+            captures.delete(element.name);
+            return false;
+        }
         const at = text.indexOf(next.text, pos);
         if (at <= pos) return false;
         captures.set(element.name, text.substring(pos, at));
@@ -12848,11 +12892,27 @@ function registerLiteralDeclaration(token: Token, block: Token) {
             `unexpected '${element.sourceTxt}' in the pattern`);
     }
     for (let k = 1; k < elements.length; k++) {
-        if (elements[k].kind === "capture"
-            && elements[k - 1].kind === "capture") {
-            fail(token,
-                "two captures need a separator between them");
+        const previous = elements[k - 1];
+        const current = elements[k];
+        if (previous.kind !== "capture"
+            || current.kind !== "capture"
+            || previous.capture !== current.capture) {
+            continue;
         }
+        // Adjacent captures of different kinds are the
+        // greedy-number/fallback-word rule; the same
+        // kind twice is a dead pattern: the first
+        // capture takes everything and the second is
+        // left empty, so it can never match.
+        fail(token, previous.capture === "Number"
+            ? "Number followed by Number can never match: "
+                + "the first capture takes every digit and "
+                + "the second is left empty; put a "
+                + "separator between them"
+            : "Word followed by Word can never match: "
+                + "the first capture takes everything and "
+                + "the second is left empty; put a "
+                + "separator between them");
     }
     const templateText = template.childs
         .map(child => child.sourceTxt).join(" ");
