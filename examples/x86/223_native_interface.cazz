@@ -2,8 +2,9 @@
 ; RGB24 immediate mode, the default window.
 ; A panel, a button and text redrawn on
 ; Expose and on every resize at the real
-; window size; click the button to count,
-; key or close exits.
+; window size; click the button to count; the Q key
+; or window-manager close exits (Alt
+; alone and other keys do not).
 ; Run: cazz linux compile examples/x86/223_native_interface.cazz
 ;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
@@ -50,7 +51,9 @@ while true [
       draw
     ]
   ]
-  if [key-event? ev] or [close-event? ev] [
+  if [[key-event? ev]
+        and [[event-keysym ev] = 113]]
+      or [close-event? ev] [
     loop-exit
   ]
 ]

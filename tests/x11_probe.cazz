@@ -47,6 +47,29 @@ check "create gc" gc > 0
 x11-set-wm-delete win
 check "wm delete atom inside"
   [x11-display/wm-delete] > 0
+; event-keysym on synthetic key events: the
+; evdev keycode 24 is q (keysym 113, the
+; unshifted symbol Alt-Q and Shift-Q share),
+; Alt alone (keycode 64) is not q, and a
+; click has no keysym. The demos exit on Q
+; only, so Alt must not read as q (Lorenzo).
+'q-ev new XEvent [
+  'type 2 'detail 24 'x 0 'y 0
+  'width 0 'height 0 'window 0 'atom 0 'data 0
+]
+check "event keysym q" [event-keysym q-ev] = 113
+'alt-ev new XEvent [
+  'type 2 'detail 64 'x 0 'y 0
+  'width 0 'height 0 'window 0 'atom 0 'data 0
+]
+check "event keysym alt not q"
+  [[event-keysym alt-ev] = 113] !
+'click-ev new XEvent [
+  'type 4 'detail 1 'x 0 'y 0
+  'width 0 'height 0 'window 0 'atom 0 'data 0
+]
+check "event keysym click zero"
+  [event-keysym click-ev] = 0
 x11-map-window win
 x11-set-foreground gc rgb 255 0 0
 x11-fill-rect win gc 10 10 100 50

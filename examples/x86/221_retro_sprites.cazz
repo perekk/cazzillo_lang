@@ -1,6 +1,7 @@
 ; Lores sprites demo: 64 software sprites on
 ; orbits, C64 spr* vocabulary unchanged.
-; Resize freely; key, click or close exits.
+; Resize freely; Q or close exits (Alt
+; alone and clicks do not).
 ; Run: cazz linux compile examples/x86/221_retro_sprites.cazz
 ;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
@@ -43,7 +44,7 @@ while true [
   ]
   inc t
   wait-blank
-  if [any-key?] or [mouse-click?] or
+  if [key-down? KEY_Q] or
       [close-requested?] [ loop-exit ]
 ]
 close-window

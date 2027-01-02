@@ -4,8 +4,9 @@
 ; 320x200 window -- the retro logical size, as
 ; a parameter, not a constant of the library
 ; -- with coloured rectangles, redrawn on
-; Expose, closing on any key, click or
-; window-manager close. The connection is the
+; Expose, closing on the Q key or on
+; window-manager close (Alt alone and
+; clicks do not exit). The connection is the
 ; library's singleton: no handle, no drop, an
 ; opening failure is a runtime error. Window
 ; and GC ids stay explicit, several are real
@@ -38,11 +39,12 @@ x11-set-wm-delete win
 ]
 x11-map-window win
 draw
-print "finestra aperta: tasto, click o chiusura per uscire"
+print "finestra aperta: Q o chiusura per uscire"
 while true [
   'ev get-event
   if expose-event? ev [ draw ]
-  if [key-event? ev] or [click-event? ev]
+  if [[key-event? ev]
+        and [[event-keysym ev] = 113]]
       or [close-event? ev] [ loop-exit ]
 ]
 x11-close

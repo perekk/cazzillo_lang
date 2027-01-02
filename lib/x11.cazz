@@ -126,6 +126,9 @@ struct XDisplay [
   'shm-id Number
   'shm-addr Number
   'shm-size Number
+  'keysym-xkb String
+  'keysym-core String
+  'keysym-built Number
 ]
 
 ; One event, decoded from the 32-byte packet.
@@ -168,6 +171,7 @@ struct XEvent [
   'wm-delete 0 'max-request 0 'format-bpp 0
   'format-pad 0 'xkb-opcode 0 'shm-opcode 0
   'shm-seg 0 'shm-id 0 'shm-addr 0 'shm-size 0
+  'keysym-xkb "" 'keysym-core "" 'keysym-built 0
 ]
 ; Internal: is the singleton connected?
 'x11-open? :[
@@ -543,7 +547,8 @@ struct XEvent [
     'last-error-bad 0 'wm-delete 0 'max-request 0
     'format-bpp 0 'format-pad 0 'xkb-opcode 0
     'shm-opcode 0 'shm-seg 0 'shm-id 0
-    'shm-addr 0 'shm-size 0
+    'shm-addr 0 'shm-size 0 'keysym-xkb ""
+    'keysym-core "" 'keysym-built 0
   ]
   'host x11-display-host
   'sock either [host = ""] or [host = "unix"] or
@@ -1579,3 +1584,75 @@ struct XEvent [
 'expose-event? :['ev XEvent [ev/type] = 12 ]
 'resize-event? :['ev XEvent [ev/type] = 22 ]
 'motion-event? :['ev XEvent [ev/type] = 6 ]
+; The keysym of a key event: the unshifted
+; group-1 symbol, so 113 is q with Alt, Shift
+; or neither, and Alt alone (65513/65514) is
+; not q. ev/detail is the hardware keycode,
+; layout dependent, so the library resolves
+; it through the server keymap, XKB GetMap
+; first, core GetKeyboardMapping second,
+; cached in the display after the first key
+; event and reset at every open. 0 when the
+; event is not a key press, or the server
+; reports no keymap for that keycode
+; (declared, like a lores key with no keysym
+; on this layout reading never down).
+'x11-build-keysym-map :[
+  if [x11-display/keysym-built] = 0 [
+    x11-display/keysym-xkb: x11-xkb-get-map
+    'xkb-valid false
+    if [x11-display/keysym-xkb] # >= 40 [
+      if [x11-get [x11-display/keysym-xkb] 18 2]
+          > 0 [
+        xkb-valid: true
+      ]
+    ]
+    if xkb-valid ! [
+      x11-display/keysym-core:
+        x11-get-keyboard-mapping
+    ]
+    x11-display/keysym-built: 1
+  ]
+]
+'event-keysym :['ev XEvent
+  'sym 0
+  if key-event? ev [
+    x11-build-keysym-map
+    'code ev/detail
+    either [x11-display/keysym-xkb] # >= 40 [
+      'reply x11-display/keysym-xkb
+      'first [peek [reply !addr + 17]] !n
+      'total x11-get reply 18 2
+      'nkeys [peek [reply !addr + 20]] !n
+      if [40 + nkeys * 8 + total * 4 <= reply #]
+          and [code >= first]
+          and [code < first + nkeys] [
+        'off 40
+        'idx 0
+        while idx < code - first [
+          'nsyms x11-get reply off + 6 2
+          off: off + 8 + nsyms * 4
+          inc idx
+        ]
+        if [x11-get reply off + 6 2] > 0 [
+          sym: x11-get reply off + 8 4
+        ]
+      ]
+    ] [
+      'reply x11-display/keysym-core
+      if reply # >= 32 [
+        'per [peek [reply !addr + 1]] !n
+        'count [x11-display/max-keycode]
+          - [x11-display/min-keycode] + 1
+        if [reply # >= 32 + count * per * 4]
+            and [code >= [x11-display/min-keycode]]
+            and [code <= [x11-display/max-keycode]] [
+          sym: x11-get reply
+            32 + [code - [x11-display/min-keycode]]
+              * per * 4 4
+        ]
+      ]
+    ]
+  ]
+  sym
+]

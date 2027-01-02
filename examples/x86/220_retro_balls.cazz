@@ -1,8 +1,9 @@
 ; Lores balls demo: bouncing balls in the
 ; 320x200 logical framebuffer, C64 graphics
 ; vocabulary unchanged. The window is a
-; singleton, present is hidden in wait-blank,
-; fresh input state exits the loop.
+; singleton, present is hidden in wait-blank;
+; the Q key or window-manager close exits
+; (Alt alone and clicks do not).
 ; Run: cazz linux compile examples/x86/220_retro_balls.cazz
 ;   (or cazz freebsd compile, same source)
 include "lib/std.cazz"
@@ -26,7 +27,7 @@ while true [
   x: x + vx y: y + vy
   if [x < 16] or [x > 304] [ vx: 0 - vx ]
   if [y < 28] or [y > 184] [ vy: 0 - vy ]
-  if [any-key?] or [mouse-click?] or
+  if [key-down? KEY_Q] or
       [close-requested?] [ loop-exit ]
 ]
 close-window
