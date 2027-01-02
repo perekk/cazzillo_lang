@@ -15437,6 +15437,13 @@ type ReferenceHooks = {
     // scope (appended definitions, overload copies)
     // instead of the ancestor context it carries.
     resolve?: (token: Token, name: string) => VarDefinitionSpec | undefined,
+    // Final program only: references inside a macro or
+    // macro-helper (wordParam) body executed at compile
+    // time, while the macro expanded; they keep no
+    // runtime definition alive. The expansion walk
+    // leaves this unset, because there the simulator is
+    // about to execute those bodies.
+    skipMacroBodies?: boolean,
 };
 
 function scanSimReferences(token: Token, hooks: ReferenceHooks, visited: Set<VarDefinitionSpec>) {
@@ -15468,13 +15475,27 @@ function scanSimReferences(token: Token, hooks: ReferenceHooks, visited: Set<Var
 // and the one compiled pattern serves every scan.
 const ASM_WORD_REFERENCE = /[\!\&](\w+)\b/m;
 
+// A definition statement whose body only ever ran at
+// compile time: a macro (asm macros excluded, their
+// template names runtime labels) or a macro helper
+// (wordParam signature, called while a macro expands).
+// Code generation emits no runtime body for either.
+function isCompileTimeDefinition(token: Token): boolean {
+    if (token.type !== "lit_word") return false;
+    const sig = token.functionSignature;
+    return sig !== undefined
+        && ((sig.isMacro === true && !sig.asmMacro)
+            || sig.wordParam !== undefined);
+}
+
 function countReferences(token: Token, hooks: ReferenceHooks, parent?: Token) {
     // Hook fields resolved once here, not probed on the
     // hooks object per token of the walk (1.72M tokens
     // over the DCE plans of the x11 compile).
     countReferencesInner(token, parent, hooks,
         hooks.reference, hooks.resolve, hooks.enter,
-        hooks.exit, hooks.context, hooks.castSyntax);
+        hooks.exit, hooks.context, hooks.castSyntax,
+        hooks.skipMacroBodies === true, 0);
 }
 
 function countReferencesInner(
@@ -15486,6 +15507,8 @@ function countReferencesInner(
     exitHook: ReferenceHooks["exit"],
     contextHook: ReferenceHooks["context"],
     castSyntaxHook: ReferenceHooks["castSyntax"],
+    skipMacroBodies: boolean,
+    macroDepth: number,
 ) {
     enter?.(token, parent);
     try {
@@ -15552,7 +15575,22 @@ function countReferencesInner(
             // definition (and its initializer) alive.
             const isForeachBinder = foreachBinderIndices >= 0
                 && i >= 1 && i <= foreachBinderIndices;
-            if (!isWordCapture && !isForeachBinder && (childType === "word"
+            // The field name after the path slash is a
+            // literal component, never a variable: counting
+            // it kept a same-named definition alive (the
+            // mouse-x accessor survived on the Retro
+            // struct's mouse-x field). The other name
+            // scans already skip this position.
+            const isFieldName = (token.type === "arrow"
+                || token.type === "set_arrow") && i === 1;
+            // Inside a macro or macro-helper body on the
+            // final program, references executed at compile
+            // time and keep nothing runtime alive.
+            const childMacroDepth = macroDepth
+                + (skipMacroBodies && isCompileTimeDefinition(token) ? 1 : 0);
+            const inMacroBody = childMacroDepth > 0;
+            if (!isWordCapture && !isForeachBinder && !isFieldName
+                && !inMacroBody && (childType === "word"
                 || childType === "set_word"
                 || (childType === "literal" && child.out?.[0] === "word" && !parentIsStruct)
             )) {
@@ -15560,7 +15598,7 @@ function countReferencesInner(
                 if (def) reference(def, child);
             }
 
-            if (childType === "word_block" || childType === "array_block") {
+            if (!inMacroBody && (childType === "word_block" || childType === "array_block")) {
                 for (let i = 0; i < child.childs.length; i++) {
                     const wordToken = child.childs[i];
                     if (wordToken.txt.includes("{")) {
@@ -15591,7 +15629,7 @@ function countReferencesInner(
             // quoted blocks in its elements count, so a
             // captured body reading {campi} keeps that
             // definition alive for the expansion.
-            if (childType === "cast_syntax") {
+            if (childType === "cast_syntax" && !inMacroBody) {
                 castSyntaxHook?.(child);
                 // A !syntax template is grouped during the
                 // expansion, so the names it writes are real
@@ -15602,8 +15640,8 @@ function countReferencesInner(
                 // {var} names count as in a quoted block.
                 scanCastSyntaxReferences(child, hooks);
             } else if (childType === "syntax_block") {
-                scanSyntaxInterpolations(child, hooks);
-            } else if (childType !== "word_block") {
+                if (!inMacroBody) scanSyntaxInterpolations(child, hooks);
+            } else if (childType !== "word_block" && !isFieldName) {
                 // A childless token with no subtree to walk
                 // is not recursed into (see the enter/exit
                 // contract on ReferenceHooks): the walk
@@ -15624,7 +15662,7 @@ function countReferencesInner(
                             || childType === "ref_block"
                             || childType === "prog"
                             || childType === "array_block"))) {
-                    countReferencesInner(child, token, hooks, reference, resolve, enter, exitHook, contextHook, castSyntaxHook);
+                    countReferencesInner(child, token, hooks, reference, resolve, enter, exitHook, contextHook, castSyntaxHook, skipMacroBodies, childMacroDepth);
                 }
             }
         }
@@ -15733,6 +15771,7 @@ export function checkForUnusedCode(
         countReferences(token, {
             reference: (def, refToken) => { def.reference.push(refToken); },
             resolve,
+            skipMacroBodies: deadInitializersEvaluate,
             simVisited: simReferencedDefs,
             context: (context) => {
                 for (const def of Object.values(context.varsDefinition)) {
@@ -15762,6 +15801,11 @@ export function checkForUnusedCode(
             || token.type === "syntax_block" || token.simBody
             || token.type === "literal_decl"
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
+        // A macro or macro-helper body on the final
+        // program already ran at compile time; its
+        // parameters and locals are not runtime
+        // definitions to prune (or to warn about).
+        if (deadInitializersEvaluate && isCompileTimeDefinition(token)) return 0;
         let ret = 0;
         // depth first
         for (let i = token.childs.length - 1; i >= 0; i--) {
@@ -15845,6 +15889,7 @@ export function checkForUnusedCode(
             || token.type === "syntax_block" || token.simBody
             || token.type === "literal_decl"
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
+        if (deadInitializersEvaluate && isCompileTimeDefinition(token)) return 0;
         // Only a block-like token owns the context whose
         // definitions this pass may drop. A word token in a
         // macro expansion program still carries its caller
