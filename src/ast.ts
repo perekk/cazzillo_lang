@@ -33,7 +33,7 @@ export type TokenType = "literal" | "plus" | "minus" | "mult" | "div" | "mod" | 
     "poke" | "peek" | "cast_byte" | "cast_number" | "cast_string" | "cast_word" | "cast_syntax" | "cast_bool" | "cast_long" | "cast_sbyte" | "cast_snumber" | "cast_slong" | "cast_2long" | "cast_s2long" | "cast_derived" | "number" | "string" | "word_type" | "syntax_type" |
     "byte" | "bool" | "long" | "sbyte" | "snumber" | "slong" | "2long" | "s2long" | "addr" | "str_join" | "lenght" | "prog" | "inc" | "dec" | "struct" | "derive" | "arrow" | "set_arrow" | "new" | "record" |
     "array" | "array_type" | "rom_array" | "rom_array_type" | "at" | "change" | "include" | "return" | "asm" |
-    "error" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
+    "error" | "literal_decl" | "gensym" | "any" | "postfix" | "infix" | "prefix" | "priority" | "naked" | "sim" | "inline" | "noinline" | "group"
 
 export type InstructionPosition = "prefix" | "infix" | "postfix";
 
@@ -469,6 +469,15 @@ export type Token = {
     // loop's labels). Reallocated on every emission of
     // the node, so classic/zp copies never share labels.
     loopJumpLabels?: { start: string, end: string, step: string },
+    // Marks the unquoted block of a literal declaration:
+    // its childs are the pattern and the quoted template,
+    // read by the parser when the declaration registers,
+    // never grouped as code.
+    literalPatternBlock?: boolean,
+    // Ancestry of literal expansions that produced this
+    // token, as pattern+text keys: a token whose own
+    // expansion would repeat a key is a rewrite cycle.
+    literalChain?: string[],
 };
 
 // Does this loop's body contain a loop-exit / loop-next
@@ -745,9 +754,43 @@ export function isMacroSignature(signature: FunctionSignature | undefined): bool
     return signature?.isMacro === true || signature?.asmMacro === true;
 }
 
+// A declarative literal (Perekk, 2027-01-02): a macro
+// inside a single token. A library registers a pattern
+// over the characters of an attached unknown word --
+// captures (Number: written integer text with optional
+// minus, Word: everything up to the next separator) and
+// quoted separators -- plus a flat Word template with
+// {name} interpolation. The first syntactic match in
+// priority/registration order wins and its validation
+// (the internal macro the template calls) is definitive.
+// The pattern lives in the context where the declaration
+// is written, like a derive type, so registration is
+// sequential and a snapshot of the context carries it.
+export type LiteralPatternElement =
+    | { kind: "capture", name: string, capture: "Number" | "Word" }
+    | { kind: "separator", text: string };
+export type LiteralPattern = {
+    priority: number,
+    // Registration order within the compilation, the
+    // tie-break at equal priority.
+    order: number,
+    loc: Location,
+    elements: LiteralPatternElement[],
+    // The quoted template block token, flat childs.
+    template: Token,
+    // Pattern as written, for diagnostics and for the
+    // duplicate-declaration check (binder names aside).
+    patternText: string,
+    templateText: string,
+};
+
 export type Context = {
     element: Token | undefined,
     varsDefinition: Record<string, VarDefinitionSpec>,
+    // Literal patterns declared in this context, in
+    // registration order. Shared copy-on-write by cloned
+    // contexts, exactly like varsDefinition.
+    literalPatterns?: LiteralPattern[],
     parent: Context | undefined,
     level: number,
     // DCE occurrence stamp: this context's integer id in
@@ -788,6 +831,26 @@ export function cowVarsDefinition(
         context.varsDefinition = { ...context.varsDefinition };
     }
     return context.varsDefinition;
+}
+
+const sharedLiteralPatterns = new WeakSet<object>();
+
+export function shareLiteralPatterns(
+    patterns: LiteralPattern[] | undefined,
+): LiteralPattern[] | undefined {
+    if (patterns !== undefined) sharedLiteralPatterns.add(patterns);
+    return patterns;
+}
+
+export function cowLiteralPatterns(
+    context: Context,
+): LiteralPattern[] {
+    if (context.literalPatterns === undefined) {
+        context.literalPatterns = [];
+    } else if (sharedLiteralPatterns.has(context.literalPatterns)) {
+        context.literalPatterns = [...context.literalPatterns];
+    }
+    return context.literalPatterns;
 }
 
 // Same clone-on-write for a function spec's signature
@@ -1927,6 +1990,13 @@ export type CompilerState = {
     gensymIndex: number;
     macroExpansionIndex: number;
     macroGroupIndex: number;
+    // Declarative literals: registration counter (the
+    // tie-break order stored on each pattern) and whether
+    // any pattern is registered in this compilation, the
+    // gate that keeps unknown-word handling exactly as
+    // before in programs without literals.
+    literalRegistrationIndex: number;
+    literalPatternsDefined: boolean;
     // Wall time spent inside macro expansion (doMacro and
     // asm-macro expansion), accumulated at the outermost
     // expansion only so nested expansions are not counted
@@ -2351,6 +2421,8 @@ export const S: CompilerState = {
     // metadata so provenance can tell expansions apart.
     macroExpansionIndex: 0,
     macroGroupIndex: 0,
+    literalRegistrationIndex: 0,
+    literalPatternsDefined: false,
     macroExpansionMs: 0,
     macroExpansionDepth: 0,
     multiPostfixDefined: false,
@@ -2655,6 +2727,8 @@ export function resetCompilerState() {
     S.gensymIndex = 0;
     S.macroExpansionIndex = 0;
     S.macroGroupIndex = 0;
+    S.literalRegistrationIndex = 0;
+    S.literalPatternsDefined = false;
     S.macroExpansionMs = 0;
     S.macroExpansionDepth = 0;
     S.progressFiles = new Map();

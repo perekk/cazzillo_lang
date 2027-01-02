@@ -3511,6 +3511,8 @@ function compileNode(token: Token): Assembly {
             return [`; struct '${token.childs[0]?.txt}' declared`];
         case "derive":
             return [`; derived type '${token.childs[0]?.txt}' declared`];
+        case "literal_decl":
+            return [`; literal pattern declared`];
         case "cast_derived":
             return compileNode(token.childs[0]);
         case "lit_word": {

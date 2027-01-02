@@ -2893,6 +2893,46 @@ export function createVocabulary(): Vocabulary {
             sim: () => { },
             simPreludeChild: () => false,
         },
+        "literal_decl": {
+            // literal [ pattern '[template] ]: a
+            // declarative literal, a macro inside a single
+            // token (Perekk, 2027-01-02). The unquoted
+            // block holds the pattern -- captures
+            // ('giorno Number, 'base Word) and quoted
+            // separators, an optional leading priority --
+            // and the quoted template spliced in place of
+            // a matching unknown word. Registration,
+            // matching and expansion live in the parser;
+            // the block is pattern text, never grouped as
+            // code, and the declaration itself produces
+            // no code, like struct and derive.
+            txt: "literal",
+            expectedArity: 1,
+            expectedArityOut: 0,
+            grabFromStack: false,
+            position: "prefix",
+            priority: 90,
+            userFunction: false,
+            ins: token => {
+                assertChildNumber(token, 1);
+                if (!token.childs[0].literalPatternBlock) {
+                    logError(token.loc, `literal expects an unquoted block with the pattern and the quoted template: literal ['giorno Number "-" 'mese Number '[date {giorno} {mese}]]`);
+                    exit();
+                }
+                return ["void"];
+            },
+            out: () => "void",
+            preprocessTokens: (ast, _vocabulary) => {
+                const block = ast[1];
+                if (block === undefined || block.type !== "block") {
+                    logError(ast[0].loc, `literal expects an unquoted block with the pattern and the quoted template: literal ['giorno Number "-" 'mese Number '[date {giorno} {mese}]]`);
+                    exit();
+                }
+                block.literalPatternBlock = true;
+            },
+            sim: () => { },
+            simPreludeChild: () => false,
+        },
         "cast_derived": {
             // !Nome wraps a base value into the derived
             // type, !Base unwraps it back. Both casts are

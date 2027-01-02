@@ -4495,6 +4495,10 @@ export const emitters6502: Record<TokenType, Emitter> = {
         childPrelude: (_token, _n) => undefined,
         emit: () => [],
     },
+    "literal_decl": {
+        childPrelude: (_token, _n) => undefined,
+        emit: () => [],
+    },
     "cast_derived": {
         // Identity: the representation is already on the
         // stack in the base layout.

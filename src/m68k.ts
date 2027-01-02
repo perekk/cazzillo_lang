@@ -5413,6 +5413,7 @@ export const emittersM68k: Record<TokenType, M68kEmitter> = {
     "change": changeEmitter(),
     "struct": structEmitter(),
     "derive": { emit: () => [] },
+    "literal_decl": { childPrelude: () => undefined, emit: () => [] },
     "cast_derived": { emit: () => [] },
     "new": newEmitter(),
     "record": recordEmitter(),

@@ -7,7 +7,7 @@
 // facade. See docs/refactor-plan.md, stages 5 and 6.
 
 import {
-    S, adaptArrayLiteralElements, cowFunctionSpec, cowSignatures, cowVarsDefinition, shareSignatures, shareVarsDefinition, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
+    S, adaptArrayLiteralElements, cowFunctionSpec, cowLiteralPatterns, cowSignatures, cowVarsDefinition, shareLiteralPatterns, shareSignatures, shareVarsDefinition, areTypesEqual, assertChildNumber, CAZZILLO_VERSION, CazzilloCompileError, containsSyntaxType, DERIVED_BASES, definitionKey, dumpAst, exit,
     findSuitableSignature, getAsmSignature, getLastTokenBlock, getReturnTypeOfAWord, givenTypeOfAWord,
     getVarNamesInText, getWordDefinition,
     humanReadableToken, humanReadableType, isABlock, isArraySyntaxType, isDefinitionAlias, isNumericValueType,
@@ -18,7 +18,7 @@ import {
 import type {
     AST, CaxxDelta, CaxxPending, CaxxScopeCheckpoint, CazzilloDiagnostic, CompileProgress, Context, ExpansionClonePlan, ExpansionDceNode, ExpansionDcePlan, ExpansionScopeNode, ExpansionSnapshotPlan, FunctionSignature,
     InstructionPosition, Location, MacroExpansionResult, MacroTraceFrame, MacroUnknownGuard, SimEnvironment, Target,
-    Token, TokenType,
+    LiteralPattern, Token, TokenType,
     ValueType, VarDefinitionDerived, VarDefinitionFunction, VarDefinitionSpec, VarDefinitionStruct, VarDefinitionValue,
     Vocabulary,
 } from "./ast.ts";
@@ -1730,7 +1730,17 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
         }
         const fields = parts.slice(1);
         for (const field of fields) {
-            if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(field)) {
+            if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(field)
+                && !/^\{[A-Za-z_][A-Za-z0-9_-]*\}$/.test(field)) {
+                // A number-shaped component (3/4, -3/4)
+                // is not a field path at all: the whole
+                // attached form is one word, which a
+                // declarative literal may claim at
+                // grouping (a fraction pattern) and which
+                // is otherwise an unknown word there.
+                if (/^-?\d+$/.test(field.replace(/:$/, ""))) {
+                    return pushSingleToken(tokenText, colStart);
+                }
                 logError(loc, `'${tokenText}': '${field}' is not a literal field name; the component after / is the field as written, never a variable or a string`);
                 exit();
             }
@@ -1941,6 +1951,7 @@ function tokenizer(source: string, filename: string, vocabulary: Vocabulary, exe
 const CAXX_COUNTERS = [
     "macroExpansionIndex", "gensymIndex", "macroGroupIndex",
     "contextIdIndex", "foreachSiteIndex", "functionIndex",
+    "literalRegistrationIndex",
 ] as const;
 
 type CaxxCounters = Record<string, number>;
@@ -2389,7 +2400,8 @@ function buildCaxxSnapshotGraph(
     const prefixStatements = prog.childs;
     for (const statement of prefixStatements) {
         if (statement.type !== "lit_word" && statement.type !== "struct"
-            && statement.type !== "derive") {
+            && statement.type !== "derive"
+            && statement.type !== "literal_decl") {
             throw new Error(
                 `caxx: library prefix statement is ${statement.type}, not a definition`);
         }
@@ -2715,7 +2727,8 @@ function restoreCaxxSnapshot(
     }
     for (const statement of snapshot.prog.childs) {
         if (statement.type !== "lit_word" && statement.type !== "struct"
-            && statement.type !== "derive") {
+            && statement.type !== "derive"
+            && statement.type !== "literal_decl") {
             throw new Error("caxx: snapshot prefix is not definitions");
         }
     }
@@ -2760,6 +2773,9 @@ function restoreCaxxSnapshot(
         S.contextIds.set(context, id);
     }
     caxxWriteCounters(snapshot.counters);
+    if (S.literalRegistrationIndex > 0) {
+        S.literalPatternsDefined = true;
+    }
     S.multiPostfixDefined = snapshot.multiPostfixDefined;
     S.macroTransportedReads = [...snapshot.transportedReads];
     unionRegistry.clear();
@@ -3442,7 +3458,8 @@ function restoreCaxxFile(
     }
     for (const statement of snapshot.prog.childs) {
         if (statement.type !== "lit_word" && statement.type !== "struct"
-            && statement.type !== "derive") {
+            && statement.type !== "derive"
+            && statement.type !== "literal_decl") {
             throw new Error("caxx: file snapshot is not definitions");
         }
     }
@@ -3459,6 +3476,9 @@ function restoreCaxxFile(
     }
     S.parameterDefaultCache = new WeakMap(snapshot.parameterDefaults);
     caxxWriteCounters(snapshot.counters);
+    if (S.literalRegistrationIndex > 0) {
+        S.literalPatternsDefined = true;
+    }
     S.multiPostfixDefined = snapshot.multiPostfixDefined;
     S.macroTransportedReads = [...snapshot.transportedReads];
     unionRegistry.clear();
@@ -3663,7 +3683,8 @@ function tryCaxxChain(
                     for (const statement of stage.childs) {
                         if (statement.type !== "lit_word"
                             && statement.type !== "struct"
-                            && statement.type !== "derive") {
+                            && statement.type !== "derive"
+                            && statement.type !== "literal_decl") {
                             throw new Error(
                                 `caxx: chain link ${link.path} statement`
                                 + ` is ${statement.type}, not a definition`);
@@ -4241,6 +4262,8 @@ function cloneSyntaxToken(
             parent: cloneContext(context.parent),
             element: undefined,
             varsDefinition: {},
+            literalPatterns: shareLiteralPatterns(
+                context.literalPatterns),
             level: context.level,
         };
         contextClones.set(context, cloned);
@@ -4597,6 +4620,8 @@ function cloneExpansionProgram(
             parent: undefined,
             element: undefined,
             varsDefinition: shareVarsDefinition(source.varsDefinition),
+            literalPatterns: shareLiteralPatterns(
+                source.literalPatterns),
             level: source.level,
         };
         contexts[i] = context;
@@ -5975,6 +6000,8 @@ function buildSyntaxTemplate(
                         ? undefined : mapContext(ctx.parent),
                     element: ctx.element,
                     varsDefinition: shareVarsDefinition(ctx.varsDefinition),
+                    literalPatterns: shareLiteralPatterns(
+                        ctx.literalPatterns),
                     level: ctx.level,
                 };
                 mapped.set(ctx, clone);
@@ -6614,7 +6641,7 @@ const sequencePartitions = new WeakMap<
 
 function isExpansionDefinition(token: Token): boolean {
     return (token.type === "lit_word" || token.type === "struct"
-        || token.type === "derive")
+        || token.type === "derive" || token.type === "literal_decl")
         && (!token.txt.startsWith("__g")
             || token.childs[0]?.type === "ref_block");
 }
@@ -7809,6 +7836,27 @@ function doMacroInner(vocabulary: Vocabulary, sequence: AST, macroCall: Token): 
         for (const token of freeReferences) {
             const name = token.txt;
             if (name.startsWith("__")) continue;
+            // A declarative literal written in the template
+            // resolves where the expansion lands, not
+            // where the macro was written: when a pattern
+            // registered at the call site claims the word,
+            // it is not a free reference. When none does
+            // and the word is not a plain name either, it
+            // is the unknown word it would be written
+            // there, reported at the call.
+            if (getWordDefinition(macroCall.context, name)
+                === undefined
+                && literalMatchesInScope(
+                    macroCall.context, token.sourceTxt)) {
+                continue;
+            }
+            if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)
+                && getWordDefinition(macroCall.context, name)
+                    === undefined) {
+                logError(macroCall.loc,
+                    `unknown word '${token.sourceTxt}'`);
+                exit();
+            }
             let ownerContext: Context | undefined = definitionContext;
             while (ownerContext !== undefined
                 && ownerContext.varsDefinition[name] === undefined) {
@@ -10747,6 +10795,9 @@ function multByOne(token: Token, x: Token): boolean {
 }
 
 function optimize(token: Token) {
+    // A literal declaration's pattern and template are
+    // data; the expansion is optimised where it lands.
+    if (token.type === "literal_decl") return;
     switch (token.type) {
         case "plus":
         case "minus":
@@ -11053,6 +11104,7 @@ export function typeCheck(token: Token, vocabulary: Vocabulary) {
     // they could be a function with lower priority not grouped and checked yet
     if (token.type !== "word_block" && token.type !== "syntax_block"
         && token.type !== "cast_syntax"
+        && token.type !== "literal_decl" && !token.literalPatternBlock
         && !(token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) {
         for (let i = 0; i < token.childs.length; i++) {
             typeCheck(token.childs[i], vocabulary);
@@ -12607,6 +12659,336 @@ const isBlockElement = (token: Token | undefined) =>
         || token.type === "record" || token.type === "array_block"
         || token.type === "group");
 
+
+// ---------------------------------------------------------------------------
+// Declarative literals (Perekk, 2027-01-02, slice 1: the
+// mechanism). A literal is a macro inside a single token:
+// an attached unknown word (25-12-2026) is offered to the
+// patterns registered in scope before the unknown-word
+// error, and a defined word always wins. The declaration
+// is literal plus an unquoted block -- optional priority,
+// captures ('giorno Number, 'base Word) and quoted
+// separators, then the quoted template. Registration is
+// sequential: the pattern enters the context registry
+// when the grouping scan reaches the declaration, so a
+// use before it is an unknown word, while a literal in a
+// macro template resolves where the expansion lands (the
+// expansion tokens regroup in the caller context and the
+// scan offers them there). Resolution is a list tried in
+// priority then registration order; the first syntactic
+// match wins and its validation -- the internal macro
+// the template calls, rejecting through the error word --
+// is definitive, with no fallthrough to later patterns.
+// Expansion is purely syntactic: captures are pieces of
+// token text, {name} splices the piece, {name #} its
+// written length, and the substituted tokens are
+// re-tokenised and regrouped from the start, so a/b/c
+// through a path pattern becomes a -> b -> c by repeated
+// expansion and a capture that is itself a literal form
+// expands in turn. A rewrite that repeats a pattern+text
+// pair, or nests past the depth cap, is a clear error,
+// never a hung compiler.
+
+const LITERAL_DEFAULT_PRIORITY = 50;
+const LITERAL_EXPANSION_DEPTH_CAP = 64;
+
+// Patterns visible from a context, in resolution order.
+// Cached per context against the registration counter:
+// registering anywhere bumps the counter and every cache
+// rebuilds on next use, which keeps the common case (no
+// literal declared in the program) behind the
+// literalPatternsDefined gate in the scan.
+const literalPatternsCache = new WeakMap<Context,
+    { version: number, patterns: LiteralPattern[] }>();
+function literalPatternsInScope(
+    context: Context | undefined,
+): LiteralPattern[] {
+    if (context === undefined) return [];
+    const cached = literalPatternsCache.get(context);
+    if (cached !== undefined
+        && cached.version === S.literalRegistrationIndex) {
+        return cached.patterns;
+    }
+    const patterns: LiteralPattern[] = [];
+    for (let ctx: Context | undefined = context;
+        ctx !== undefined; ctx = ctx.parent) {
+        if (ctx.literalPatterns !== undefined) {
+            patterns.push(...ctx.literalPatterns);
+        }
+    }
+    patterns.sort((a, b) =>
+        b.priority - a.priority || a.order - b.order);
+    literalPatternsCache.set(context, {
+        version: S.literalRegistrationIndex, patterns,
+    });
+    return patterns;
+}
+
+// Match one pattern against a whole token text. Number
+// is written integer text with optional minus (sign and
+// positivity are the library's validation, not the
+// pattern's); Word is everything up to the first
+// occurrence of the following separator, or the rest of
+// the token as the last element. An empty capture never
+// matches. Number backtracks its length so a separator
+// starting with a digit can still match.
+function matchLiteralPattern(
+    pattern: LiteralPattern, text: string,
+): Map<string, string> | undefined {
+    const elements = pattern.elements;
+    const captures = new Map<string, string>();
+    const matchFrom = (ei: number, pos: number): boolean => {
+        if (ei === elements.length) return pos === text.length;
+        const element = elements[ei];
+        if (element.kind === "separator") {
+            return text.startsWith(element.text, pos)
+                && matchFrom(ei + 1, pos + element.text.length);
+        }
+        if (element.capture === "Number") {
+            const written = /^-?\d+/.exec(text.substring(pos));
+            if (written === null) return false;
+            const longest = written[0].length;
+            const shortest = written[0].startsWith("-") ? 2 : 1;
+            for (let len = longest; len >= shortest; len--) {
+                captures.set(element.name,
+                    text.substring(pos, pos + len));
+                if (matchFrom(ei + 1, pos + len)) return true;
+            }
+            captures.delete(element.name);
+            return false;
+        }
+        const next = elements[ei + 1];
+        if (next === undefined) {
+            if (pos >= text.length) return false;
+            captures.set(element.name, text.substring(pos));
+            return true;
+        }
+        if (next.kind !== "separator") return false;
+        const at = text.indexOf(next.text, pos);
+        if (at <= pos) return false;
+        captures.set(element.name, text.substring(pos, at));
+        if (matchFrom(ei + 2, at + next.text.length)) return true;
+        captures.delete(element.name);
+        return false;
+    };
+    return matchFrom(0, 0) ? captures : undefined;
+}
+
+function literalPatternDisplay(pattern: LiteralPattern): string {
+    return pattern.elements.map(element =>
+        element.kind === "separator"
+            ? JSON.stringify(element.text)
+            : `'${element.name} ${element.capture}`).join(" ");
+}
+
+// Parse and register one declaration. The block childs
+// are flat pattern tokens plus the quoted template; they
+// are never grouped as code. Re-registering the very
+// same declaration (an expansion-scope template clone or
+// a snapshot restore regrouping it) is a no-op; a
+// different declaration with the same pattern at the
+// same priority is an error naming both, like a
+// signature collision, and a different priority is
+// explicit shadowing.
+function registerLiteralDeclaration(token: Token, block: Token) {
+    const form = `literal ['giorno Number "-" 'mese Number '[date {giorno} {mese}]]`;
+    const fail = (at: Token, message: string): never => {
+        logError(at.loc, `literal: ${message}; the form is ${form}`);
+        exit();
+    };
+    const childs = block.childs;
+    let i = 0;
+    let priority = LITERAL_DEFAULT_PRIORITY;
+    if (childs[0]?.type === "priority") {
+        const value = childs[1];
+        if (value === undefined || value.type !== "literal"
+            || !/^-?\d+$/.test(value.txt)) {
+            fail(childs[0], "priority expects an integer");
+        }
+        priority = parseInt(value.txt, 10);
+        i = 2;
+    }
+    const template = childs[childs.length - 1];
+    if (template === undefined || template.type !== "word_block"
+        || childs.length - i < 2) {
+        fail(token, "expected a pattern and a quoted template");
+    }
+    const elements: LiteralPattern["elements"] = [];
+    const binderNames = new Set<string>();
+    for (; i < childs.length - 1; i++) {
+        const element = childs[i];
+        if (element.type === "literal"
+            && element.internalValueType === "string") {
+            if (element.txt === "") {
+                fail(element, "a separator cannot be empty");
+            }
+            elements.push({ kind: "separator", text: element.txt });
+            continue;
+        }
+        if (element.type === "lit_word") {
+            const capture = childs[i + 1];
+            if (capture === undefined
+                || (capture.txt !== "Number" && capture.txt !== "Word")
+                || i + 1 >= childs.length - 1) {
+                fail(element,
+                    `capture '${element.txt}' expects Number or Word`);
+            }
+            if (binderNames.has(element.txt)) {
+                fail(element, `capture '${element.txt}' is declared twice`);
+            }
+            binderNames.add(element.txt);
+            elements.push({
+                kind: "capture", name: element.txt,
+                capture: capture.txt as "Number" | "Word",
+            });
+            i++;
+            continue;
+        }
+        fail(element,
+            `unexpected '${element.sourceTxt}' in the pattern`);
+    }
+    for (let k = 1; k < elements.length; k++) {
+        if (elements[k].kind === "capture"
+            && elements[k - 1].kind === "capture") {
+            fail(token,
+                "two captures need a separator between them");
+        }
+    }
+    const templateText = template.childs
+        .map(child => child.sourceTxt).join(" ");
+    for (const child of template.childs) {
+        for (const name of getVarNamesInText(child.txt)) {
+            if (!binderNames.has(name)) {
+                fail(child,
+                    `the template interpolates {${name}}, which is not a capture of the pattern`);
+            }
+        }
+    }
+    const patternText = elements.map(element =>
+        element.kind === "separator"
+            ? JSON.stringify(element.text)
+            : element.capture).join(" ");
+    const context = token.context;
+    if (context === undefined) return;
+    for (const existing of literalPatternsInScope(context)) {
+        if (existing.priority !== priority
+            || existing.patternText !== patternText) continue;
+        if (existing.loc.filename === token.loc.filename
+            && existing.loc.row === token.loc.row
+            && existing.loc.col === token.loc.col
+            && existing.templateText === templateText) {
+            return; // the same declaration, regrouped
+        }
+        logError(token.loc,
+            `literal pattern ${literalPatternDisplay({ elements } as LiteralPattern)} at priority ${priority} is already declared at ${existing.loc.filename}:${existing.loc.row}:${existing.loc.col}; the same pattern at the same priority is a collision, give one declaration a different priority to shadow explicitly`);
+        exit();
+    }
+    cowLiteralPatterns(context).push({
+        priority,
+        order: S.literalRegistrationIndex++,
+        loc: token.loc,
+        elements,
+        template,
+        patternText,
+        templateText,
+    });
+    S.literalPatternsDefined = true;
+}
+
+// Expand one unknown word token through the first
+// matching pattern, or return undefined when none
+// matches (the unknown-word error then stands). The
+// template is substituted textually -- {name} the
+// capture piece, {name #} or {name#} its written length
+// -- re-tokenised and regrouped in the token's context,
+// exactly where the word was written or landed.
+function expandLiteralToken(
+    token: Token, vocabulary: Vocabulary,
+): Token[] | undefined {
+    const text = token.sourceTxt;
+    for (const pattern of literalPatternsInScope(token.context)) {
+        const captures = matchLiteralPattern(pattern, text);
+        if (captures === undefined) continue;
+        const key = pattern.order + "\0" + text;
+        const chain = token.literalChain ?? [];
+        if (chain.includes(key)
+            || chain.length >= LITERAL_EXPANSION_DEPTH_CAP) {
+            logError(token.loc,
+                `literal expansion cycle: '${text}' rewrites itself through the pattern ${literalPatternDisplay(pattern)} declared at ${pattern.loc.filename}:${pattern.loc.row}:${pattern.loc.col}`);
+            exit();
+        }
+        const pieces: { text: string, child: Token }[] = [];
+        const templateChilds = pattern.template.childs;
+        for (let i = 0; i < templateChilds.length; i++) {
+            const child = templateChilds[i];
+            const exact = /^\{([A-Za-z_][A-Za-z0-9_-]*)\}$/
+                .exec(child.txt)
+                // {name #} as written: the spaces split it
+                // into '{name' and '#}' template tokens.
+                ?? (/^\{([A-Za-z_][A-Za-z0-9_-]*)$/.exec(child.txt)
+                    && templateChilds[i + 1]?.txt === "#}"
+                    ? /^\{([A-Za-z_][A-Za-z0-9_-]*)$/.exec(child.txt)
+                    : null);
+            if (exact !== null && captures.has(exact[1])
+                && (templateChilds[i + 1]?.txt === "#"
+                    || templateChilds[i + 1]?.txt === "#}")) {
+                pieces.push({
+                    text: String(captures.get(exact[1])!.length),
+                    child,
+                });
+                i++;
+                continue;
+            }
+            let piece = child.sourceTxt;
+            piece = piece.replace(
+                /\{([A-Za-z_][A-Za-z0-9_-]*)#\}/g,
+                (_whole, name: string) =>
+                    String(captures.get(name)?.length ?? 0));
+            piece = piece.replace(
+                /\{([A-Za-z_][A-Za-z0-9_-]*)\}/g,
+                (whole, name: string) =>
+                    captures.get(name) ?? whole);
+            pieces.push({ text: piece, child });
+        }
+        // Field-path tokens join attached, as in a macro
+        // template: {base}/{campo} re-tokenises as a path.
+        let source = "";
+        pieces.forEach((piece, i) => {
+            if (i > 0 && piece.child.type !== "arrow"
+                && pieces[i - 1].child.type !== "arrow") {
+                source += " ";
+            }
+            source += piece.text;
+        });
+        const tokens = tokenizer(
+            source, token.loc.filename, vocabulary, true);
+        const stamp = (t: Token) => {
+            t.loc = token.loc;
+            t.literalChain = [...chain, key];
+            t.childs.forEach(stamp);
+        };
+        tokens.forEach(stamp);
+        const ast = groupSequence(
+            token.loc.filename, tokens, vocabulary, token.context);
+        prepareAsmClauses(ast);
+        return flattenTokens(ast.childs);
+    }
+    return undefined;
+}
+
+// Does this word match a literal in scope? The macro
+// hygiene phase asks it about a template reference: a
+// literal form resolves where the expansion lands, not
+// where the macro was written, so it is not a free
+// reference to resolve in the definition context.
+function literalMatchesInScope(
+    context: Context | undefined, text: string,
+): boolean {
+    if (!S.literalPatternsDefined) return false;
+    return literalPatternsInScope(context).some(pattern =>
+        matchLiteralPattern(pattern, text) !== undefined);
+}
+
 function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, definitions: AST, doTypeCheck: boolean, syntaxElements = false, elementSequence = false) {
     let childLeft = 0;
     let lastPointer = 0;
@@ -13273,6 +13655,31 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             }
         }
 
+        // A declarative literal claims an attached unknown
+        // word before the unknown-word error: the first
+        // matching pattern in scope expands syntactically
+        // and the scan restarts on the substituted tokens,
+        // exactly as an arity-zero macro expansion splices.
+        // A defined word always wins, a name-capture slot
+        // already coerced the word above, and inside a
+        // deferred capture the form resolves where the
+        // code lands, not where it was captured.
+        if (!coerced && !token.preGrouped
+            && (token.type === "word" || token.type === "set_word")
+            && S.literalPatternsDefined
+            && S.deferMacroExpansion === 0
+            && S.syntaxCaptureDepth === 0
+            && !token.txt.startsWith("__")
+            && getWordDefinition(token.context, token.txt) === undefined
+            && enclosingStructName(token) === undefined) {
+            const expanded = expandLiteralToken(token, vocabulary);
+            if (expanded !== undefined) {
+                sequence.splice(j, 1, ...expanded);
+                j--;
+                continue;
+            }
+        }
+
         if (!coerced && token.type === "word" && !token.preGrouped) {
             const wordDef = getWordDefinition(token.context, token.txt);
 
@@ -13382,6 +13789,20 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
             registerDeriveType(token, sequence[j + 1].txt,
                 sequence[j + 2].txt, token.context);
         }
+        // A literal declaration registers as soon as the
+        // scan reaches it, for the same reason: bodies
+        // later in the sequence group before the priority
+        // loop groups the declaration itself, and a literal
+        // form inside them must already resolve. A use
+        // before this point in the scan stays an unknown
+        // word: registration is sequential. Not inside a
+        // deferred capture: there the declaration lands
+        // where the code splices, and registers then.
+        if (token.type === "literal_decl"
+            && S.deferMacroExpansion === 0 && S.syntaxCaptureDepth === 0
+            && sequence[j + 1]?.literalPatternBlock) {
+            registerLiteralDeclaration(token, sequence[j + 1]);
+        }
         let { ins, out } = token.preGrouped
             ? { ins: 0, out: 1 }
             : getInsOutArity(sequence.slice(j));
@@ -13428,7 +13849,17 @@ function groupByExpectedArityOutZero(sequence: AST, vocabulary: Vocabulary, defi
                 typeCheckBlock(token);
             }
         }
-        if ((token.type === "ref_block" || token.type === "block" || token.type === "record") && !token.preGrouped) {
+        if (token.literalPatternBlock && !token.preGrouped) {
+            // The pattern block of a literal declaration:
+            // pattern text and the quoted template, read at
+            // registration, never grouped or typechecked as
+            // code. It counts as the declaration's one
+            // operand and produces no value of its own.
+            token.ins = [];
+            token.expectedArity = 0;
+            token.out = "void";
+            token.expectedArityOut = 1;
+        } else if ((token.type === "ref_block" || token.type === "block" || token.type === "record") && !token.preGrouped) {
             // Direct recursion: a top-level definition
             // ('name :[ ... ]) is pre-registered before its
             // body is grouped, so the body can call itself.
@@ -14999,6 +15430,11 @@ function countReferencesInner(
     enter?.(token, parent);
     try {
         if (token.type === "literal" && token.out instanceof Array && token.out[0] === "word") return;
+        // A literal declaration is pattern data: its
+        // binders are captures and its template {name}
+        // interpolations are capture text, not references.
+        // References exist only where an expansion lands.
+        if (token.type === "literal_decl") return;
         if (token.simBody) {
             scanSimReferences(token, hooks, hooks.simVisited ?? new Set());
             return;
@@ -15264,6 +15700,7 @@ export function checkForUnusedCode(
     ) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
+            || token.type === "literal_decl"
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         let ret = 0;
         // depth first
@@ -15346,6 +15783,7 @@ export function checkForUnusedCode(
     const removeUnusedDefinitions = (token: Token) => {
         if (token.type === "record" || token.type === "word_block"
             || token.type === "syntax_block" || token.simBody
+            || token.type === "literal_decl"
             || (token.type === "literal" && token.out instanceof Array && token.out[0] === "word")) return 0;
         // Only a block-like token owns the context whose
         // definitions this pass may drop. A word token in a

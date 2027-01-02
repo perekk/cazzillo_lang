@@ -6667,6 +6667,7 @@ export const emittersX86: Record<TokenType, X86Emitter> = {
     "change": changeEmitter(),
     "struct": structEmitter(),
     "derive": { emit: () => [] },
+    "literal_decl": { childPrelude: () => undefined, emit: () => [] },
     "cast_derived": { emit: () => [] },
     "new": newEmitter(),
     "record": recordEmitter(),
